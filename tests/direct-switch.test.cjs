@@ -90,7 +90,7 @@ test('claims one ticket, uses credential-free HELLO and measures a three-second 
 test('requires explicit activation, returns the adopted socket and releases abort handling',async()=>{
   const fixture=createFixture();
   const abort=new AbortController();
-  const pending=fixture.prepare({relayRtt:14,signal:abort.signal});
+  const pending=fixture.prepare({relayRtt:14,signal:abort.signal,subscription:{sessions:['session']}});
   await fixture.advance(3100);
   const candidate=await pending;
   assert.equal(candidate.recommended,false);
@@ -98,6 +98,7 @@ test('requires explicit activation, returns the adopted socket and releases abor
   const active=candidate.activate();
   assert.equal(candidate.activate(),active);
   assert.equal(await active,fixture.socket);
+  assert.deepEqual(fixture.frames.at(-2).value,{sessions:[]});
   assert.deepEqual(fixture.frames.at(-1).value,{action:'activate',direct_id,runtime_epoch});
   assert.equal(fixture.frames.filter(({value})=>value.action==='activate').length,1);
   assert.equal(fixture.socket.onmessage,null);

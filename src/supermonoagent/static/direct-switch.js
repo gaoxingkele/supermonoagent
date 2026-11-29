@@ -155,8 +155,13 @@
         if(state!=='ready')return Promise.reject(failure('direct_closed'));
         clearTimeout(deadline);
         state='activating';
-        activatePromise=request(27,encode({action:'activate',direct_id,runtime_epoch:expectedEpoch}),27,
-          body=>responseMatches(body,{action:'active',direct_id})).then(()=>{
+        activatePromise=Promise.resolve().then(()=>{
+          // Clear the shadow subscription so the adopted client can replay
+          // from its newer Relay cursor, including output during the handoff.
+          if(subscription?.sessions?.length)send(16,encode({sessions:[]}));
+          return request(27,encode({action:'activate',direct_id,runtime_epoch:expectedEpoch}),27,
+            body=>responseMatches(body,{action:'active',direct_id}));
+        }).then(()=>{
           if(state==='closed'||socket.readyState!==1)throw failure('direct_closed');
           state='adopted';
           detach();
