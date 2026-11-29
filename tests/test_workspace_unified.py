@@ -191,6 +191,11 @@ def test_webgl_alternate_archive_is_visible_and_gesture_pause_survives_output():
 
 
 async def check_alternate_archive(playwright, *, renderer='dom'):
+    for gesture in ('wheel', 'touch'):
+        await check_alternate_archive_gesture(playwright, renderer, gesture)
+
+
+async def check_alternate_archive_gesture(playwright, renderer, gesture):
     async with fixture(playwright) as (browser, url, _endpoint, _trap, _messages, daemons, _ops, _windows, _sessions):
         inputs = install_echo(daemons[0], echo=False)
         page = await browser.new_page(viewport={'width': 1100, 'height': 760})
@@ -207,39 +212,38 @@ async def check_alternate_archive(playwright, *, renderer='dom'):
         await page.wait_for_function('performance.now()-smaWorkspace.activePane.historyCapturedAt>800')
         session.pty.inbox.put(b'\x1b[H\x1b[2JOWNED LIVE SECOND\r\nsecond recorded screen')
         await page.wait_for_function('smaWorkspace.activePane.screenArchive.length>=2')
-        for gesture in ('wheel', 'touch'):
-            if gesture == 'wheel':
-                await page.locator('.pane.active .terminal-screen').dispatch_event('wheel', {'deltaY': -120, 'bubbles': True, 'cancelable': True})
-            else:
-                await page.evaluate('''()=>{const target=document.querySelector('.pane.active .terminal-screen');
-                  const touch=y=>new Touch({identifier:1,target,clientX:80,clientY:y});
-                  target.dispatchEvent(new TouchEvent('touchstart',{touches:[touch(80)],bubbles:true,cancelable:true}));
-                  target.dispatchEvent(new TouchEvent('touchmove',{touches:[touch(140)],bubbles:true,cancelable:true}));
-                  target.dispatchEvent(new TouchEvent('touchend',{touches:[],bubbles:true,cancelable:true}));}''')
-            await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
-            assert await page.evaluate('smaWorkspace.activePane.historyMode&&!smaWorkspace.activePane.followOutput')
-            archive = page.locator('.pane.active .pane-readonly-history')
-            assert await archive.is_visible()
-            assert await archive.evaluate('el=>getComputedStyle(el).visibility') == 'visible'
-            previous = await archive.inner_text()
-            assert 'OWNED ARCHIVE FIRST' in previous
-            writes = await page.evaluate('smaWorkspace.metrics.parsedBytes')
-            session.pty.inbox.put(b'\r\nNEW LIVE WHILE ARCHIVE '+gesture.encode())
-            await page.wait_for_function('old=>smaWorkspace.metrics.parsedBytes>old', arg=writes)
-            await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
-            assert await page.evaluate('smaWorkspace.activePane.historyMode&&!smaWorkspace.activePane.followOutput&&smaWorkspace.activePane.unreadOutput')
-            assert await archive.inner_text() == previous
-            artifacts = Path('.omx/artifacts/desktop-unified')
-            artifacts.mkdir(parents=True, exist_ok=True)
-            await page.screenshot(path=str(artifacts / f'alternate-archive-{renderer}-{gesture}.png'))
-            (artifacts / f'alternate-archive-{renderer}-{gesture}.json').write_text(json.dumps(dict(
-                score=92, verdict='pass', category_match=True, differences=[], suggestions=[],
-                reasoning='Actual alternate output archived locally; visible frozen text and unread status survive gesture RAF and later live output.',
-                renderer=renderer, gesture=gesture, source_input_bytes=0), ensure_ascii=False, indent=2), encoding='utf-8')
-            await page.get_by_role('button', name='翻到最新输出并恢复自动跟随').click()
-            await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
-            assert await page.evaluate('!smaWorkspace.activePane.historyMode&&smaWorkspace.activePane.followOutput')
-            assert await archive.is_hidden()
+        if gesture == 'wheel':
+            await page.locator('.pane.active .terminal-screen').dispatch_event('wheel', {'deltaY': -120, 'bubbles': True, 'cancelable': True})
+        else:
+            await page.evaluate('''()=>{const target=document.querySelector('.pane.active .terminal-screen');
+              const touch=y=>new Touch({identifier:1,target,clientX:80,clientY:y});
+              target.dispatchEvent(new TouchEvent('touchstart',{touches:[touch(80)],bubbles:true,cancelable:true}));
+              target.dispatchEvent(new TouchEvent('touchmove',{touches:[touch(140)],bubbles:true,cancelable:true}));
+              target.dispatchEvent(new TouchEvent('touchend',{touches:[],bubbles:true,cancelable:true}));}''')
+        await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        assert await page.evaluate('smaWorkspace.activePane.historyMode&&!smaWorkspace.activePane.followOutput')
+        archive = page.locator('.pane.active .pane-readonly-history')
+        assert await archive.is_visible()
+        assert await archive.evaluate('el=>getComputedStyle(el).visibility') == 'visible'
+        previous = await archive.inner_text()
+        assert 'OWNED ARCHIVE FIRST' in previous
+        writes = await page.evaluate('smaWorkspace.metrics.parsedBytes')
+        session.pty.inbox.put(b'\r\nNEW LIVE WHILE ARCHIVE '+gesture.encode())
+        await page.wait_for_function('old=>smaWorkspace.metrics.parsedBytes>old', arg=writes)
+        await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        assert await page.evaluate('smaWorkspace.activePane.historyMode&&!smaWorkspace.activePane.followOutput&&smaWorkspace.activePane.unreadOutput')
+        assert await archive.inner_text() == previous
+        artifacts = Path('.omx/artifacts/desktop-unified')
+        artifacts.mkdir(parents=True, exist_ok=True)
+        await page.screenshot(path=str(artifacts / f'alternate-archive-{renderer}-{gesture}.png'))
+        (artifacts / f'alternate-archive-{renderer}-{gesture}.json').write_text(json.dumps(dict(
+            score=92, verdict='pass', category_match=True, differences=[], suggestions=[],
+            reasoning='Actual alternate output archived locally; visible frozen text and unread status survive gesture RAF and later live output.',
+            renderer=renderer, gesture=gesture, source_input_bytes=0), ensure_ascii=False, indent=2), encoding='utf-8')
+        await page.get_by_role('button', name='翻到最新输出并恢复自动跟随').click()
+        await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        assert await page.evaluate('!smaWorkspace.activePane.historyMode&&smaWorkspace.activePane.followOutput')
+        assert await archive.is_hidden()
         await server_barrier(page, 'local')
         assert inputs == []
         assert all(not session.pty.written for session in daemons[0].hub.sessions.values())
