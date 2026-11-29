@@ -10,7 +10,7 @@
 | P3 WebRTC 验证 | 独立 QA 包、状态目录和 Relay 测试房间 | 同 LAN、5G、IPv6 实测通过，真实对称 NAT 待验收 |
 | P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | Windows/Android 5G 闭环通过，0.2.86 stable 已发布 |
 | P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | Windows 与实体 Android 5G 已通过 |
-| P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 已补齐审查缺口，待新签名包整体验收 |
+| P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 真机验收通过，0.2.87 stable 已发布 |
 
 ## P0 连接与会话边界
 
@@ -173,4 +173,10 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 - Windows 安装版通过显式本地配置启用可选直连。缺失组件和错误配置保持 Relay 启动。备用直连收到经授权目录与实际历史回放，并核对输出位置后才可进入切换。关闭备用订阅后，接管方使用最新游标继续读取。
 - 签名 APK 构建 94 的 5G 实体复测通过。历史校验约 580 ms，切换约 178 ms，断开后约 1.24 秒恢复同一 Relay 终端，计数分别为一次尝试和两个方向各一次切换。证据见 `.omx/artifacts/orca-p6-verified/loop/android-direct-5g.json`。
 - 最新 30 分钟稳定性复跑通过，10 个托管页签保持就绪，空闲 OP24 查询、OP26 事件及重连全部为零。244 项 Node 测试通过。Python 全量首轮 2161 项通过、155 项环境跳过、72 个子测试通过，Android WebGL 性能用例与桌面历史手势用例各有一次失败。两项隔离复跑均通过，桌面测试现为每种手势建立独立历史场景，产品字节保持一致。全量与复测 XML 分别保存在 `.omx/artifacts/orca-p6-verified/final-full-pytest.xml` 和 `final-failure-retest.xml`。
-- 最新 Windows 原生包在隔离环境安装、鉴权、测试直连显式启用及回滚通过。最终原生包和双端签名 UI 已暂存阿里云并回读。构建 94 已验证休眠时关闭直连，手机解锁后需要在当前保留的同一房间读回终端和历史。正式渠道仍为 0.2.86。
+- 最新 Windows 原生包在隔离环境安装、鉴权、直连显式启用及回滚通过。实体 Android 构建 94 在 Wi‑Fi 环境休眠时关闭直连。所有者正常解锁后，经 Relay 回读同一测试房间的原终端与历史。试验房间、凭据和临时状态已清理。证据见 `.omx/artifacts/orca-p6-verified/physical-android-lifecycle.json`。
+
+### 0.2.87 stable 现场发布
+
+- 阿里云 stable 已切换到 0.2.87。Windows 与 UI 两份清单、Windows 安装包、双端签名 UI 和 Android 原生 APK 均从公网逐份回读，字节与验证通过的本地产物一致。Relay 健康检查返回 HTTP 200。证据见 `.omx/artifacts/orca-p6-verified/production-release.json`。
+- 本机 Windows 安装指针由 0.2.86 切换至 0.2.87。安装配置、凭据、后台 PID 和正在运行的三个会话保留。现有后台继续承载这些会话，新后台待会话退出后切换。证据见 `.omx/artifacts/orca-p6-verified/desktop-production-install.json`。
+- 手机完成正式 Android APK 同签名更新，回读原生 0.2.87（构建 89）和签名界面 0.2.87。使用原有保存凭据重新连接并核对 Windows 房间，经 Wi-Fi 显示已连接。证据见 `.omx/artifacts/orca-p6-verified/android-stable-readback.json`。
