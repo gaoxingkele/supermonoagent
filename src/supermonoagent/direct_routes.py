@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import re
+import time
 from types import SimpleNamespace
 
 from .direct_peer import DirectPeer, DirectPeerClosed
@@ -146,6 +147,7 @@ class DirectRoutes:
             self.daemon.hub._send(client, pack_json(OP_DIRECT_SIGNAL, {'request_id': request_id, **fields}))
 
     async def _offer(self, binding, request_id, sdp):
+        started = time.monotonic()
         try:
             answer = await self.signals.offer(binding, sdp)
         except DirectSignalError as error:
@@ -154,7 +156,8 @@ class DirectRoutes:
         if not binding.matches(self.binding(binding.origin)):
             await self.signals.cancel(binding, answer['direct_id'])
             return
-        self._reply(binding.origin, request_id, **answer, runtime_epoch=binding.runtime_epoch)
+        self._reply(binding.origin, request_id, **answer, runtime_epoch=binding.runtime_epoch,
+                    host_setup_ms=round((time.monotonic()-started)*1000))
         self._launch_job(self._admit(binding, answer['direct_id']))
 
     async def _admit(self, binding, identity):

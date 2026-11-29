@@ -9,14 +9,15 @@ function harness(){
   const host={id:'host-a',generation:7,ws:{},connected:true,supported:true,capabilities:{conversation_journal:1},
     config:{token:'synthetic-only',relay:'wss://relay.fixture/ws',code:'room-a',authMode:'manual'}};
   const pane={sid:'pane-a',host,generation:7},panes=new Map([[pane.sid,pane]]),hosts=new Map([[host.id,host]]),sent=[],params=new URLSearchParams();
+  const session={interaction_mode:'native'};
   const scope={URL,Promise,Error,Map,Uint8Array,JSON,TextEncoder,encoder:new TextEncoder(),setTimeout,clearTimeout,
     params,C:client,location:{origin:'https://workspace.fixture'},panes,hosts,active:pane.sid,
     livePane:p=>panes.get(p?.sid)===p&&p.generation===p.host.generation,
-    accountFor:()=>null,send:(p,op,value)=>{sent.push({p,op,value});return true;},window:{}};
+    accountFor:()=>null,sessionInfo:()=>({session}),send:(p,op,value)=>{sent.push({p,op,value});return true;},window:{}};
   vm.createContext(scope);
   vm.runInContext(source.slice(source.indexOf('  // Journal reads'),source.indexOf('  function connectionName(host)'))+
-    '\nthis.api={journalTarget,journalCurrent,journalArchiveCurrent,journalRequest,receiveJournal,centralJournalURL,quoteJournal,refreshPaneJournal};',scope);
-  return {host,pane,scope,sent,params,...scope.api};
+    '\nthis.api={journalTarget,journalCurrent,journalArchiveCurrent,journalRequest,receiveJournal,centralJournalURL,quoteJournal,refreshPaneJournal,calibrateManagedJournal,usesManagedJournalEvents};',scope);
+  return {host,pane,session,scope,sent,params,...scope.api};
 }
 
 test('OP24 requires negotiated capability and correlates only the captured host',async()=>{
@@ -97,4 +98,25 @@ test('health polling refreshes changed sequence once and discards stale viewer c
   const unchanged=h.refreshPaneJournal(h.pane);
   h.receiveJournal(h.host,{request_id:h.sent[2].value.request_id,ok:true,result:manifest});await unchanged;
   assert.equal(refreshes,1);assert.equal(currentRefreshes,1);
+});
+
+test('desktop coalesces accepted event reads for the exact active reader',async()=>{
+  const h=harness();let refreshes=0;
+  h.pane.journalReading=true;h.pane.journalManifest={journal_id:'owned',last_seq:1};
+  h.pane.journalInline={refresh:async()=>{refreshes++;return true;}};
+  Object.assign(h.host.capabilities,{managed_conversation:1,managed_events:1});
+  assert.equal(h.usesManagedJournalEvents(h.pane),false);
+  h.session.interaction_mode='managed';
+  assert.equal(h.usesManagedJournalEvents(h.pane),true);
+  h.scope.active='other';
+  h.calibrateManagedJournal(h.pane,true);assert.equal(h.sent.length,0);
+  h.scope.active=h.pane.sid;
+  for(let n=0;n<3;n++)h.calibrateManagedJournal(h.pane,true);
+  const respond=last_seq=>h.receiveJournal(h.host,{request_id:h.sent.at(-1).value.request_id,ok:true,
+    result:{journal_id:'owned',last_seq,source:{healthy:true,bound:true,supported:true},
+      storage:{available:true},capture_state:'capturing'}});
+  assert.equal(h.sent.length,1);respond(2);await new Promise(setImmediate);
+  assert.equal(h.sent.length,2);respond(3);await new Promise(setImmediate);
+  assert.equal(h.sent.length,2);assert.equal(refreshes,2);
+  assert.equal(h.pane.journalManifest.last_seq,3);
 });

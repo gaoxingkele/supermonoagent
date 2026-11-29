@@ -169,7 +169,9 @@
   let createPending=false;
   const modes=new Map(),drafts=new Map();
   const metrics={connections:0,frames:0,bytes:0,writes:0,fallbacks:0,historySamples:0,historySkips:0,historyCells:0,historyMilliseconds:0,listBuilds:0,listSkips:0,
-    managedStatusRequests:0,managedStatusBytes:0,managedEventsReceived:0,managedEventGaps:0,managedReconciles:0,managedLastEventLatency:null};
+    managedStatusRequests:0,managedStatusBytes:0,managedEventsReceived:0,managedEventGaps:0,managedReconciles:0,managedLastEventLatency:null,
+    directAttempts:0,directFailures:0,directCancellations:0,transportSwitches:0,
+    transportSwitchDirections:{relayToDirect:0,directToRelay:0},lastDirectMeasurement:null,lastTransportSwitch:null};
   let replayNoticeTimer=null,pendingRefresh=null,refreshFeedbackTimer=null;
   const replayFeeds=new WeakMap();
   const replayGrids=new WeakMap(),drawEpochs=new WeakMap();
@@ -259,7 +261,7 @@
   }
   function send(op,value){return sendHost(selected(),op,value);}
   // JOURNAL_INTEGRATION_START: transport and draft guards are independent of xterm.
-  let journalRequestSequence=0,journalContextVersion=0,journalStatusPending=false,journalRefreshTimer=null;
+  let journalRequestSequence=0,journalContextVersion=0,journalStatusPending=null,journalRefreshTimer=null;
   let journalViewer=null,journalInlineViewer=null,journalSourceTarget=null,journalInlineSeq=-1,journalFoldRequested=false;
   const journalCodePreferences=new Map(),journalReadActions=new Set(['status','list','read_page','read_content']);
   function journalError(code){const error=new Error('记录请求未完成');error.code=code;return error;}
@@ -400,7 +402,7 @@
     if(remember){const t=journalTarget(),manifest=t.host.journalManifests?.get(t.session);if(manifest)journalCodePreferences.set(journalCodeKey(t,manifest),true);}
   }
   function resetJournalContext(){
-    journalContextVersion++;journalStatusPending=false;journalFoldRequested=false;clearTimeout(journalRefreshTimer);journalRefreshTimer=null;
+    journalContextVersion++;journalStatusPending=null;journalFoldRequested=false;clearTimeout(journalRefreshTimer);journalRefreshTimer=null;
     closeJournalArchive(selected());
     journalViewer?.close();journalInlineViewer?.close();$('journal-source-dialog').close();journalSourceTarget=null;showJournalRaw();
     if(journalViewer)journalViewer.setContext({targetKey:'inactive-'+journalContextVersion,isTargetCurrent:()=>false});
@@ -412,10 +414,21 @@
     if(manifest.source.supported!==true)return '此提供方版本尚未证明最终答复可用；已保留原始终端。';
     return '对话采集未就绪或保存异常；已保留原始终端。';
   }
-  async function refreshJournalStatus(fold=false){
+  function usesManagedJournalEvents(target){
+    const c=target.host;
+    return c.capabilities?.managed_conversation===1&&c.capabilities?.managed_events===1&&
+      c.inventory.some(session=>session.id===target.session&&session.interaction_mode==='managed');
+  }
+  async function refreshJournalStatus(fold=false,afterEvent=false){
     if(fold)journalFoldRequested=true;
-    if(journalStatusPending||!active||paused)return;
-    const t=journalTarget(),version=journalContextVersion;journalStatusPending=true;
+    if(!active||paused)return;
+    clearTimeout(journalRefreshTimer);journalRefreshTimer=null;
+    if(journalStatusPending&&journalTargetCurrent(journalStatusPending.target)){
+      if(afterEvent)journalStatusPending.refresh=true;
+      return;
+    }
+    const t=journalTarget(),version=journalContextVersion,health={target:t,refresh:false};
+    journalStatusPending=health;
     try{
       const manifest=await journalRequest(t,'status',{session_id:t.session});
       if(version!==journalContextVersion||!journalTargetCurrent(t)||!manifest?.journal_id)return;
@@ -437,8 +450,16 @@
         journalInlineSeq=manifest.last_seq;
       }
       $('journal-reading').hidden=false;$('journal-code').title='代码：折叠';$('journal-code').setAttribute('aria-label','代码：折叠');$('journal-code').setAttribute('aria-pressed','false');
-    }catch{if(version===journalContextVersion){showJournalRaw();if(fold)notice('此连接尚不支持可用的对话采集；原始终端仍可使用。');}}
-    finally{if(version===journalContextVersion){journalStatusPending=false;clearTimeout(journalRefreshTimer);journalRefreshTimer=setTimeout(()=>refreshJournalStatus(),2500);}}
+    }catch{if(version===journalContextVersion&&journalTargetCurrent(t)){showJournalRaw();if(fold)notice('此连接尚不支持可用的对话采集；原始终端仍可使用。');}}
+    finally{
+      if(journalStatusPending===health){
+        journalStatusPending=null;
+        if(version===journalContextVersion&&journalTargetCurrent(t)){
+          if(health.refresh)void refreshJournalStatus(false,true);
+          else if(!usesManagedJournalEvents(t))journalRefreshTimer=setTimeout(()=>refreshJournalStatus(),2500);
+        }
+      }
+    }
   }
   async function openJournal(projection,archives=false){
     const t=journalTarget();if(!archives&&!t.session){notice('请先选择终端窗口。');return;}
@@ -652,10 +673,11 @@
     const received=performance.now(),result=controller.applyRuntimeEvent(value);
     if(result==='ignored')return;
     metrics.managedEventsReceived++;
-    if(result==='reconcile'){metrics.managedEventGaps++;pollManaged();return;}
+    if(result==='reconcile'){metrics.managedEventGaps++;pollManaged();void refreshJournalStatus(false,true);return;}
     metrics.managedLastEventLatency=performance.now()-received;context.lastActivity=received;
     if(managedSnapshot?.permissions.some(permission=>permission.details_required))pollManaged();
     else scheduleManagedPoll(context);
+    void refreshJournalStatus(false,true);
   }
   async function syncManagedContext(){
     const s=managedSession();
@@ -761,6 +783,7 @@
   function stopSocket(c=selected(),preserveArchive=preserveJournalArchive(c)){
     stopDirectAttempt(c,false);
     c.directActive=false;c.directSwitching=false;c.directEpoch='';c.directIceServers=[];
+    c.transportHandoff=null;
     clearTimeout(c.directHelloTimer);c.directHelloTimer=null;
     if(terminalAction?.target.host===c)stopTerminalAction('连接已变化，请关闭后重新核对目标。');
     if(c===selected())mobileFeedbackQa?.invalidate();
@@ -793,6 +816,14 @@
     if(cursor&&restoringTerms.has(term))queuedPositions.set(term,cursor);
     if((refresh||c.subscription!==session)&&sendHost(c,16,body))c.subscription=session;
   }
+  const measuredMs=value=>Number.isFinite(value)&&value>=0?value:null;
+  function recordTransportSwitch(c){
+    const handoff=c.transportHandoff;
+    if(!handoff)return;
+    c.transportHandoff=null;
+    metrics.transportSwitches++;metrics.transportSwitchDirections[handoff.direction]++;
+    metrics.lastTransportSwitch={direction:handoff.direction,waitMs:measuredMs(performance.now()-handoff.startedAt)};
+  }
   function directAvailable(c){
     return !!(window.SmaDirectSwitch&&c.connected&&!paused&&c.host.code&&c.cockpitInstallationId&&
       c.capabilities?.direct_webrtc===1&&c.directEpoch&&!c.directActive);
@@ -816,8 +847,9 @@
     return !!(target.process_generation&&session?.process_generation===target.process_generation&&
       (!target.journalId||session.journal_id===target.journalId));
   }
-  function stopDirectAttempt(c,signal=true){
+  function stopDirectAttempt(c,signal=true,userCancelled=false){
     const job=c.directJob;if(!job)return;
+    if(userCancelled)metrics.directCancellations++;
     const wasSwitching=c.directSwitching;
     c.directJob=null;c.directSwitching=false;
     clearTimeout(job.readyTimer);
@@ -862,7 +894,7 @@
     if(!directIdle(c)){notice('请先完成当前操作，再尝试直连。');return;}
     const target=journalTarget(),iceServers=c.directIceServers||[];
     const job={c,target,socket:c.socket,installation:c.cockpitInstallationId,epoch:c.directEpoch,abort:new AbortController()};
-    c.directJob=job;c.directNote='';renderDirectSettings(c);
+    c.directJob=job;c.directNote='';renderDirectSettings(c);metrics.directAttempts++;
     try{
       const relayRtt=await directRelaySample(job);
       if(!directCurrent(job))throw new Error('direct_scope_changed');
@@ -871,26 +903,29 @@
         validateCatalog:body=>directCurrent(job)&&directCatalog(job,body),relayRtt,signal:job.abort.signal});
       job.relayRtt=relayRtt;
       if(!directCurrent(job)){job.prepared.cancel();throw new Error('direct_scope_changed');}
+      metrics.lastDirectMeasurement={relayRttMs:measuredMs(relayRtt),directRttMs:measuredMs(job.prepared.directRtt),
+        historyReadyMs:measuredMs(job.prepared.historyReadyMs),hostSetupMs:measuredMs(job.prepared.hostSetupMs)};
       job.readyTimer=setTimeout(()=>{
         if(c.directJob===job){stopDirectAttempt(c);c.directNote='直连确认已超时，中继仍在使用。';renderDirectSettings(c);}
       },30000);
       renderDirectSettings(c);
     }catch{
-      if(c.directJob===job){stopDirectAttempt(c);c.directNote='直连未建立，中继仍在使用。';renderDirectSettings(c);}
+      if(c.directJob===job){if(directCurrent(job))metrics.directFailures++;stopDirectAttempt(c);c.directNote='直连未建立，中继仍在使用。';renderDirectSettings(c);}
     }
   }
   async function activateDirect(c){
     const job=c.directJob;
     if(!job?.prepared||!directCurrent(job)||c.directSwitching)return;
     if(!directIdle(c)){notice('请先完成当前操作，再切换直连。');return;}
+    const transportHandoff={direction:'relayToDirect',startedAt:performance.now()};
     clearTimeout(job.readyTimer);c.directSwitching=true;updateControlButton();renderDirectSettings(c);
     try{
       const socket=await job.prepared.activate()||job.prepared.socket;
       if(!directCurrent(job)||socket?.readyState!==1){socket?.close();throw new Error('direct_scope_changed');}
       c.directJob=null;c.directNote='';
-      connect(c,{direct:socket,directRtt:job.prepared.directRtt,preserveView:true,validateCatalog:body=>directCatalog(job,body)});
+      connect(c,{direct:socket,directRtt:job.prepared.directRtt,preserveView:true,validateCatalog:body=>directCatalog(job,body),transportHandoff});
     }catch{
-      if(c.directJob===job){stopDirectAttempt(c);c.directNote='直连切换未完成，中继仍在使用。';renderDirectSettings(c);}
+      if(c.directJob===job){if(directCurrent(job))metrics.directFailures++;stopDirectAttempt(c);c.directNote='直连切换未完成，中继仍在使用。';renderDirectSettings(c);}
     }
   }
   let updateHint='',updateCheckPending=false;
@@ -903,10 +938,11 @@
   }
   function helloOptions(){return {multiplex:true,reliable:true,history_context:1,history_resume:1,
     history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1};}
-  function connect(c=selected(),{direct=null,directRtt=null,preserveView=false,validateCatalog=null,fallbackNotice=''}={}){
+  function connect(c=selected(),{direct=null,directRtt=null,preserveView=false,validateCatalog=null,fallbackNotice='',transportHandoff=null}={}){
     if(paused){direct?.close();return;}
     preserveView=preserveView||c.directActive||!!c.fallbackNotice;
     const preserveArchive=preserveJournalArchive(c);stopSocket(c,preserveArchive);const gen=c.generation;
+    c.transportHandoff=transportHandoff;
     c.lastPing=0;c.directActive=!!direct;c.directSwitching=!!direct;c.directRtt=directRtt;c.fallbackNotice=fallbackNotice||c.fallbackNotice;
     hostState(c,direct?'正在切换直连':'正在连接');
     if(!roomAllowed(c.host)){direct?.close();c.directActive=c.directSwitching=false;hostState(c,'此房间未勾选，请返回连接设置重新选择');return;}
@@ -914,7 +950,12 @@
     let url;try{if(!direct)url=endpoint(c.host);}catch(e){hostState(c,e.message);return;}
     const ws=c.socket=direct||new WebSocket(url);ws.binaryType='arraybuffer';metrics.connections++;
     const current=()=>gen===c.generation;
-    const fallback=()=>{if(current())connect(c,{preserveView:true,fallbackNotice:'直连已断开，已回退中继。'});};
+    const fallback=()=>{
+      if(!current())return;
+      const relayHandoff=c.connected?{direction:'directToRelay',startedAt:performance.now()}:null;
+      if(!relayHandoff)metrics.directFailures++;
+      connect(c,{preserveView:true,fallbackNotice:'直连已断开，已回退中继。',transportHandoff:relayHandoff});
+    };
     const hello=()=>ws.send(C.pack(1,encoder.encode(JSON.stringify({...helloOptions(),...(!direct&&{
       token:hostTokens.get(c.host.id)||'',...(c.host.code&&window.SmaDirectSwitch&&{direct_webrtc:1})})}))));
     if(!direct)ws.onopen=()=>{if(!current())return;if(c.host.code)ws.send(JSON.stringify({op:'phone',code:c.host.code,token:hostTokens.get(c.host.id)||'',reliable:true}));else hello();};
@@ -960,11 +1001,12 @@
       if(event.code===4001&&c.directoryAuthRetry==='eligible'){
         c.directoryAuthRetry=c.connected&&c.directoryOnline!==false?'needs-offline':'waiting';
       }
+      const relayHandoff=c.transportHandoff;
       stopSocket(c);
       hostState(c,event.code===4001?'验证失败，请更新令牌':event.code===4004?'电脑离线 · 等待重连':'已断线 · 等待重连');
       if(paused)return;
       if(event.code===4001&&c.directoryAuthRetry)refreshWatchers();
-      if(event.code!==4001)c.retryTimer=setTimeout(()=>connect(c),C.retryDelay(c.retry++));
+      if(event.code!==4001)c.retryTimer=setTimeout(()=>connect(c,{transportHandoff:relayHandoff}),C.retryDelay(c.retry++));
     };
     if(direct){c.directHelloTimer=setTimeout(fallback,2500);try{hello();}catch{fallback();}}
   }
@@ -1090,7 +1132,8 @@
   function updateHistoryQuality(){const text=selected().historyQuality.get(active)||'';$('history-quality').textContent=text;$('history-quality').hidden=!text;}
   function sync(info,c=selected()){
     if(!info.capabilities?.multiplex){stopSocket(c);hostState(c,'后台版本不兼容');return;}
-    if(!c.connected){c.connected=true;c.retry=0;c.status=c.directActive?'直连':'已连接';c.directoryAuthRetry=c.host.code&&!c.host.autoDirectory?'eligible':null;c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
+    const connectedNow=!c.connected,eventReaderBefore=c===selected()&&usesManagedJournalEvents(journalTarget());
+    if(connectedNow){c.connected=true;c.retry=0;c.status=c.directActive?'直连':'已连接';recordTransportSwitch(c);c.directoryAuthRetry=c.host.code&&!c.host.autoDirectory?'eligible':null;c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
     if(info.error)c.status=String(info.error);c.capabilities=info.capabilities||c.capabilities;
     if(info.windows||Object.hasOwn(info,'host_installation_id'))c.cockpitInstallationId=typeof info.host_installation_id==='string'?info.host_installation_id:'';
     c.directEpoch=info.capabilities.direct_webrtc===1&&managedID(info.direct_runtime_epoch)?info.direct_runtime_epoch:'';
@@ -1114,7 +1157,9 @@
     if(!inventory.some(s=>s.id===active)){if(inventory.length)activate(inventory[0].id);else{disposeTerminal();active='';}}
     if(controls[active]){const size=controls[active],context=c.historyContexts.get(active),stale=context&&Number.isSafeInteger(size.history_epoch)&&size.history_epoch<context.epoch;control=!stale&&!!size.owner;if(stale)controls[active]={...size,owner:false,busy:true};if(controlAction&&control===(controlAction.mode==='take')){clearTimeout(controlAction.timer);controlAction=null;}updateControlButton();if(!stale&&term&&(term.cols!==size.cols||term.rows!==size.rows))writer?.push(new Uint8Array(),false,scheduleFit,size);scheduleFit();}
     if(controls[active]&&waitingFeeds.length){const feeds=waitingFeeds;waitingFeeds=[];waitingBytes=0;for(const feed of feeds)consumeFeed(feed.sid,feed.bytes,feed.replay);}
-    subscribeSessions(c);refreshAgentMode();refreshJournalStatus();syncManagedContext();
+    subscribeSessions(c);refreshAgentMode();
+    if(connectedNow||!eventReaderBefore||!usesManagedJournalEvents(journalTarget()))void refreshJournalStatus();
+    syncManagedContext();
   }
   function updateSessionDots(){
     const labels={refreshing:'正在刷新',waiting:'等待输入（暂未收到新输出）',disconnected:'已断开'};
@@ -2038,12 +2083,13 @@
   }
   directButton.onclick=()=>{
     const c=selected();
-    if(c.directActive){if(!directIdle(c)){notice('请先完成当前操作，再切回中继。');return;}connect(c,{preserveView:true});}
+    if(c.directActive){if(!directIdle(c)){notice('请先完成当前操作，再切回中继。');return;}
+      connect(c,{preserveView:true,transportHandoff:{direction:'directToRelay',startedAt:performance.now()}});}
     else if(c.directJob?.prepared)void activateDirect(c);
-    else if(c.directJob)stopDirectAttempt(c);
+    else if(c.directJob)stopDirectAttempt(c,true,true);
     else void prepareDirect(c);
   };
-  keepRelay.onclick=()=>stopDirectAttempt(selected());
+  keepRelay.onclick=()=>stopDirectAttempt(selected(),true,true);
   $('options').onclick=()=>{botButton.hidden=!botAvailable(selected())||!window.SmaBots;renderDirectSettings();$('settings-dialog').showModal();};
   $('settings-close').onclick=()=>$('settings-dialog').close();
   for(const link of document.querySelectorAll('#settings-dialog a'))link.onclick=e=>{e.preventDefault();location.assign(link.getAttribute('href'));};

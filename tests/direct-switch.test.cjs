@@ -8,7 +8,7 @@ const framing=require('../src/supermonoagent/static/terminal-client.js');
 const source=fs.readFileSync(require.resolve('../src/supermonoagent/static/direct-switch.js'),'utf8');
 const direct_id='d'.repeat(32),ticket='t'.repeat(43),runtime_epoch='e'.repeat(32);
 const encoder=new TextEncoder(),decoder=new TextDecoder();
-const authenticated={host_installation_id:'expected-host'};
+const authenticated={host_installation_id:'expected-host',controls:{session:{history_end:3}}};
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 
 function createFixture({offerResult,respond}={}){
@@ -34,8 +34,14 @@ function createFixture({offerResult,respond}={}){
     now=end;
   }
   function deliver(op,value){
-    const payload=encoder.encode(op===11?value:JSON.stringify(value));
+    const payload=op===23?value:encoder.encode(op===11?value:JSON.stringify(value));
     socket.onmessage?.({data:framing.pack(op,payload)});
+  }
+  function history(end=3,kind='snapshot',text='abc'){
+    const session=encoder.encode('session\0');
+    const metadata=encoder.encode(JSON.stringify({v:2,kind,cols:80,rows:24,epoch:0,partial:false,reason:'',
+      end_position:end,stream_id:'a'.repeat(24)}));
+    return Uint8Array.from([...session,metadata.length&255,metadata.length>>8,...metadata,...encoder.encode(text)]);
   }
   const socket={readyState:1,onmessage:null,onerror:null,onclose:null,
     send(data){
@@ -44,6 +50,7 @@ function createFixture({offerResult,respond}={}){
       frames.push({op,value,time:now});
       if(respond?.(op,value,deliver,schedule)===true)return;
       if(op===1)deliver(2,authenticated);
+      if(op===16&&value.sessions.length){deliver(23,history());deliver(2,authenticated);}
       if(op===10)schedule(()=>deliver(11,value),12);
       if(op===27&&value.action==='claim')deliver(27,{action:'claimed',direct_id,runtime_epoch});
       if(op===27&&value.action==='activate')deliver(27,{action:'active',direct_id});
@@ -66,7 +73,7 @@ function createFixture({offerResult,respond}={}){
       },
       validateCatalog:value=>value.host_installation_id==='expected-host',relayRtt:30,...settings});
   }
-  return {prepare,advance,deliver,socket,frames,timers,now:()=>now};
+  return {prepare,advance,deliver,history,socket,frames,timers,now:()=>now};
 }
 
 test('claims one ticket, uses credential-free HELLO and measures a three-second shadow connection',async()=>{
@@ -77,7 +84,8 @@ test('claims one ticket, uses credential-free HELLO and measures a three-second 
   const candidate=await pending;
   assert.deepEqual(fixture.frames.map(({op})=>op),[27,1,16,10,10,10,10]);
   assert.deepEqual(fixture.frames[0].value,{action:'claim',direct_id,ticket});
-  assert.deepEqual(fixture.frames[1].value,{multiplex:true,reliable:true,bots:1});
+  assert.deepEqual(fixture.frames[1].value,{multiplex:true,reliable:true,bots:1,
+    history_context:1,history_resume:1,history_chunks:1});
   assert.deepEqual(fixture.frames[2].value,{sessions:['session'],managed_after:{session:{revision:1}}});
   assert.deepEqual(fixture.frames.filter(({op})=>op===10).map(({time})=>time),[0,1000,2000,3000]);
   assert.equal(candidate.directRtt,12);
@@ -85,6 +93,34 @@ test('claims one ticket, uses credential-free HELLO and measures a three-second 
   candidate.cancel();
   assert.equal(fixture.socket.readyState,3);
   assert.equal(fixture.timers.size,0);
+});
+
+test('does not measure or activate before the shadow history cursor reaches the subscription position',async()=>{
+  const fixture=createFixture({respond(op,value,deliver){
+    if(op===16&&value.sessions.length){deliver(2,authenticated);return true;}
+    return false;
+  }});
+  const pending=fixture.prepare({subscription:{sessions:['session']}});
+  await fixture.advance(200);
+  fixture.deliver(23,fixture.history(1,'snapshot','a'));
+  await fixture.advance(400);
+  assert.equal(fixture.frames.filter(({op})=>op===10).length,0);
+  fixture.deliver(23,fixture.history(3,'resume','bc'));
+  await fixture.advance(3100);
+  const candidate=await pending;
+  assert.equal(candidate.historyReadyMs,600);
+  assert.equal(fixture.frames.filter(({op})=>op===10).length,4);
+  candidate.cancel();
+});
+
+test('missing shadow history times out without enabling Direct mutations',async()=>{
+  const fixture=createFixture({respond(op,value){return op===16&&value.sessions.length>0;}});
+  const pending=fixture.prepare({subscription:{sessions:['session']}});
+  const rejected=assert.rejects(pending,{code:'direct_timeout'});
+  await fixture.advance(2600);
+  await rejected;
+  assert.ok(!fixture.frames.some(({op,value})=>op===10||value.action==='activate'));
+  assert.equal(fixture.socket.readyState,3);
 });
 
 test('requires explicit activation, returns the adopted socket and releases abort handling',async()=>{

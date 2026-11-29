@@ -127,10 +127,11 @@ def install_managed_wire(daemon, *, runtime_events=False):
                 asyncio.get_running_loop().call_later(.01, daemon.hub.close_window, state['target']['window_id'])
         elif action == 'status':
             result = dict(journal_id=state['target']['journal_id'], host_installation_id='fixture-host',
-                          last_seq=0, capture_state='capturing', terminal_state='running', coverage='full',
+                          last_seq=len(state.get('journal_events', [])), capture_state='capturing', terminal_state='running', coverage='full',
                           storage={'available': True}, source={'bound': True, 'supported': True, 'healthy': True})
         elif action == 'read_page':
-            result = dict(journal={'journal_id': state['target']['journal_id'], 'host_installation_id': 'fixture-host'}, events=[], next_cursor=None)
+            result = dict(journal={'journal_id': state['target']['journal_id'], 'host_installation_id': 'fixture-host'},
+                          events=state.get('journal_events', []), next_cursor=None)
         elif action == 'list':
             result = {'journals': [], 'next_cursor': None}
         else:
@@ -167,6 +168,10 @@ async def check_runtime_events(playwright):
         def status_calls():
             return sum(action == 'managed_status' for action, _ in state['calls'])
 
+        def reader_calls():
+            return sum(action == 'status' and params.get('session_id') == state['target']['session_id']
+                       for action, params in state['calls'])
+
         def emit(revision, phase, active=None):
             value = dict(state['target'], **state['runtime_cursor'])
             value.update(revision=revision, state=phase, provider='codex',
@@ -177,12 +182,21 @@ async def check_runtime_events(playwright):
             for client in subscribers:
                 daemon.hub._send(client, pack_json(26, value))
 
-        assert status_calls() == 1
+        await page.wait_for_function('smaWorkspace.activePane.journalReading===true')
+        assert status_calls() == reader_calls() == 1
         await page.wait_for_timeout(3400)
-        assert status_calls() == 1
+        assert status_calls() == reader_calls() == 1
 
+        state['journal_events'] = [dict(event_id='event-backed-final', seq=1, kind='assistant_final',
+                                        actor='assistant', origin='codex', state='confirmed',
+                                        proof='provider_final_phase', preview='Viewer updated from OP26')]
         emit(1, 'running', dict(submission_id='event-turn', cancel_version=0))
         await page.wait_for_function('smaWorkspace.activePane.managedController.snapshot().state === "running"', timeout=4000)
+        await page.locator('.pane.active .pane-journal-layer [data-event-id="event-backed-final"]').wait_for(timeout=2200)
+        assert reader_calls() == 2
+        emit(1, 'running', dict(submission_id='event-turn', cancel_version=0))
+        await page.wait_for_timeout(200)
+        assert reader_calls() == 2
         emit(2, 'ready')
         await page.wait_for_function('smaWorkspace.activePane.managedController.snapshot().state === "ready"')
         assert status_calls() == 1
@@ -196,6 +210,8 @@ async def check_runtime_events(playwright):
 
         await page.evaluate('smaWorkspace.activePane.host.ws.close(4000)')
         await page.wait_for_function('smaWorkspace.activePane?.managedController?.snapshot().canSubmit')
+        await page.wait_for_function('smaWorkspace.activePane.journalReading===true')
+        await page.locator('.pane.active .pane-journal-layer [data-event-id="event-backed-final"]').wait_for()
         cursor = state['subscriptions'][-1].get('managed_after', {}).get(state['target']['session_id'])
         assert cursor and cursor['revision'] == 4 and cursor['runtime_epoch'] == 'fixture-runtime'
         assert cursor['journal_id'] == state['target']['journal_id']

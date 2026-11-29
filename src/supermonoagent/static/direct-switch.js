@@ -26,7 +26,7 @@
     const encoder=new TextEncoder();
     const decoder=new TextDecoder('utf-8',{fatal:true});
     const attempt=new AbortController();
-    let socket,pending,delay,deadline,activatePromise;
+    let socket,pending,delay,deadline,activatePromise,shadowReplay;
     let state='opening';
 
     function detach(){
@@ -49,6 +49,12 @@
         clearTimeout(delay.timer);
         delay.reject(failure(code));
         delay=null;
+      }
+      if(shadowReplay){
+        const replay=shadowReplay;
+        shadowReplay=null;
+        clearTimeout(replay.timer);
+        replay.reject(failure(code));
       }
       socket?.close();
     }
@@ -76,6 +82,57 @@
 
     function checkCatalog(payload){return validateCatalog(JSON.parse(decoder.decode(payload)))===true;}
 
+    function receiveHistory(payload){
+      const {session,context,bytes}=framing.historyPayload(payload);
+      const track=shadowReplay.waiting.get(session);
+      if(!track)return;
+      if(context.kind==='output'&&!track.gotReplay)return;
+      if(context.v!==2||track.cursor&&context.stream_id!==track.cursor.stream_id||
+          !track.cursor&&context.kind!=='snapshot')return stop('direct_scope_changed');
+      const frame=framing.historyFrameBytes(context,bytes,track.cursor);
+      if(!frame||frame.position===null)return stop('direct_invalid_response');
+      track.cursor={position:frame.position,epoch:context.epoch,stream_id:context.stream_id};
+      track.gotReplay=true;
+      settleHistory();
+    }
+
+    function settleHistory(){
+      for(const [session,track] of shadowReplay.waiting){
+        if(track.end!==null&&track.gotReplay&&track.cursor.position>=track.end)shadowReplay.waiting.delete(session);
+      }
+      if(!shadowReplay.waiting.size){
+        const replay=shadowReplay;
+        shadowReplay=null;
+        clearTimeout(replay.timer);
+        replay.resolve(performance.now()-replay.started);
+      }
+    }
+
+    function receiveHistoryCatalog(payload){
+      const catalog=JSON.parse(decoder.decode(payload));
+      if(validateCatalog(catalog)!==true)return stop('direct_scope_changed');
+      for(const [id,track] of shadowReplay.waiting){
+        const end=catalog.controls?.[id]?.history_end;
+        if(!Number.isSafeInteger(end)||end<0||track.originalPosition>end)return stop('direct_scope_changed');
+        track.end=end;
+      }
+      settleHistory();
+    }
+
+    function verifyHistory(){
+      if(!subscription?.sessions?.length)return Promise.resolve(0);
+      const {sessions,history_after,managed_after}=subscription;
+      const waiting=new Map();
+      for(const id of sessions){
+        const cursor=history_after?.[id]||null;
+        waiting.set(id,{end:null,cursor,originalPosition:cursor?.position??0,gotReplay:false});
+      }
+      return new Promise((resolve,reject)=>{
+        shadowReplay={waiting,resolve,reject,started:performance.now(),timer:setTimeout(expired,MAX_RESPONSE_MS)};
+        try{send(16,encode({sessions,history_after,managed_after}));}catch{closed();}
+      });
+    }
+
     function receive(event){
       try{
         const {op,payload}=framing.unpack(event.data);
@@ -83,6 +140,8 @@
           if(!checkCatalog(payload))stop('direct_scope_changed');
           return;
         }
+        if(op===23&&shadowReplay){receiveHistory(payload);return;}
+        if(op===2&&shadowReplay){receiveHistoryCatalog(payload);return;}
         if(!pending||pending.reply!==op)return;
         if(!pending.check(payload)){
           stop(op===2?'direct_scope_changed':'direct_invalid_response');
@@ -140,11 +199,9 @@
         body=>responseMatches(body,{action:'claimed',direct_id,runtime_epoch:expectedEpoch}));
       const capabilities={multiplex:true,reliable:true};
       for(const flag of HELLO_FLAGS)if(hello?.[flag]===1)capabilities[flag]=1;
+      if(subscription?.sessions?.length)Object.assign(capabilities,{history_context:1,history_resume:1,history_chunks:1});
       await request(1,encode(capabilities),2,checkCatalog);
-      if(subscription!==undefined){
-        const {sessions,history_after,managed_after}=subscription;
-        send(16,encode({sessions,history_after,managed_after}));
-      }
+      const historyReadyMs=await verifyHistory();
       const directRtt=await measure();
       if(state==='closed'||socket.readyState!==1)throw failure('direct_closed');
       state='ready';
@@ -172,7 +229,9 @@
         });
         return activatePromise;
       }
-      return {socket,directRtt,recommended,activate,cancel:abort};
+      const hostSetupMs=connection.signal.host_setup_ms;
+      return {socket,directRtt,historyReadyMs,hostSetupMs:Number.isFinite(hostSetupMs)&&hostSetupMs>=0?hostSetupMs:null,
+        recommended,activate,cancel:abort};
     }catch(reason){
       stop('direct_closed');
       if(state==='closed'&&socket?.readyState===1)socket.close();

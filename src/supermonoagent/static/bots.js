@@ -21,6 +21,9 @@
     invalid_request:'请检查填写的内容。',
     invalid_transition:'当前状态已经变化，请刷新后再试。',
     nonce_conflict:'请求内容与原回执不匹配，请刷新记录。',
+    invalid_bot_context:'无法安全读取宿主机的 Bot 上下文文件。',
+    worker_prompt_too_large:'任务与 Bot 上下文合计超过 Worker 的输入上限。',
+    context_review_required:'请重新核对这项任务的 Bot 上下文后批准。',
   };
   const mutationLabels={
     create_bot:'创建 Bot',propose:'提交任务',start:'启动 Worker',
@@ -95,6 +98,18 @@
     return Object.hasOwn(labels,value)?labels[value]:fallback;
   }
 
+  function contextNodes(context){
+    if(context===undefined)return [];
+    if(!context||!/^[a-f0-9]{64}$/.test(context.revision)||typeof context.soul!=='string'||typeof context.memory!=='string'){
+      throw Error('Invalid Bot context');
+    }
+    const notes=[];
+    for(const [file,text] of [['SOUL.md',context.soul],['MEMORY.md',context.memory]]){
+      if(text)notes.push(node('strong',file),node('pre',text));
+    }
+    return notes.length?[node('p','一并发送给 Worker 的 Bot 上下文'),...notes]:[];
+  }
+
   function accepted(action,params,result){
     switch(action){
       case 'create_bot': return hasId(result?.bot?.bot_id);
@@ -147,11 +162,17 @@
     approvalTitle.tabIndex=-1;
     const approvalTarget=node('p');
     const approvalText=node('pre');
+    const approvalContext=node('div');
     const approve=button('批准并启动 Worker',()=>{
-      if(approval)mutate('start',{work_item_id:approval.work_item_id,approved:true});
+      if(approval)mutate('start',{work_item_id:approval.work_item_id,approved:true,
+        ...(approval.bot_context?{context_revision:approval.bot_context.revision}:{})});
     });
     const deny=button('取消批准',()=>{approval=null;updateControls();});
-    approvalPanel.append(approvalTitle,approvalTarget,approvalText,row(approve,deny));
+    approvalPanel.append(approvalTitle,approvalTarget,approvalText,approvalContext,row(approve,deny));
+
+    const dialoguePanel=node('article');
+    const dialogueFooter=node('div');
+    dialoguePanel.hidden=true;
 
     const workersList=node('div');
     const inspection=node('article');
@@ -164,7 +185,7 @@
     }
 
     controls.append(section('Bot',createBot,botsList),
-      section('任务',createTask,approvalPanel,tasksList),section('Worker',workersList,inspection));
+      section('任务',createTask,approvalPanel,tasksList,dialoguePanel),section('Worker',workersList,inspection));
     dialog.append(style,row(heading,refreshButton,closeButton),state,retry,controls);
     let closed=false,busy=false,approval=null,data=null;
     const origin={dialog,scope,current:()=>!closed&&current(),close};
@@ -215,6 +236,9 @@
         card.append(node('strong',bot.name),node('p',bot.repo),
           row(node('span',labelText(providers,bot.provider,'未知 Provider')),
             button('为此 Bot 提交任务',()=>showProposal(bot.bot_id))));
+        if(data.dialogue_supported===true){
+          card.append(details('长期上下文文件',node('p','在宿主机状态目录编辑 bots/'+bot.bot_id+'/ 下的 SOUL.md 和 MEMORY.md。')));
+        }
         botsList.append(card);
       }
       if(botNames.has(selection))taskBot.value=selection;
@@ -229,6 +253,7 @@
         if(item.status==='awaiting_approval'&&botNames.has(item.bot_id)){
           card.append(row(button('核对并批准',()=>prepareApproval(item))));
         }
+        if(data.dialogue_supported===true)card.append(row(button('查看任务对话',()=>showDialogue(item))));
         tasksList.append(card);
       }
       if(!workItems.length)tasksList.append(node('p','暂无任务。'));
@@ -352,6 +377,7 @@
           state.textContent='无法核对待批准的任务，请刷新后重试。';
           return;
         }
+        approvalContext.replaceChildren(...contextNodes(exact.bot_context));
         approval=exact;
         approvalTarget.textContent=[exact.title,bot.name,bot.repo].join(' · ');
         approvalText.textContent=exact.task;
@@ -359,6 +385,35 @@
         updateControls();
         approvalPanel.scrollIntoView({block:'nearest'});
         approvalTitle.focus({preventScroll:true});
+      });
+    }
+
+    function showDialogue(item,cursor=null){
+      return run('正在读取任务对话…',async()=>{
+        const result=await request('dialogue',{work_item_id:item.work_item_id,...(cursor?{cursor}:{})});
+        if(!isCurrent())return;
+        const exact=result?.work_item,messages=result?.messages;
+        if(exact?.work_item_id!==item.work_item_id||exact.bot_id!==item.bot_id||typeof exact.task!=='string'||
+          !Array.isArray(messages)||messages.some(message=>!['user_input','assistant_final'].includes(message.kind)||
+            typeof message.preview!=='string'))throw Error('Invalid Bot dialogue');
+        if(!cursor){
+          dialoguePanel.replaceChildren(node('strong',item.title),node('strong','原任务'),node('pre',exact.task),
+            ...contextNodes(exact.bot_context),dialogueFooter);
+          if(result.worker_status)dialogueFooter.before(node('p',labelText(statuses,result.worker_status,'状态未知')));
+        }
+        const lines=[];
+        for(const message of messages){
+          const role=message.kind==='assistant_final'?'Worker · 已确认答复':'用户 · 已受理输入';
+          lines.push(node('strong',role+(message.truncated?'（预览）':'')),node('pre',message.preview));
+        }
+        if(result.journal_unavailable)lines.push(node('p','Worker 对话暂不可读取。'));
+        else if(!cursor&&messages.length===0)lines.push(node('p','任务暂无后续对话。'));
+        dialogueFooter.before(...lines);
+        dialogueFooter.replaceChildren(...(hasId(result.next_cursor)?
+          [button('读取后续对话',()=>showDialogue(item,result.next_cursor))]:[]));
+        dialoguePanel.hidden=false;
+        dialoguePanel.scrollIntoView({block:'nearest'});
+        state.textContent='';
       });
     }
 

@@ -135,6 +135,31 @@ test('new journal sequence refreshes existing inline reader without reopening it
   assert.equal(viewer.opens.length,1);assert.equal(viewer.refreshes,1);assert.equal(f.viewers.length,1);assert.equal(f.$('journal-reading').hidden,false);
   pending=f.api.refreshJournalStatus();f.reply({...healthy,last_seq:5});await pending;assert.equal(viewer.refreshes,1);
 });
+test('Android negotiated readers coalesce an event burst and leave no idle health timer',async()=>{
+  const f=fixture();
+  Object.assign(f.c.capabilities,{managed_conversation:1,managed_events:1});
+  f.c.inventory[0].interaction_mode='managed';
+  let pending=f.api.refreshJournalStatus(true);f.reply(healthy);await pending;
+  assert.equal(f.timers.size,0);
+  pending=f.api.refreshJournalStatus(false,true);
+  await f.api.refreshJournalStatus(false,true);
+  await f.api.refreshJournalStatus(false,true);
+  assert.equal(f.sent.length,2);
+  f.reply({...healthy,last_seq:5});await pending;
+  assert.equal(f.sent.length,3);
+  f.reply({...healthy,last_seq:6});await f.tick();
+  assert.equal(f.sent.length,3);assert.equal(f.timers.size,0);
+  assert.equal(f.viewers[0].refreshes,2);
+});
+test('Android native readers retain their previous health timer on a managed-event host',async()=>{
+  const f=fixture();
+  Object.assign(f.c.capabilities,{managed_conversation:1,managed_events:1});
+  f.c.inventory[0].interaction_mode='native';
+  const pending=f.api.refreshJournalStatus(true);f.reply(healthy);await pending;
+  assert.equal(f.timers.size,1);
+  f.api.resetJournalContext();
+  assert.equal(f.timers.size,0);
+});
 test('raw terminal escape wins over pending live refresh and failed refresh is retried without reopen',async()=>{
   const f=fixture();let pending=f.api.refreshJournalStatus(true);f.reply(healthy);await pending;
   const viewer=f.viewers[0];viewer.refresh=async()=>false;

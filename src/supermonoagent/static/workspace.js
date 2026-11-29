@@ -46,7 +46,9 @@
   const metrics = {socketsOpened:0, receivedBytes:0, transmittedBytes:0, outputFrames:0, snapshots:0, historyResumes:0, historyRecoveries:0,
     renderMilliseconds:0, parsedBytes:0, reconnects:0, rendererFallbacks:0, lastPongMs:null,
     managedStatusRequests:0,managedStatusBytes:0,managedEventsReceived:0,managedEventGaps:0,
-    managedReconciles:0,managedLastEventLatency:null};
+    managedReconciles:0,managedLastEventLatency:null,
+    directAttempts:0,directFailures:0,directCancellations:0,transportSwitches:0,
+    transportSwitchDirections:{relayToDirect:0,directToRelay:0},lastDirectMeasurement:null,lastTransportSwitch:null};
   const key=(host,id)=>JSON.stringify([host.id,id]);
   const currentHost=()=>hosts.get(selectedHost);
   const owner=host=>({host,generation:host.generation});
@@ -169,13 +171,22 @@
   function botError(code){return Object.assign(new Error(code),{code});}
   const directHello={multiplex:true,reliable:true,history_context:1,history_resume:1,history_chunks:1,
     conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1};
+  const measuredMs=value=>Number.isFinite(value)&&value>=0?value:null;
+  function recordTransportSwitch(host){
+    const handoff=host.transportHandoff;
+    if(!handoff)return;
+    host.transportHandoff=null;
+    metrics.transportSwitches++;metrics.transportSwitchDirections[handoff.direction]++;
+    metrics.lastTransportSwitch={direction:handoff.direction,waitMs:measuredMs(performance.now()-handoff.startedAt)};
+  }
   function directAvailable(host){return !!(host?.connected&&(host.directSocket||
     host.config.code&&host.config.authMode!=='account'&&host.capabilities.direct_webrtc===1&&host.directEpoch&&window.SmaDirectSwitch));}
   function directIdle(host){return !window.SuperMonoTerminalComposer?.busy&&!window.SuperMonoTerminalComposer?.isComposing&&
     ![...journalPending.values()].some(value=>value.target.host===host)&&![...panes.values()].some(pane=>
       pane.host===host&&(pane.writing||pane.frames.length||pane.replayPending||pane.resizeRequest||pane.composing));}
-  function closeDirectAttempt(host){
+  function closeDirectAttempt(host,userCancelled=false){
     const attempt=host.directAttempt;if(!attempt)return;
+    if(userCancelled&&!attempt.failed)metrics.directCancellations++;
     host.directAttempt=null;attempt.abort.abort();attempt.candidate?.cancel();attempt.dialog.remove();
   }
   function receiveDirectSignal(host,value){
@@ -184,26 +195,28 @@
   }
   async function openDirect(){
     const host=currentHost();if(!directAvailable(host))return;
-    if(host.directSocket){if(directIdle(host))connect(host);else notice('请等待当前操作确认后切回中继。');return;}
+    if(host.directSocket){if(directIdle(host))connect(host,null,{direction:'directToRelay',startedAt:performance.now()});else notice('请等待当前操作确认后切回中继。');return;}
     closeDirectAttempt(host);
     const context=owner(host),socket=host.ws,epoch=host.directEpoch,installation=host.cockpitInstallationId;
     const dialog=node('dialog'),label=node('p',null,'正在尝试直连，中继可继续使用。');
     dialog.setAttribute('aria-label','直连');label.setAttribute('role','status');
     const abort=new AbortController(),attempt={abort,dialog,candidate:null,current:()=>
       host.directAttempt===attempt&&validOwner(context)&&currentHost()===host&&host.ws===socket&&host.directEpoch===epoch};
-    const keep=button('保留中继','关闭本次直连尝试',()=>closeDirectAttempt(host));
+    const keep=button('保留中继','关闭本次直连尝试',()=>closeDirectAttempt(host,true));
     const adopt=button('切换直连','使用已认证的直连',async()=>{
       if(!attempt.current()||!directIdle(host)||!sameTargets(host.catalog)){label.textContent='请等待当前操作完成或重新核对当前终端。';return;}
+      const handoff={direction:'relayToDirect',startedAt:performance.now()};
       host.directFrozen=true;adopt.disabled=true;
       try{
         const next=await attempt.candidate.activate();
-        if(next.readyState!==WebSocket.OPEN||!attempt.current()||!sameTargets(host.catalog)){next.close();return;}
-        host.directAttempt=null;dialog.remove();connect(host,next);
-      }catch{if(attempt.current())label.textContent='直连切换失败，中继可继续使用。';}
+        if(!attempt.current()||!sameTargets(host.catalog)){next.close();return;}
+        if(next.readyState!==WebSocket.OPEN){next.close();throw new Error('direct_closed');}
+        host.directAttempt=null;dialog.remove();connect(host,next,handoff);
+      }catch{if(attempt.current()){metrics.directFailures++;attempt.failed=true;label.textContent='直连切换失败，中继可继续使用。';}}
       finally{host.directFrozen=false;}
     });
     adopt.hidden=true;dialog.append(label,adopt,keep);
-    dialog.addEventListener('cancel',event=>{event.preventDefault();closeDirectAttempt(host);});
+    dialog.addEventListener('cancel',event=>{event.preventDefault();closeDirectAttempt(host,true);});
     const view=openTabs.map(id=>panes.get(id)).filter(pane=>pane?.host===host&&sessionInfo(pane.sid));
     const snapshots=new Map(view.map(pane=>[pane.raw,sessionInfo(pane.sid).session.process_generation]));
     function sameTargets(windows){
@@ -213,6 +226,8 @@
     const subscription={sessions:view.map(pane=>pane.raw),history_after:{}};
     for(const pane of view)if(pane.historyInitialized&&pane.historyCursor)subscription.history_after[pane.raw]={...pane.historyCursor};
     host.directAttempt=attempt;document.body.append(dialog);dialog.showModal();
+    const relayRtt=measuredMs(host.meter.rtt);
+    metrics.directAttempts++;
     try{
       const exchange=sdp=>new Promise((resolve,reject)=>{
         const id='direct-'+crypto.randomUUID();attempt.request={id,resolve};
@@ -220,12 +235,15 @@
         if(!attempt.current()||!send(context,27,{action:'offer',request_id:id,sdp}))reject(new Error('direct_unavailable'));
       });
       const candidate=await window.SmaDirectSwitch.prepare({exchange,iceServers:host.directIceServers,
-        expectedEpoch:epoch,hello:directHello,subscription,relayRtt:host.meter.rtt,signal:abort.signal,
+        expectedEpoch:epoch,hello:directHello,subscription,relayRtt,signal:abort.signal,
         validateCatalog:info=>attempt.current()&&(!installation||info.host_installation_id===installation)&&sameTargets(info.windows)});
       if(!attempt.current()){candidate.cancel();return;}
       attempt.candidate=candidate;adopt.hidden=false;
-      label.textContent='直连可用 · '+Math.round(candidate.directRtt)+' ms'+(candidate.recommended?' · 建议切换':'');
-    }catch{if(attempt.current())label.textContent='直连协商未完成，中继可继续使用。';}
+      metrics.lastDirectMeasurement={relayRttMs:relayRtt,directRttMs:measuredMs(candidate.directRtt),
+        historyReadyMs:measuredMs(candidate.historyReadyMs),hostSetupMs:measuredMs(candidate.hostSetupMs)};
+      const relayMs=relayRtt===null?'':' · '+Math.round(relayRtt)+' ms';
+      label.textContent='中继'+relayMs+' ／ 直连 · '+Math.round(candidate.directRtt)+' ms'+(candidate.recommended?' · 建议切换':'');
+    }catch{if(attempt.current()){metrics.directFailures++;attempt.failed=true;label.textContent='直连协商未完成，中继可继续使用。';}}
   }
   function botAvailable(host){return host?.connected&&host.supported&&host.cockpitInstallationId&&host.capabilities.bots===1&&host.capabilities.workers===1;}
   async function openBots(){
@@ -307,14 +325,28 @@
   }
   function restoreJournalTerminal(pane,remember=true){
     pane.journalInline?.dispose();pane.journalInline=null;pane.journalLayer.hidden=true;pane.el.classList.remove('journal-reading');
+    pane.journalHealthPending=false;pane.journalOpening=null;
     pane.journalReading=false;if(remember)pane.journalPreference=false;
     if(pane.journalToggle){pane.journalToggle.textContent='代码：显示';pane.journalToggle.setAttribute('aria-pressed','true');}
     if(pane.journalOriginal)pane.journalOriginal.hidden=true;
   }
-  async function refreshPaneJournal(pane){
-    if(!pane.journalReading||!pane.journalInline||pane.journalHealthPending)return;
-    pane.journalHealthPending=true;const viewer=pane.journalInline;let target;
-    const current=()=>target&&journalCurrent(target)&&pane.journalReading&&pane.journalInline===viewer;
+  function usesManagedJournalEvents(pane){return isManagedPane(pane)&&supportsManagedEvents(pane.host);}
+  function calibrateManagedJournal(pane,afterEvent=false){
+    if(!pane||pane.sid!==active||!pane.host.connected||!usesManagedJournalEvents(pane))return;
+    if(pane.journalOpening){if(afterEvent)pane.journalOpening.refresh=true;return;}
+    if(pane.journalReading)void refreshPaneJournal(pane,afterEvent);
+    else if(pane.journalPreference)void showPaneJournal(pane);
+  }
+  async function refreshPaneJournal(pane,afterEvent=false){
+    if(!pane.journalReading||!pane.journalInline)return;
+    if(pane.journalHealthPending){
+      if(afterEvent)pane.journalHealthPending.refresh=true;
+      return;
+    }
+    const health={refresh:false},viewer=pane.journalInline;let target;
+    pane.journalHealthPending=health;
+    const current=()=>pane.journalHealthPending===health&&target&&journalCurrent(target)&&
+      pane.journalReading&&pane.journalInline===viewer;
     try{
       target=journalTarget(pane);const manifest=await journalRequest(target,'status',{session_id:pane.raw});
       if(!current())return;
@@ -327,24 +359,38 @@
       }
       if(current())pane.journalManifest=manifest;
     }catch{if(current()){restoreJournalTerminal(pane,false);notice('记录连接不可用，已恢复原始终端。');}}
-    finally{pane.journalHealthPending=false;}
+    finally{
+      const refresh=health.refresh&&current();
+      if(pane.journalHealthPending===health)pane.journalHealthPending=false;
+      if(refresh&&pane.sid===active&&usesManagedJournalEvents(pane))void refreshPaneJournal(pane,true);
+    }
   }
   async function showPaneJournal(pane){
     if(pane.journalReading){restoreJournalTerminal(pane);return;}
+    if(pane.journalOpening)return;
+    const opening={refresh:false};
+    pane.journalOpening=opening;
+    const current=()=>pane.journalOpening===opening&&target&&journalCurrent(target);
     let target;try{
       target=journalTarget(pane);const manifest=await journalRequest(target,'status',{session_id:pane.raw});
-      if(!journalCurrent(target))return;
+      if(!current())return;
       if(!manifest?.journal_id||manifest.source?.bound!==true||manifest.source?.supported!==true||manifest.source?.healthy!==true
         ||manifest.capture_state!=='capturing'||manifest.local_error||manifest.storage?.available!==true){notice('代码折叠不可用：'+(manifest?.source?.reason||'对话来源未绑定、未支持或采集不健康')+'。原始终端保持可用。');return;}
       if(pane.historyMode)exitPaneHistory(pane);
       pane.journalManifest=manifest;pane.journalPreference=true;pane.journalLayer.hidden=false;
       pane.journalInline?.dispose();pane.journalInline=C.createConversationViewer(journalOptions(target,true));
       await pane.journalInline.open({projection:'history',journalId:manifest.journal_id});
-      if(!journalCurrent(target)){restoreJournalTerminal(pane,false);return;}
+      if(!current())return;
       pane.journalInline.setCodeVisible(false);pane.journalReading=true;pane.el.classList.add('journal-reading');
       pane.journalToggle.textContent='代码：折叠';pane.journalToggle.setAttribute('aria-pressed','false');pane.journalOriginal.hidden=false;
       pane.journalOriginal.focus();
-    }catch{if(!target||journalCurrent(target)){restoreJournalTerminal(pane,false);notice('代码折叠不可用：当前主机未支持记录或记录服务不可用。');}}
+    }catch{if(pane.journalOpening===opening&&(!target||current())){restoreJournalTerminal(pane,false);notice('代码折叠不可用：当前主机未支持记录或记录服务不可用。');}}
+    finally{
+      if(pane.journalOpening===opening){
+        pane.journalOpening=null;
+        if(opening.refresh&&pane.journalReading)calibrateManagedJournal(pane);
+      }
+    }
   }
   function openPaneJournal(pane,projection){
     const info=sessionInfo(pane?.sid);
@@ -494,9 +540,10 @@
       host.cockpitInstallationId&&value.host_installation_id!==host.cockpitInstallationId)return;
     const started=performance.now(),controller=pane.managedController;
     const result=controller.applyRuntimeEvent(value);
-    if(result==='reconcile'){metrics.managedEventGaps++;void reconcileManaged(pane);return;}
+    if(result==='reconcile'){metrics.managedEventGaps++;void reconcileManaged(pane);calibrateManagedJournal(pane,true);return;}
     if(result!=='applied')return;
     metrics.managedEventsReceived++;metrics.managedLastEventLatency=performance.now()-started;
+    calibrateManagedJournal(pane,true);
     const snapshot=controller.snapshot();
     if(pane.managedCalibrationPlan?.key==='active'){
       clearTimeout(pane.managedCalibrationTimer);pane.managedCalibrationTimer=null;planManagedCalibration(pane,snapshot);
@@ -588,6 +635,7 @@
     dialog.append(actions,status,button('关闭','关闭新建对话记录模式',()=>dialog.close()));dialog.addEventListener('close',()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();
   }
   function connectionName(host){
+    if(host.directSocket)return '直连';
     if(host.config.code)return '中继';
     const target=new URL(host.config.relay||location.origin,location.origin);
     return ['localhost','127.0.0.1','[::1]','::1'].includes(target.hostname)?'本机':'远端直连';
@@ -619,6 +667,7 @@
   function stopHost(host){
     closeDirectAttempt(host);
     host.directSocket=false;
+    host.transportHandoff=null;
     clearTimeout(host.directHandshakeTimer);
     for(const pane of panes.values())if(pane.host===host)pauseManagedPane(pane);
     rejectJournalHost(host);
@@ -638,9 +687,10 @@
     if(!window.NativeUpdates?.check)return;
     updateCheckPending=true;Promise.resolve(window.NativeUpdates.check()).catch(()=>{}).finally(()=>{updateCheckPending=false;});
   }
-  function connect(host,directSocket=null){
+  function connect(host,directSocket=null,transportHandoff=null){
     stopHost(host);const context=owner(host);
     host.directSocket=Boolean(directSocket);
+    host.transportHandoff=transportHandoff;
     host.helloSent=false;host.subscriptionSignature='';host.phase='connecting';host.error='';host.meter.reset(performance.now(),host.retry);host.rates={tx:0,rx:0};host.pingSentAt=null;
     for(const pane of panes.values())if(pane.host===host){
       pane.resumeControl=pane.resumeControl||host.controls[pane.raw]?.owner===true;
@@ -651,6 +701,12 @@
     const local=tokenlessLocal(host.config),account=!local&&host.config.authMode==='account'?accountFor(url):null;
     if(!local&&host.config.authMode==='account'&&(!host.config.code||!account)){host.phase='auth-failed';host.error='请登录此中继账号并重新选择已授权电脑。';updateConnection();renderHosts();return;}
     host.ws=directSocket||new WebSocket(url);host.ws.binaryType='arraybuffer';metrics.socketsOpened++;renderHosts();updateConnection();
+    const fallback=message=>{
+      if(!validOwner(context))return;
+      const relayHandoff=host.connected?{direction:'directToRelay',startedAt:performance.now()}:null;
+      if(!relayHandoff)metrics.directFailures++;
+      connect(host,null,relayHandoff);notice(message);
+    };
     host.ws.onopen=()=>{if(!validOwner(context))return;if(host.config.code){
       if(host.config.authMode==='account'){if(!accountFor(url)||accountFor(url)!==account){stopAccountHost(host,'账号会话已过期，请重新登录。');return;}socketSend(host,JSON.stringify({op:'phone',code:host.config.code,session:account.session,reliable:true}));}
       else socketSend(host,JSON.stringify({op:'phone',code:host.config.code,token:host.config.token,reliable:true}));
@@ -663,7 +719,11 @@
           const message=JSON.parse(event.data);if(message.op==='ready')handshake(host);else if(message.op==='ui_update')receiveUpdateHint(message);else if(message.error){host.error=String(message.error);updateConnection();}return;
         }
         const {op,payload}=C.unpack(new Uint8Array(event.data));
-        if(op===2||op===7)sync(host,JSON.parse(decoder.decode(payload)),op===2);
+        if(op===2||op===7){
+          const catalog=JSON.parse(decoder.decode(payload));
+          if(directSocket&&op===2&&!host.connected&&!catalog.capabilities?.multiplex){fallback('直连握手未完成，正在回退中继。');return;}
+          sync(host,catalog,op===2);
+        }
         else if(op===20)receiveDaemonLogs(host,JSON.parse(decoder.decode(payload)));
         else if(op===24&&([1,true].includes(host.capabilities.conversation_journal)||host.capabilities.managed_conversation===1)&&payload.length<=196608)receiveJournal(host,JSON.parse(decoder.decode(payload)),event.data.byteLength);
         else if(op===25){const reply=JSON.parse(decoder.decode(payload));if(typeof reply.request==='string'&&urlMenu.pending.delete(reply.request)&&reply.ok!==true)notice(reply.error||'电脑上的默认浏览器未能打开。');}
@@ -691,12 +751,13 @@
           if(barrier){const pane=panes.get(key(host,barrier[2]));if(livePane(pane)&&pane.resizeRequest?.id===Number(barrier[1])){pane.resizeRequest.barrier=true;acceptResize(pane,{},false);drainPane(pane);scheduleFit(pane);}}
           else if(Number(reply)===host.pingSentAt){host.meter.pong(performance.now()-host.pingSentAt,performance.now());updateConnection();updateFooter();}
         }
-      }catch(error){host.error='终端协议错误：'+error.message;updateConnection();}
+      }catch(error){if(directSocket&&!host.connected){fallback('直连握手未完成，正在回退中继。');return;}
+        host.error='终端协议错误：'+error.message;updateConnection();}
     };
     host.ws.onerror=()=>{if(validOwner(context)){host.error='连接失败，正在等待重试';updateConnection();}};
     host.ws.onclose=event=>{
       if(!validOwner(context))return;
-      if(directSocket){connect(host);notice('直连已断开，正在回退中继。');return;}
+      if(directSocket){fallback('直连已断开，正在回退中继。');return;}
       host.daemonInfo=null;invalidateDaemonMonitorHost(host);
       for(const pane of panes.values())if(pane.host===host)pauseManagedPane(pane);
       rejectJournalHost(host);
@@ -706,11 +767,11 @@
       host.error=event.code===4001?(host.config.authMode==='account'?'账号未获此电脑授权，或主机尚未绑定此账号；请联系管理员。':'访问验证失败，请编辑此电脑的房间码和 Token。'):event.code===4004?'对应电脑尚未上线，正在等待。':event.reason||'连接已断开；此电脑输入已暂停';
       updateConnection();renderHosts();updateFooter();updateSessionDots();
       if(host.config.authMode==='account'&&!accountFor(url)){stopAccountHost(host,'账号会话已过期，请重新登录。');return;}
-      if(event.code!==4001){metrics.reconnects++;host.retryTimer=setTimeout(()=>{if(validOwner(context))connect(host);},C.retryDelay(host.retry++));}
+      if(event.code!==4001){metrics.reconnects++;host.retryTimer=setTimeout(()=>{if(validOwner(context))connect(host,null,host.transportHandoff);},C.retryDelay(host.retry++));}
     };
     if(directSocket){
       host.directHandshakeTimer=setTimeout(()=>{
-        if(validOwner(context)&&!host.connected){connect(host);notice('直连握手未完成，正在回退中继。');}
+        if(validOwner(context)&&!host.connected)fallback('直连握手未完成，正在回退中继。');
       },5000);
       handshake(host);
     }
@@ -719,10 +780,12 @@
     const pending=terminateSession,ack=info.close_ack;
     if(ack&&pending?.request&&pending.host===host&&validOwner(pending)&&ack.request===pending.request&&
        ack.session===pending.id&&ack.window_id===pending.windowId&&ack.process_generation===pending.processGeneration)pending.ack=ack;
-    if(greeting&&!host.connected){
+    const connectedNow=greeting&&!host.connected;
+    if(connectedNow){
       clearTimeout(host.directHandshakeTimer);
       if(!info.capabilities?.multiplex){host.error='此电脑后台尚不支持多终端工作区，请更新后台。';host.phase='unsupported';host.ws.onclose=null;host.ws.close();updateConnection();renderHosts();return;}
       host.supported=true;host.connected=true;host.retry=0;host.initialCatalog=true;host.phase='connected';host.error='';userConnectedOnce=true;
+      recordTransportSwitch(host);
       clearInterval(host.pingTimer);ping(host);host.pingTimer=setInterval(()=>ping(host),15000);
     }
     if(!host.supported)return;
@@ -760,6 +823,8 @@
     if(host.nextSplit==='new'){const created=host.catalog.flatMap(win=>win.sessions||[]).find(session=>!host.sessionsBeforeOpen.has(session.id));if(created){host.nextSplit='';openView(key(host,created.id));}}
     for(const pane of panes.values())if(pane.host===host){pane.ready=host.connected&&!pane.writing&&!pane.frames.length&&!pane.replayPending&&!pane.chunkedReplay;setPaneInput(pane);const data=sessionInfo(pane.sid);if(data){pane.title.textContent=data.win.title+'（'+agentType(data.session,data.win.title)+'）';TabThemes.apply(pane.title.parentElement,data.win.tab_theme);updateAgentMode(pane);}drainPane(pane);void ensureManaged(pane);}
     renderTree();renderTabs();renderHosts();renderDaemonMonitor();if(layoutChanged)renderLayout();subscribe();updateConnection();updateFooter();if(greeting||host.id==='local')refreshDirectories();
+    const currentPane=panes.get(active);
+    if(connectedNow&&currentPane?.host===host)calibrateManagedJournal(currentPane);
     scheduleVisibleFit();
   }
   function recoverPane(pane){
@@ -1195,11 +1260,13 @@
     active=sid;selectedHost=panes.get(sid).host.id;panes.get(sid).host.selectedGroup=sessionInfo(sid).win.group;updateConnection();renderHosts();
     if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;}
     renderTree();renderTabs();renderLayout();subscribe();focusPaneInput(panes.get(sid));
+    if(changed)calibrateManagedJournal(panes.get(sid));
     $('app').classList.remove('mobile-sidebar');
   }
   function replaceLeaf(tree,find,replacement){if(typeof tree==='string')return tree===find?replacement:tree;if(!tree)return replacement;return {...tree,a:replaceLeaf(tree.a,find,replacement),b:replaceLeaf(tree.b,find,replacement)};}
   function prune(tree,sid){if(typeof tree==='string')return tree===sid?null:tree;if(!tree)return null;const a=prune(tree.a,sid),b=prune(tree.b,sid);return a&&b?{...tree,a,b}:a||b;}
   function removeView(sid, redraw=true){
+    const wasActive=active===sid;
     const managedPane=panes.get(sid);if(managedPane)pauseManagedPane(managedPane);
     const journalPane=panes.get(sid);journalPane?.journalDialog?.dispose();journalPane?.journalInline?.dispose();
     openTabs=openTabs.filter(id=>id!==sid);layout=prune(layout,sid);
@@ -1208,15 +1275,17 @@
     // Closed views unsubscribe and release GPU/parser resources. Reopen requests bounded history.
     cancelAnimationFrame(panes.get(sid)?.followFrame);cancelAnimationFrame(panes.get(sid)?.scrollIntentFrame);C.disposePane(panes,sid);
     if(active&&panes.has(active)){selectedHost=panes.get(active).host.id;updateConnection();renderHosts();}
+    if(wasActive)calibrateManagedJournal(panes.get(active));
     if(redraw){renderTree();renderTabs();renderLayout();subscribe();}
   }
-  function activate(sid,focus=true){if(active===sid)return;active=sid;selectedHost=panes.get(sid).host.id;updateConnection();renderHosts();renderTree();renderTabs();if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);updateFooter();focusPaneInput(panes.get(sid),focus);repaintPane(panes.get(sid));}
+  function activate(sid,focus=true){if(active===sid)return;active=sid;selectedHost=panes.get(sid).host.id;updateConnection();renderHosts();renderTree();renderTabs();if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);updateFooter();focusPaneInput(panes.get(sid),focus);repaintPane(panes.get(sid));calibrateManagedJournal(panes.get(sid));}
   function split(direction){
     const candidate=openTabs.find(id=>id!==active&&!visibleIDs().includes(id))||catalog.flatMap(w=>w.sessions||[]).find(s=>s.id!==active&&!visibleIDs().includes(s.id))?.id;
     if(!active||!candidate){notice('先新建另一个终端，再使用分屏。');return;}
     if(!panes.has(candidate))createPane(candidate);if(!openTabs.includes(candidate))openTabs.push(candidate);
     layout=replaceLeaf(layout,active,{direction,ratio:50,a:active,b:candidate});maximized=false;active=candidate;selectedHost=panes.get(candidate).host.id;updateConnection();renderHosts();
     renderTabs();renderTree();renderLayout();subscribe();
+    calibrateManagedJournal(panes.get(candidate));
   }
   function renderLayout(){
     for(const p of panes.values()){p.el.hidden=true;p.el.classList.toggle('active',p.sid===active);}
@@ -2132,7 +2201,7 @@
   };
   for(const [id,projection] of [['journal-history','history'],['journal-conversation','conversation']])if($(id))$(id).onclick=()=>openPaneJournal(panes.get(active),projection);
   const journalHealthTimer=setInterval(()=>{for(const pane of panes.values()){
-    void refreshPaneJournal(pane);
+    if(!usesManagedJournalEvents(pane))void refreshPaneJournal(pane);
     if(isManagedPane(pane)){void ensureManaged(pane);if(!supportsManagedEvents(pane.host))void reconcileManaged(pane);}
   }},3000);
   addEventListener('beforeunload',()=>clearInterval(journalHealthTimer),{once:true});

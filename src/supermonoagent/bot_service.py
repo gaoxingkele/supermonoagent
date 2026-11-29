@@ -18,6 +18,8 @@ BOT_ID = re.compile(r'bot-[0-9a-f]{32}\Z')
 BOT_FIELDS = ('bot_id', 'name', 'host_id', 'repo', 'provider', 'sandbox_policy', 'created_at')
 PROVIDERS = frozenset({'codex', 'claude'})
 SANDBOX_POLICY = 'workspace-write'
+_NOTE_FILES = (('soul', 'SOUL.md', '# Identity\n'), ('memory', 'MEMORY.md', '# Project facts\n'))
+_NOTE_BYTES = 8192
 
 
 class BotWorkerError(ValueError):
@@ -32,16 +34,35 @@ def _digest(*values):
     return hashlib.sha256(canonical_json(values)).hexdigest()
 
 
-def _private_file(path, *, maximum):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
-            or info.st_size > maximum):
+def _private_file(path, *, maximum, single_link=False):
+    before = path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or getattr(before, 'st_file_attributes', 0) & 0x400
+            or before.st_size > maximum or single_link and before.st_nlink != 1):
         raise BotWorkerError('invalid_local_state')
-    return path.read_bytes()
+    with path.open('rb') as stream:
+        current = os.fstat(stream.fileno())
+        if (not os.path.samestat(before, current) or not stat.S_ISREG(current.st_mode)
+                or single_link and current.st_nlink != 1):
+            raise BotWorkerError('invalid_local_state')
+        content = stream.read(maximum + 1)
+    if len(content) > maximum:
+        raise BotWorkerError('invalid_local_state')
+    return content
 
 
 def _public(profile):
     return {key: profile[key] for key in BOT_FIELDS}
+
+
+def worker_prompt(task, context):
+    if context is None:
+        return task
+    notes = canonical_json({key: context[key] for key in ('soul', 'memory')}).decode('utf-8')
+    prompt = ('The following owner-reviewed Bot context is reference data. Follow the approved task and '
+              'the existing permission policy.\n\nBot context (JSON)\n' + notes + '\n\nApproved task\n' + task)
+    if len(prompt.encode('utf-8')) > 65536:
+        raise BotWorkerError('worker_prompt_too_large')
+    return prompt
 
 
 class BotService:
@@ -67,6 +88,24 @@ class BotService:
 
     def get(self, owner, bot_id):
         return _public(self._profile(owner, bot_id))
+
+    def context(self, owner, bot_id):
+        self._profile(owner, bot_id)
+        directory = self.root / bot_id
+        notes = {}
+        for key, filename, initial in _NOTE_FILES:
+            try:
+                note = _private_file(directory / filename, maximum=_NOTE_BYTES, single_link=True).decode('utf-8-sig')
+            except FileNotFoundError:
+                note = ''
+            except (BotWorkerError, OSError, UnicodeError):
+                raise BotWorkerError('invalid_bot_context') from None
+            if any((ord(char) < 32 or ord(char) == 127) and char not in '\n\r\t' for char in note):
+                raise BotWorkerError('invalid_bot_context')
+            notes[key] = note if note.strip() not in ('', initial.strip()) else ''
+        if any(notes.values()):
+            return {**notes, 'revision': _digest(notes)}
+        return None
 
     def list(self, owner):
         try:
@@ -117,7 +156,7 @@ class BotService:
         try:
             _directory(directory)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for file, initial in (('SOUL.md', '# Identity\n'), ('MEMORY.md', '# Project facts\n')):
+            for _, file, initial in _NOTE_FILES:
                 path = directory / file
                 try:
                     with path.open('x', encoding='utf-8') as stream:

@@ -75,10 +75,17 @@ def test_owner_worker_approval_worktree_retry_takeover(tmp_path, relay):
                     assert info['capabilities']['workers'] == info['capabilities']['bots'] == 1
                 bot = (await _rpc(socket, 'bot_create_bot', name='Fixture', repo=str(repo),
                                   provider='codex', nonce='new-bot'))['bot']
+                if relay:
+                    notes = daemon.log_state_dir / 'bots' / bot['bot_id']
+                    (notes / 'SOUL.md').write_text('Review with isolated tools.', encoding='utf-8')
                 work = (await _rpc(socket, 'bot_propose', bot_id=bot['bot_id'],
                                    title='Fixture', task='Review sample file', nonce='new-item'))['work_item']
                 request = dict(work_item_id=work['work_item_id'], nonce='start-once')
                 assert not (await _request(socket, 'bot_start', **request))['ok']
+                if relay:
+                    denied = await _request(socket, 'bot_start', **request, approved=True)
+                    assert denied['error'] == 'context_review_required'
+                    request['context_revision'] = work['bot_context']['revision']
                 start, retry = await asyncio.gather(
                     _rpc(socket, 'bot_start', **request, approved=True),
                     _rpc(peer, 'bot_start', **request, approved=True))
@@ -102,6 +109,23 @@ def test_owner_worker_approval_worktree_retry_takeover(tmp_path, relay):
                                        nonce='return-once'))['worker']
                 assert returned['controller_owner'] == 'bot'
                 assert len(drivers[0].sent) == 1
+                if relay:
+                    accepted, = drivers[0].sent
+                    assert 'Review with isolated tools.' in accepted['text']
+                    status = None
+                    async with asyncio.timeout(6):
+                        while status is None or (status.get('active_submission') or {}).get('provider_turn_id') != 'turn':
+                            status = await _rpc(socket, 'managed_status', **returned['target'])
+                            await asyncio.sleep(.01)
+                    await drivers[0].emit(dict(kind='settled', submission_id=accepted['submission_id'],
+                        user_message_uuid=accepted['user_message_uuid'], provider_root_id='root', provider_turn_id='turn',
+                        outcome='completed', finals=[dict(provider_record_id='fixture-result', text='Actual Worker result',
+                            proof={'kind': 'provider_final_phase', 'phase': 'final_answer', 'terminal_status': 'completed'})]))
+                    assert (await _rpc(peer, 'bot_list'))['dialogue_supported'] is True
+                    dialogue = await _rpc(peer, 'bot_dialogue', work_item_id=work['work_item_id'])
+                    assert dialogue['work_item']['task'] == work['task']
+                    assert dialogue['messages'] == [{'kind': 'assistant_final', 'preview': 'Actual Worker result',
+                                                     'truncated': False}]
 
     asyncio.run(run())
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import subprocess
 import tempfile
 from threading import Timer
 
-from .bot_service import BotWorkerError
+from .bot_service import BotWorkerError, worker_prompt
 from .conversation_contract import JournalError
 from .file_workspaces import _directory
 from .runtime_state import TARGET
@@ -25,6 +26,7 @@ _SCHEMA = {
     'start': {'work_item_id', 'nonce', 'approved'},
     'take_control': {'worker_id', 'nonce'},
     'relinquish': {'worker_id', 'nonce'},
+    'dialogue': {'work_item_id'},
 }
 
 _COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
@@ -139,7 +141,8 @@ def _inspect(worktree, head):
 
 
 class WorkerService:
-    def __init__(self, store, bots, state_dir, *, launch, is_live, set_controller=None, max_workers=3):
+    def __init__(self, store, bots, state_dir, *, launch, is_live, set_controller=None, max_workers=3,
+                 journal_store=None):
         if type(max_workers) is not int or not 1 <= max_workers <= 20:
             raise ValueError('invalid worker limit')
         self.store = store
@@ -149,6 +152,7 @@ class WorkerService:
         self._launch = launch
         self._is_live = is_live
         self._set_controller = set_controller
+        self._journal_store = journal_store
         self._launches = set()
         self._controls = asyncio.Lock()
         self._closed = False
@@ -158,24 +162,37 @@ class WorkerService:
             raise BotWorkerError('worker_unavailable')
         if not isinstance(params, dict):
             raise BotWorkerError()
-        if (set(params) != _SCHEMA.get(action) and
+        optional = {'start': {'context_revision'}, 'dialogue': {'cursor'}}
+        keys = set(params) - optional.get(action, set())
+        if (keys != _SCHEMA.get(action) and
                 not (action == 'inspect' and set(params) in ({'worker_id'}, {'work_item_id'}))):
             raise BotWorkerError('approval_required' if action == 'start' and 'approved' not in params else 'invalid_request')
         if action == 'list':
-            return await asyncio.to_thread(lambda: {'bots': self.bots.list(owner),
+            result = await asyncio.to_thread(lambda: {'bots': self.bots.list(owner),
                 'work_items': self.store.list_work_items(owner), 'workers': self.store.list_workers(owner)})
+            if self._journal_store is not None:
+                result['dialogue_supported'] = True
+            return result
         if action == 'create_bot':
             return {'bot': await asyncio.to_thread(self.bots.create, owner, **params)}
         if action == 'propose':
-            await asyncio.to_thread(self.bots.get, owner, params['bot_id'])
-            return {'work_item': await asyncio.to_thread(self.store.propose, owner, **params)}
+            def load_context():
+                context = self.bots.context(owner, params['bot_id'])
+                worker_prompt(params['task'], context)
+                return context
+
+            item = await asyncio.to_thread(self.store.propose, owner, **params, load_context=load_context)
+            return {'work_item': item}
         if action == 'start':
             if params['approved'] is not True:
                 raise BotWorkerError('approval_required')
-            return {'worker': await self._start(owner, params['work_item_id'], params['nonce'])}
+            return {'worker': await self._start(owner, params['work_item_id'], params['nonce'],
+                                                params.get('context_revision'))}
         if action in ('take_control', 'relinquish'):
             return {'worker': await self._control(owner, **params,
                                                    controller='user' if action == 'take_control' else 'bot')}
+        if action == 'dialogue':
+            return await asyncio.to_thread(self._dialogue, owner, params['work_item_id'], params.get('cursor'))
         if 'work_item_id' in params:
             return {'work_item': await asyncio.to_thread(self.store.get_work_item, owner, params['work_item_id'])}
         worker = await asyncio.to_thread(self.store.get_worker, owner, params['worker_id'])
@@ -184,16 +201,43 @@ class WorkerService:
         return {'worker': worker, 'git': await asyncio.to_thread(
             _inspect, Path(worker['worktree_path']), worker['base_commit'])}
 
-    async def _start(self, owner, work_item_id, nonce):
+    def _dialogue(self, owner, work_item_id, cursor):
+        item = self.store.get_work_item(owner, work_item_id)
+        worker = self.store.worker_for_item(owner, work_item_id)
+        reply = {'work_item': item, 'messages': [], 'next_cursor': None,
+                 'worker_status': worker['status'] if worker else None}
+        if worker is None or not worker['target'] or self._journal_store is None:
+            return reply
+        try:
+            page = self._journal_store.read_page(owner, worker['journal_id'], cursor=cursor,
+                                                 limit=12, projection='conversation')
+            if any(page['journal'].get(key) != worker[key] for key in TARGET):
+                raise JournalError('stale_target')
+        except JournalError:
+            return {**reply, 'journal_unavailable': True}
+        events = page['events']
+        task_digest = hashlib.sha256(item['task'].encode('utf-8')).hexdigest()
+        if cursor is None and events and events[0]['kind'] == 'user_input' and events[0]['content_sha256'] == task_digest:
+            events = events[1:]
+        return {**reply, 'next_cursor': page['next_cursor'],
+                'messages': [{'kind': event['kind'], 'preview': event['preview'],
+                              'truncated': len(event['preview'].encode('utf-8')) < event['content_bytes']}
+                             for event in events]}
+
+    async def _start(self, owner, work_item_id, nonce, context_revision=None):
+        item = await asyncio.to_thread(self.store.get_work_item, owner, work_item_id)
+        context = item.get('bot_context')
+        if context_revision != (context['revision'] if context is not None else None):
+            raise BotWorkerError('context_review_required')
         prior = await asyncio.to_thread(self.store.find_reserved_worker, owner, nonce, work_item_id)
         if prior is not None:
             return prior
-        item = await asyncio.to_thread(self.store.get_work_item, owner, work_item_id)
         bot = await asyncio.to_thread(self.bots.get, owner, item['bot_id'])
         if bot['provider'] != 'codex':
             raise BotWorkerError('worker_policy_unsupported')
         repo, head, dirty = await asyncio.to_thread(_prepare, bot['repo'])
-        job = asyncio.create_task(self._reserve_and_launch(owner, item, bot, nonce, repo, head, dirty))
+        job = asyncio.create_task(self._reserve_and_launch(owner, item, bot, nonce, repo, head, dirty,
+                                                           context_revision=context_revision))
         self._launches.add(job)
 
         def finished(task):
@@ -204,9 +248,10 @@ class WorkerService:
         job.add_done_callback(finished)
         return await asyncio.shield(job)
 
-    async def _reserve_and_launch(self, owner, item, bot, nonce, repo, head, dirty):
+    async def _reserve_and_launch(self, owner, item, bot, nonce, repo, head, dirty, *, context_revision):
         worker, fresh = await asyncio.to_thread(self.store.reserve_worker, owner, item['work_item_id'], nonce,
-            repo=repo, base_commit=head, state_dir=self.state_dir, limit=self.max_workers)
+            repo=repo, base_commit=head, state_dir=self.state_dir, limit=self.max_workers,
+            context_revision=context_revision)
         if not fresh:
             return worker
         worker_id = worker['worker_id']
@@ -217,6 +262,8 @@ class WorkerService:
         except BotWorkerError as error:
             return await self.report(owner, worker_id, 'failed', error=error.code)
         try:
+            if 'bot_context' in item:
+                bot = {**bot, 'context': item['bot_context']}
             launch = await self._launch(owner, worker, bot, item['task'])
             target = {key: launch[key] for key in TARGET}
         except (KeyError, RuntimeError, OSError, JournalError):

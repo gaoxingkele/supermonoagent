@@ -12,6 +12,7 @@ import os
 import secrets
 import socket
 import struct
+import sys
 import tempfile
 import time
 import webbrowser
@@ -324,7 +325,8 @@ class Daemon:
                             self.log_state_dir, launch=self._launch_worker,
                             is_live=lambda worker: self._worker_target(worker) is not None,
                             set_controller=self._set_worker_controller,
-                            max_workers=int(os.environ.get('SUPERMONO_WORKER_LIMIT', '3')))
+                            max_workers=int(os.environ.get('SUPERMONO_WORKER_LIMIT', '3')),
+                            journal_store=self.journals.store)
                     except Exception:
                         LOGGER.warning('worker_unavailable reason=initialization_failed')
         return self.journals
@@ -580,10 +582,11 @@ class Daemon:
                 'bot_list': set(),
                 'bot_create_bot': {'name', 'repo', 'provider', 'nonce'},
                 'bot_propose': {'bot_id', 'title', 'task', 'nonce'},
-                'bot_start': {'work_item_id', 'nonce', 'approved'},
+                'bot_start': {'work_item_id', 'nonce', 'approved', 'context_revision'},
                 'bot_take_control': {'worker_id', 'nonce'},
                 'bot_relinquish': {'worker_id', 'nonce'},
                 'bot_inspect': {'worker_id', 'work_item_id'},
+                'bot_dialogue': {'work_item_id', 'cursor'},
             }
             fields.update(bot_fields)
             if (set(body) - {'request_id', 'action', 'params'} or not isinstance(action, str)
@@ -1632,6 +1635,30 @@ async def log_daemon_status(daemon: Daemon, interval: float = 15) -> None:
         await asyncio.sleep(interval)
 
 
+def configure_direct_routes(daemon: Daemon, explicit_peer: Path | None, stun_servers) -> None:
+    """Configure the startup opt-in without making Direct a Relay dependency."""
+    installed_stun = os.environ.get('SUPERMONO_DIRECT_STUN_SERVERS')
+    if explicit_peer is None and not installed_stun:
+        return
+    try:
+        from .direct_routes import DirectRoutes
+
+        if explicit_peer is None:
+            if not getattr(sys, 'frozen', False):
+                raise ValueError('bundled_direct_responder_unavailable')
+            peer = Path(sys.executable).with_name('sma-direct.exe')
+            if peer.is_symlink() or getattr(peer, 'is_junction', lambda: False)():
+                raise ValueError('invalid_bundled_direct_responder')
+            stun_servers = json.loads(installed_stun)
+            if not isinstance(stun_servers, list):
+                raise ValueError('invalid_installed_direct_stun')
+        else:
+            peer = explicit_peer
+        daemon.direct_routes = DirectRoutes(daemon, peer, stun_servers)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        LOGGER.warning('direct_unavailable error=%s', type(error).__name__)
+
+
 def main() -> None:
     global STATE
     parser = argparse.ArgumentParser(description="SuperMonoAgent host")
@@ -1645,8 +1672,8 @@ def main() -> None:
     parser.add_argument("--state-dir", help="Isolated state directory; ignores global token-file defaults unless --token-file is explicit")
     parser.add_argument("--receive-dir", help="Preset folder for received clipboard files; defaults to the state directory's received-files folder")
     parser.add_argument("--no-relay", action="store_true", help="Do not load saved outbound relays")
-    parser.add_argument('--direct-peer', type=Path, help='Explicit QA WebRTC responder executable')
-    parser.add_argument('--direct-stun', default=[], action='append', help='Opt-in STUN URI for the QA responder')
+    parser.add_argument('--direct-peer', type=Path, help='Explicit optional WebRTC responder executable')
+    parser.add_argument('--direct-stun', default=[], action='append', help='Opt-in STUN URI for the WebRTC responder')
     log_window = parser.add_mutually_exclusive_group()
     log_window.add_argument('--log-window', dest='log_window', action='store_true', default=None, help='Open the independent scrolling daemon log window')
     log_window.add_argument('--no-log-window', dest='log_window', action='store_false', help='Keep file logs without opening a window')
@@ -1722,9 +1749,6 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     daemon = Daemon(token)
-    if args.direct_peer:
-        from .direct_routes import DirectRoutes
-        daemon.direct_routes = DirectRoutes(daemon, args.direct_peer, args.direct_stun)
     if args.receive_dir:
         daemon.receive_dir = Path(args.receive_dir).absolute()
     daemon.allowed_origins = args.allowed_origin
@@ -1740,6 +1764,7 @@ def main() -> None:
 
     async def run() -> None:
         daemon.hub.attach_loop(asyncio.get_running_loop())
+        configure_direct_routes(daemon, args.direct_peer, args.direct_stun)
         daemon.sync_relays()
         heartbeat = None
         try:

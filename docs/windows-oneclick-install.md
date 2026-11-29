@@ -57,7 +57,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Progr
   Update.ps1                  # 完整程序更新
   current.json
   previous.json                # 更新已有版本时保留
-  config.json                 # 只有路径和中继地址，不含 Token 值
+  config.json                 # 路径、中继地址及可选直连设置，不含 Token 值
 %USERPROFILE%\.supermonoagent\
   token.txt                   # 新注入时仅当前用户与 SYSTEM 可读写
   token-source.json
@@ -67,6 +67,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Progr
 卸载入口登记在当前用户的应用列表。卸载保留用户状态、外部凭据与运行中的版本，不结束任何进程；小型卸载支持脚本可保留供后续清理。`previous.json` 不是已经完成的原生启动失败自动回退功能，UI 热更新回退仍由现有独立机制负责。
 
 管理员隔离验证可运行 `Install.ps1 -InstallRoot ... -StateDir ... -NoLaunch -NoShortcuts -NoRegistry`；普通安装直接双击 `Install.cmd` 即可。
+
+### 可选 WebRTC 直连
+
+含 WebRTC 响应器的完整安装包支持主机管理员手动启用直连。默认使用中继。需要启用时，在安装目录的 `config.json` 中保留现有配置，添加 `"direct_webrtc": true`。如需 STUN，在同一文件添加 `direct_stun_servers` 字符串数组，可配置至多四条 `stun:` 地址。省略该数组时使用本地 ICE 候选地址。
+
+通过普通 SuperMonoAgent 快捷方式启动一个新的本机后台后，获得授权的新版查看端可以对经中继连接的房间点击「尝试直连」。已有后台与终端继续运行，等后台可正常结束后再启动以应用设置。实际 WebRTC 协商只在查看端主动尝试时开始。配置 `"direct_webrtc": false` 可恢复默认设置。如果响应器缺失或配置无效，后台仍可通过中继连接。
 
 ## 开发者打包
 

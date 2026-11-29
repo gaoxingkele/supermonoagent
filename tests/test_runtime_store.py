@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 from threading import Barrier
 
 import pytest
@@ -11,9 +13,11 @@ def propose(store, nonce='proposal', *, owner='owner', title='任务'):
     return store.propose(owner, 'bot1', title, 'Review the sample project.', nonce)
 
 
-def reserve(store, item, nonce='start', *, owner='owner', limit=3, base_commit='1' * 40):
+def reserve(store, item, nonce='start', *, owner='owner', limit=3, base_commit='1' * 40,
+            context_revision=None):
     return store.reserve_worker(owner, item['work_item_id'], nonce, repo=store.path.parent / 'repo',
-                                base_commit=base_commit, state_dir=store.path.parent, limit=limit)
+                                base_commit=base_commit, state_dir=store.path.parent, limit=limit,
+                                context_revision=context_revision)
 
 
 def test_proposal_and_launch_nonces_survive_restart(tmp_path):
@@ -65,6 +69,35 @@ def test_concurrent_start_intent_serializes_across_store_instances(tmp_path):
     assert sorted(fresh for _, fresh in outcomes) == [False, True]
     assert outcomes[0][0] == outcomes[1][0]
     assert len(first.list_workers('owner')) == 1
+
+
+def test_context_proposal_fails_closed_on_legacy_status_and_requires_revision(tmp_path):
+    directory = tmp_path / 'runtime'
+    store = RuntimeStore(directory)
+    context = {'revision': 'b' * 64, 'soul': 'Review carefully.', 'memory': 'Use the isolated repo.'}
+    item = store.propose('owner', 'bot1', 'Context', 'Original task.', 'with-context', load_context=lambda: context)
+    legacy = propose(store, 'legacy-proposal')
+    assert item['status'] == 'awaiting_approval'
+    statuses = {row['work_item_id']: row['status'] for row in store.list_work_items('owner')}
+    assert statuses == {item['work_item_id']: 'awaiting_approval', legacy['work_item_id']: 'awaiting_approval'}
+    with closing(sqlite3.connect(store.path)) as db, db:
+        assert db.execute('SELECT status FROM work_items WHERE work_item_id=?', (item['work_item_id'],)).fetchone() == (
+            'awaiting_context_approval',)
+        # Model a pending context item produced by an earlier development build.
+        db.execute("UPDATE work_items SET status='awaiting_approval' WHERE work_item_id=?", (item['work_item_id'],))
+    store = RuntimeStore(directory)
+    with closing(sqlite3.connect(store.path)) as db:
+        assert dict(db.execute('SELECT work_item_id,status FROM work_items')) == {
+            item['work_item_id']: 'awaiting_context_approval', legacy['work_item_id']: 'awaiting_approval',
+        }
+    assert store.get_work_item('owner', item['work_item_id']) == item
+    for revision in (None, 'a' * 64):
+        with pytest.raises(RuntimeStoreError, match='context_review_required'):
+            reserve(store, item, context_revision=revision)
+    assert store.find_reserved_worker('owner', 'start', item['work_item_id']) is None
+    worker, fresh = reserve(store, item, context_revision=context['revision'])
+    assert fresh and reserve(store, item, context_revision=context['revision']) == (worker, False)
+    assert reserve(store, legacy, 'plain-start')[1]
 
 
 def test_capacity_is_host_wide_and_failed_reservation_can_retry(tmp_path):

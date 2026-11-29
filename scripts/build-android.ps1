@@ -1,5 +1,6 @@
 param([string]$ToolsRoot = "", [switch]$Bootstrap, [string]$ConnectionDefaults = "", [string]$OutputDir = "",
-      [string]$CockpitFeedbackQaProfile = "", [string]$QaVersion = "", [int]$QaVersionCode = 0)
+      [string]$CockpitFeedbackQaProfile = "", [string]$QaVersion = "", [int]$QaVersionCode = 0,
+      [string]$ReleaseVersion = "", [int]$ReleaseVersionCode = 0)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 New-Item -ItemType Directory -Force (Join-Path $repoRoot '.omx') | Out-Null
@@ -55,6 +56,15 @@ $androidNamespace = 'http://schemas.android.com/apk/res/android'
 $nextCode = [int]$manifestXml.manifest.GetAttribute('versionCode', $androidNamespace) + 1
 $currentVersion = [version]$manifestXml.manifest.GetAttribute('versionName', $androidNamespace)
 $nextVersion = '{0}.{1}.{2}' -f $currentVersion.Major, $currentVersion.Minor, ($currentVersion.Build + 1)
+if ($ReleaseVersion -or $ReleaseVersionCode) {
+    if ($qaProfile -or $ReleaseVersion -notmatch '^\d+\.\d+\.\d+$' -or $ReleaseVersionCode -lt ($nextCode - 1) -or
+        [version]$ReleaseVersion -lt $currentVersion -or
+        ([version]$ReleaseVersion -gt $currentVersion -and $ReleaseVersionCode -eq ($nextCode - 1))) {
+        throw 'An explicit native release requires a valid version and a version code that preserves Android update ordering.'
+    }
+    $nextVersion = $ReleaseVersion
+    $nextCode = $ReleaseVersionCode
+}
 if ($QaVersion -or $QaVersionCode) {
     if (!$qaProfile -or $QaVersion -notmatch '^\d+\.\d+\.\d+$' -or $QaVersionCode -lt 1) {
         throw 'An explicit QA version requires a feedback QA profile, a numeric A.B.C version, and a positive code.'

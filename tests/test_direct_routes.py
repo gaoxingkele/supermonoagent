@@ -71,6 +71,31 @@ def test_desktop_manual_direct_action_falls_back_in_the_same_workspace():
             }"""
             sessions[1][0].pty.inbox.put(b'BEFORE-CUTOVER\r\n')
             await page.wait_for_function('(' + marker_count + ') ("BEFORE-CUTOVER") === 1')
+            await page.evaluate("""() => {
+                const prepare=SmaDirectSwitch.prepare,open=SmaDirectTransport.open;
+                window.shadowQA={history:[]};
+                SmaDirectTransport.open=async args=>{
+                    const result=await open(args);
+                    result.socket.addEventListener('message',event=>{
+                        const frame=TerminalClient.unpack(event.data);
+                        if(frame.op===23){
+                            const item=TerminalClient.historyPayload(frame.payload);
+                            shadowQA.history.push({kind:item.context.kind,end:item.context.end_position,
+                                epoch:item.context.epoch,size:item.bytes.length});
+                        }
+                    });
+                    return result;
+                };
+                SmaDirectSwitch.prepare=async args=>{
+                    shadowQA.cursor=Object.values(args.subscription.history_after||{}).map(x=>x.position);
+                    const validator=args.validateCatalog;
+                    args.validateCatalog=info=>{
+                        shadowQA.ends=args.subscription.sessions.map(id=>info.controls?.[id]?.history_end);
+                        return validator(info);
+                    };
+                    try{return await prepare(args);}catch(err){shadowQA.error=err.code;throw err;}
+                };
+            }""")
             await page.locator('#app-menu-toggle').click()
             assert not routes.peers
             await page.locator('#menu-direct').click()
@@ -78,7 +103,7 @@ def test_desktop_manual_direct_action_falls_back_in_the_same_workspace():
             try:
                 await dialog.locator('button').filter(has_text='切换直连').click(timeout=14000)
             except Exception as error:
-                raise AssertionError(await dialog.inner_text()) from error
+                raise AssertionError((await dialog.inner_text(), await page.evaluate('window.shadowQA'))) from error
             await page.wait_for_function('id=>{const h=smaWorkspace.connections.get(id);return h?.connected&&h.directSocket}',
                                          arg=host_id)
             assert len(routes.peers) == 1

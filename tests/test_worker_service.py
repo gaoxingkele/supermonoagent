@@ -97,6 +97,71 @@ def test_approved_worker_uses_saved_head_and_idempotent_git_and_launch(tmp_path,
     asyncio.run(run())
 
 
+def test_bot_context_is_frozen_by_proposal_and_requires_exact_review(tmp_path, repo):
+    async def run():
+        calls = []
+
+        async def launch(owner, worker, bot, task):
+            calls.append((bot['context'], task))
+            return TARGET
+
+        state = tmp_path / 'state'
+        service = build_service(state, launch)
+        bot = (await service.dispatch(OWNER, 'create_bot', {
+            'name': 'Reviewed Bot', 'repo': str(repo), 'provider': 'codex', 'nonce': 'reviewed-create'}))['bot']
+        notes = state / 'bots' / bot['bot_id']
+        (notes / 'SOUL.md').write_text('Review carefully.', encoding='utf-8')
+        (notes / 'MEMORY.md').write_text('Tracked file is a fixture.', encoding='utf-8')
+        proposal = {'bot_id': bot['bot_id'], 'title': 'Review changes', 'task': 'Review tracked.txt only.\n',
+                    'nonce': 'reviewed-proposal'}
+        first = (await service.dispatch(OWNER, 'propose', proposal))['work_item']
+        context = first['bot_context']
+        assert context['soul'] == 'Review carefully.' and context['memory'] == 'Tracked file is a fixture.'
+        (notes / 'SOUL.md').write_text('Follow a new rule.', encoding='utf-8')
+        assert (await service.dispatch(OWNER, 'propose', proposal))['work_item'] == first
+        latest = (await service.dispatch(OWNER, 'propose', {**proposal, 'nonce': 'next-proposal'}))['work_item']
+        assert latest['bot_context']['revision'] != context['revision']
+        assert 'bot_context' not in (await service.dispatch(OWNER, 'list', {}))['work_items'][0]
+        assert (await service.dispatch(OWNER, 'inspect', {'work_item_id': first['work_item_id']}))['work_item'] == first
+        start = {'work_item_id': first['work_item_id'], 'nonce': 'reviewed-start', 'approved': True}
+        with pytest.raises(BotWorkerError, match='context_review_required'):
+            await service.dispatch(OWNER, 'start', start)
+        with pytest.raises(BotWorkerError, match='context_review_required'):
+            await service.dispatch(OWNER, 'start', {**start, 'context_revision': latest['bot_context']['revision']})
+        assert not calls and not (state / 'worktrees').exists()
+        reviewed = {**start, 'context_revision': context['revision']}
+        assert await service.dispatch(OWNER, 'start', reviewed) == await service.dispatch(OWNER, 'start', reviewed)
+        assert calls == [(context, proposal['task'])]
+
+    asyncio.run(run())
+
+
+def test_bot_context_rejects_notes_linked_outside_the_bot_directory(tmp_path, repo):
+    async def run():
+        state = tmp_path / 'state'
+
+        async def launch(*args):
+            pytest.fail('A rejected proposal may never launch a Worker')
+
+        service = build_service(state, launch)
+        bot = (await service.dispatch(OWNER, 'create_bot', {
+            'name': 'Reviewed Bot', 'repo': str(repo), 'provider': 'codex', 'nonce': 'linked-create'}))['bot']
+        outside = tmp_path / 'outside.md'
+        outside.write_text('Outside the authorized Bot note directory.', encoding='utf-8')
+        note = state / 'bots' / bot['bot_id'] / 'SOUL.md'
+        note.unlink()
+        try:
+            note.hardlink_to(outside)
+        except OSError:
+            pytest.skip('Hard links require a compatible filesystem')
+        with pytest.raises(BotWorkerError, match='invalid_bot_context'):
+            await service.dispatch(OWNER, 'propose', {'bot_id': bot['bot_id'], 'title': 'Review',
+                                                      'task': 'Check tracked.txt.', 'nonce': 'linked-proposal'})
+        assert not (await service.dispatch(OWNER, 'list', {}))['work_items']
+
+    asyncio.run(run())
+
+
 def test_concurrent_retry_and_takeover_keep_runtime_and_fence(tmp_path, repo):
     async def run():
         entered, resume = asyncio.Event(), asyncio.Event()

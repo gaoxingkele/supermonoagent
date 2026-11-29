@@ -19,6 +19,7 @@ from .conversation_sources import joined_io
 from .conversation_store import managed_creation_ids
 from .hub import Session
 from .managed_events import ManagedEvents
+from .bot_service import BotWorkerError, worker_prompt
 from .managed_process import ManagedPty, sanitize_render_text
 from .runtime_state import TARGET, ManagedRuntimeSnapshot
 
@@ -45,6 +46,7 @@ class _WorkerLaunch:
     nonce: str
     text: str | None = field(repr=False)
     on_status: object = field(repr=False)
+    provider_text: str | None = field(default=None, repr=False)
     initial_allowed: bool = True
     initial_submission_id: str | None = None
     initial_dispatched: bool = False
@@ -233,7 +235,7 @@ class ManagedConversationService:
                 raise JournalError('worker_requires_takeover')
 
     async def _handle(self, action, params, owner, token, rooms, authorize, *, event_cursor=False,
-                      worker_bot=False):
+                      worker_bot=False, worker_provider_text=None):
         if not authorize():
             raise JournalError('not_authorized')
         if action == 'create_managed':
@@ -328,7 +330,8 @@ class ManagedConversationService:
                 except JournalError:
                     await self._settle_local(c, 'interrupted', 'recording_failed')
                     raise
-                self._job(c, self._dispatch(c, receipt, params['text']))
+                text = worker_provider_text if worker_bot and worker_provider_text is not None else params['text']
+                self._job(c, self._dispatch(c, receipt, text))
                 return receipt
             else:
                 self._check(c, owner, token, rooms, authorize, healthy=True)
@@ -395,12 +398,20 @@ class ManagedConversationService:
             # A provider must prove its effective confinement before running a Worker task.
             raise JournalError('worker_policy_unsupported')
         self._validate_text(task)
+        bot_context = bot.get('context')
+        try:
+            provider_text = worker_prompt(task, bot_context) if bot_context is not None else None
+        except BotWorkerError as error:
+            raise JournalError(error.code) from None
         attempt = checked_id(worker['attempt_id'])
         metadata['controller_owner'] = 'bot'
         key = hashlib.sha256(canonical_json([metadata['worker_id'], attempt])).hexdigest()[:48]
         params = dict(session_id=metadata['worker_id'], process_generation=attempt,
             provider=bot['provider'], nonce='worker-create-' + key)
-        context = hashlib.sha256(canonical_json([metadata['bot_id'], metadata['work_item_id'], task])).hexdigest()
+        identity = [metadata['bot_id'], metadata['work_item_id'], task]
+        if bot_context is not None:
+            identity.append(bot_context['revision'])
+        context = hashlib.sha256(canonical_json(identity)).hexdigest()
         request = dict(anchor_window_id='worker-context-' + context, anchor_session_id=params['session_id'],
             anchor_process_generation=params['process_generation'], provider=params['provider'],
             cwd=worker['worktree_path'], room=room)
@@ -413,7 +424,7 @@ class ManagedConversationService:
             except Exception:
                 return False
 
-        launch = _WorkerLaunch(metadata, 'worker-task-' + key, task, on_status)
+        launch = _WorkerLaunch(metadata, 'worker-task-' + key, task, on_status, provider_text=provider_text)
         result = await self._create(params, owner, token, (room,), worker_authorized,
             worker_context=(request, group_id, launch, bot['sandbox_policy']))
         if result['state'] == 'ambiguous':
@@ -749,9 +760,10 @@ class ManagedConversationService:
             worker = c.worker
             if worker is not None:
                 text, worker.text = worker.text, None
+                provider_text, worker.provider_text = worker.provider_text, None
                 try:
                     await self._handle('submit_managed', dict(c.target, nonce=worker.nonce, text=text),
-                        c.owner, token, (c.room,), c.authorized, worker_bot=True)
+                        c.owner, token, (c.room,), c.authorized, worker_bot=True, worker_provider_text=provider_text)
                 except JournalError as error:
                     if error.code != 'worker_initial_fenced':
                         raise

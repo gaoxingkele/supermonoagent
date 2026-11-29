@@ -95,7 +95,17 @@ function Get-SmaLaunchPlan([string]$Root) {
     $arguments = @('workspace')
     if (!$desktop) { $arguments = @('browser', '--workspace') }
     $arguments += @('--relay', $configuration.relay, '--token-file', $tokenFile, '--state-dir', $state)
-    return @{ Executable = $executable; Arguments = $arguments; WorkingDirectory = $versionPath; StateDir = $state; Mode = $(if ($desktop) { 'workspace' } else { 'browser' }) }
+    $directStun = $null
+    $direct = $configuration.PSObject.Properties['direct_webrtc']
+    if ($null -ne $direct -and $direct.Value -is [bool] -and $direct.Value) {
+        $stun = $configuration.PSObject.Properties['direct_stun_servers']
+        if ($null -eq $stun) { $directStun = '[]' }
+        elseif ($stun.Value -is [array] -and $stun.Value.Count -le 4 -and
+                @($stun.Value | Where-Object { $_ -isnot [string] -or $_.Length -gt 256 }).Count -eq 0) {
+            $directStun = ConvertTo-Json -InputObject $stun.Value -Compress
+        }
+    }
+    return @{ Executable = $executable; Arguments = $arguments; WorkingDirectory = $versionPath; StateDir = $state; DirectStun = $directStun; Mode = $(if ($desktop) { 'workspace' } else { 'browser' }) }
 }
 function Get-SmaUpdateMutexName([string]$Root) {
     $hash = [Security.Cryptography.SHA256]::Create()
@@ -146,11 +156,17 @@ function Invoke-SmaLaunch([string]$Root) {
         if (Test-SmaMainWindow) { $activated = Show-SmaMainWindow;[void](Start-SmaUpdateWorker $Root);return @{ started = $false; reason = 'existing-main-window'; activated = $activated } }
         $plan = Get-SmaLaunchPlan $Root
         $oldState = [Environment]::GetEnvironmentVariable('SUPERMONO_STATE_DIR', 'Process')
+        $oldDirectStun = [Environment]::GetEnvironmentVariable('SUPERMONO_DIRECT_STUN_SERVERS', 'Process')
         try {
             [Environment]::SetEnvironmentVariable('SUPERMONO_STATE_DIR', $plan.StateDir, 'Process')
+            $directStun = if ($plan.ContainsKey('DirectStun')) { $plan.DirectStun } else { $null }
+            [Environment]::SetEnvironmentVariable('SUPERMONO_DIRECT_STUN_SERVERS', $directStun, 'Process')
             $arguments = ($plan.Arguments | ForEach-Object { ConvertTo-SmaArgument $_ }) -join ' '
             $process = Start-Process -FilePath $plan.Executable -ArgumentList $arguments -WorkingDirectory $plan.WorkingDirectory -WindowStyle Hidden -PassThru
-        } finally { [Environment]::SetEnvironmentVariable('SUPERMONO_STATE_DIR', $oldState, 'Process') }
+        } finally {
+            [Environment]::SetEnvironmentVariable('SUPERMONO_STATE_DIR', $oldState, 'Process')
+            [Environment]::SetEnvironmentVariable('SUPERMONO_DIRECT_STUN_SERVERS', $oldDirectStun, 'Process')
+        }
         if ($plan.Mode -eq 'workspace') {
             $deadline = [DateTime]::UtcNow.AddSeconds(20)
             while (!$process.HasExited -and !(Test-SmaMainWindow) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }

@@ -1,5 +1,6 @@
 """Worker startup, durable submission, and physical controller handoff."""
 import asyncio
+import base64
 
 import pytest
 
@@ -74,6 +75,30 @@ def test_worker_has_one_managed_target_and_tracks_durable_completion(tmp_path):
             async with asyncio.timeout(3):
                 while not fixture.drivers[0].closed:
                     await asyncio.sleep(.001)
+        finally:
+            await fixture.finish()
+
+    asyncio.run(run())
+
+
+def test_reviewed_context_is_sent_to_worker_but_original_journal_input_is_preserved(tmp_path):
+    async def run():
+        fixture = worker_fixture(tmp_path)
+        context = {'revision': 'a' * 64, 'soul': 'Review only tracked files.', 'memory': 'Tests use isolated state.'}
+        try:
+            target = fixture.target = await launch(fixture, lambda *args, **fields: None, bot={**BOT, 'context': context})
+            async with asyncio.timeout(3):
+                while not fixture.drivers or not fixture.drivers[0].sent:
+                    await asyncio.sleep(.005)
+            submitted, = fixture.drivers[0].sent
+            assert 'Review only tracked files.' in submitted['text']
+            assert 'Tests use isolated state.' in submitted['text']
+            assert submitted['text'].endswith('Approved worker task')
+            journal_id = target['journal_id']
+            event, = fixture.store.read_page('owner', journal_id, projection='conversation')['events']
+            content = fixture.store.read_content('owner', journal_id, event['content_id'])
+            assert event['kind'] == 'user_input'
+            assert base64.b64decode(content['data_base64']).decode('utf-8') == 'Approved worker task'
         finally:
             await fixture.finish()
 

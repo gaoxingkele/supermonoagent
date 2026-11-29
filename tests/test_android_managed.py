@@ -142,6 +142,8 @@ class EventManagedFixture(ManagedFixture):
         super().__init__()
         self.cursor = dict(host_installation_id='event-host', runtime_epoch='event-boot', revision=1)
         self.status_reads = 0
+        self.reader_status_reads = 0
+        self.journal_event = None
 
     def catalog(self):
         value = super().catalog()
@@ -149,11 +151,21 @@ class EventManagedFixture(ManagedFixture):
         value['host_installation_id'] = self.cursor['host_installation_id']
         return value
 
+    def manifest(self, jid):
+        value = super().manifest(jid)
+        if self.journal_event and self.created and jid == self.created['journal_id']:
+            value['last_seq'] = self.journal_event['seq']
+        return value
+
     def query(self, action, params):
         value = super().query(action, params)
         if action == 'managed_status':
             self.status_reads += 1
             value.update(self.cursor)
+        elif self.created and action == 'status' and params.get('session_id') == self.created['session_id']:
+            self.reader_status_reads += 1
+        elif self.created and action == 'read_page' and params.get('journal_id') == self.created['journal_id'] and self.journal_event:
+            value['events'].append(self.journal_event)
         return value
 
 
@@ -334,15 +346,33 @@ async def check_runtime_events(playwright):
                 await page.locator('#new-interaction-mode').select_option('managed')
                 await page.locator('#new').click()
                 await page.wait_for_function('MobileTerminal.active === "managed-session" && !document.getElementById("quick-send").disabled')
+                await page.wait_for_function('!document.getElementById("journal-reading").hidden')
                 assert fixture.status_reads == 1
-                await page.wait_for_timeout(2200)
-                assert fixture.status_reads == 1
+                reader_start = fixture.reader_status_reads
+                assert reader_start > 0
+                await page.wait_for_timeout(2800)
+                assert fixture.status_reads == 1 and fixture.reader_status_reads == reader_start
                 target_fields = ('window_id', 'session_id', 'journal_id', 'process_generation')
                 target = {field: fixture.created[field] for field in target_fields}
                 assert any(frame[4] == 1 and json.loads(frame[5:]).get('managed_events') == 1
                            for frame in outgoing if isinstance(frame, bytes))
 
-                fixture.cursor['revision'] = 3
+                fixture.journal_event = dict(event_id='event-backed-final', seq=8, kind='assistant_final',
+                                             actor='assistant', origin='claude', state='confirmed',
+                                             proof='provider_final_phase', preview='Android reader updated from OP26')
+                await page.locator('#journal-reading [data-event-id="managed-journal-e4"]').evaluate(
+                    'node=>{node.parentElement.scrollTop=0;}')
+                fixture.cursor['revision'] = 2
+                snapshot = ManagedFixture.query(fixture, 'managed_status', target)
+                for socket in list(fixture.terminals):
+                    await socket.send(packed(26, dict(snapshot, **fixture.cursor)))
+                reader = page.locator('#journal-reading')
+                await reader.get_by_text('本地：已记录至 #8', exact=False).wait_for(timeout=2200)
+                assert fixture.status_reads == 1 and fixture.reader_status_reads == reader_start + 1
+                await reader.get_by_role('button', name='有新记录，加载更新').click()
+                await reader.locator('[data-event-id="event-backed-final"]').wait_for()
+
+                fixture.cursor['revision'] = 4
                 fixture.managed_state = 'running'
                 payload = packed(26, dict(**target, **fixture.cursor, resync=True))
                 for socket in list(fixture.terminals):
@@ -353,6 +383,7 @@ async def check_runtime_events(playwright):
 
                 await page.evaluate('MobileTerminal.reconnect()')
                 await page.wait_for_function('MobileTerminal.ready && MobileTerminal.metrics.managedStatusRequests === 3')
+                await page.locator('#journal-reading [data-event-id="event-backed-final"]').wait_for()
                 expected = dict(**fixture.cursor, journal_id=target['journal_id'], process_generation=target['process_generation'])
                 assert any(frame[4] == 16 and json.loads(frame[5:]).get('managed_after', {}).get(target['session_id']) == expected
                            for frame in outgoing if isinstance(frame, bytes))

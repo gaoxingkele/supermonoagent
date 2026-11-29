@@ -17,6 +17,8 @@ from .runtime_state import TARGET
 _LIST_LIMIT = 50
 _TITLE_MAX_CHARS = 200
 _TASK_MAX_BYTES = 64 * 1024
+_PENDING_APPROVAL = 'awaiting_approval'
+_PENDING_CONTEXT_APPROVAL = 'awaiting_context_approval'
 _TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
 _CONTROLLED = frozenset({'starting', 'running', 'waiting_user'})
 _WORK_ITEM_STATUS = {'starting': 'queued', 'unverifiable': 'waiting_user'}
@@ -58,7 +60,10 @@ def _text(value, maximum, *, multiline=False):
 
 def _project_work_item(row, *, full=True):
     excluded = {'owner'} if full else {'owner', 'task'}
-    return {key: row[key] for key in row.keys() if key not in excluded}
+    item = {key: row[key] for key in row.keys() if key not in excluded}
+    if item['status'] == _PENDING_CONTEXT_APPROVAL:
+        item['status'] = _PENDING_APPROVAL
+    return item
 
 
 def _project_worker(row, *, full=True):
@@ -112,6 +117,15 @@ class RuntimeStore:
                         UNIQUE(owner, work_item_id),
                         FOREIGN KEY(owner, work_item_id) REFERENCES work_items(owner, work_item_id)
                     );
+                    CREATE TABLE IF NOT EXISTS work_item_bot_context (
+                        owner TEXT NOT NULL,
+                        work_item_id TEXT NOT NULL,
+                        revision TEXT NOT NULL,
+                        soul TEXT NOT NULL,
+                        memory TEXT NOT NULL,
+                        PRIMARY KEY(owner, work_item_id),
+                        FOREIGN KEY(owner, work_item_id) REFERENCES work_items(owner, work_item_id)
+                    );
                     CREATE TABLE IF NOT EXISTS intents (
                         owner TEXT NOT NULL,
                         nonce TEXT NOT NULL,
@@ -124,6 +138,12 @@ class RuntimeStore:
                     CREATE INDEX IF NOT EXISTS workers_recent ON workers(owner, created_at DESC);
                     CREATE INDEX IF NOT EXISTS workers_status ON workers(status);
                 ''')
+                # Normalize pending records created by earlier context-enabled
+                # candidates. A rolled-back Worker cannot approve this status.
+                db.execute('''UPDATE work_items SET status=? WHERE status=? AND EXISTS (
+                       SELECT 1 FROM work_item_bot_context AS context
+                       WHERE context.owner=work_items.owner AND context.work_item_id=work_items.work_item_id)''',
+                           (_PENDING_CONTEXT_APPROVAL, _PENDING_APPROVAL))
             private_file(self.path)
         except (JournalError, OSError):
             raise RuntimeStoreError('storage_unavailable') from None
@@ -188,13 +208,27 @@ class RuntimeStore:
 
     def get_work_item(self, owner, work_item_id):
         with self._connection() as db:
-            return _project_work_item(self._row(db, 'work_items', _text(owner, 512), _id(work_item_id)))
+            return self._work_item(db, _text(owner, 512), _id(work_item_id))
+
+    def _work_item(self, db, owner, work_item_id):
+        item = _project_work_item(self._row(db, 'work_items', owner, work_item_id))
+        context = db.execute('''SELECT revision,soul,memory FROM work_item_bot_context
+                                WHERE owner=? AND work_item_id=?''', (owner, work_item_id)).fetchone()
+        if context is not None:
+            item['bot_context'] = dict(context)
+        return item
+
+    def worker_for_item(self, owner, work_item_id):
+        with self._connection() as db:
+            row = db.execute('SELECT * FROM workers WHERE owner=? AND work_item_id=?',
+                             (_text(owner, 512), _id(work_item_id))).fetchone()
+            return _project_worker(row) if row is not None else None
 
     def get_worker(self, owner, worker_id):
         with self._connection() as db:
             return _project_worker(self._row(db, 'workers', _text(owner, 512), _id(worker_id)))
 
-    def propose(self, owner, bot_id, title, task, nonce):
+    def propose(self, owner, bot_id, title, task, nonce, *, load_context=None):
         owner, bot_id, nonce = _text(owner, 512), _id(bot_id), _id(nonce)
         title = _text(title, 4 * _TITLE_MAX_CHARS)
         if len(title) > _TITLE_MAX_CHARS:
@@ -203,11 +237,17 @@ class RuntimeStore:
         with self._connection(write=True) as db:
             work_item_id, digest = self._intent(db, owner, nonce, 'propose', [bot_id, title, task])
             if work_item_id is None:
+                context = load_context() if load_context is not None else None
                 work_item_id = uuid.uuid4().hex
+                status = _PENDING_CONTEXT_APPROVAL if context is not None else _PENDING_APPROVAL
                 db.execute('''INSERT INTO work_items(owner,work_item_id,bot_id,title,task,status,created_at)
-                    VALUES (?,?,?,?,?,'awaiting_approval',?)''', (owner, work_item_id, bot_id, title, task, time.time()))
+                    VALUES (?,?,?,?,?,?,?)''', (owner, work_item_id, bot_id, title, task, status, time.time()))
+                if context is not None:
+                    db.execute('''INSERT INTO work_item_bot_context(owner,work_item_id,revision,soul,memory)
+                                  VALUES (?,?,?,?,?)''', (owner, work_item_id, context['revision'],
+                                                         context['soul'], context['memory']))
                 self._remember(db, owner, nonce, 'propose', digest, work_item_id)
-            return _project_work_item(self._row(db, 'work_items', owner, work_item_id))
+            return self._work_item(db, owner, work_item_id)
 
     def find_reserved_worker(self, owner, nonce, work_item_id):
         owner, nonce, work_item_id = _text(owner, 512), _id(nonce), _id(work_item_id)
@@ -217,10 +257,15 @@ class RuntimeStore:
                 return _project_worker(self._row(db, 'workers', owner, worker_id))
         return None
 
-    def reserve_worker(self, owner, work_item_id, nonce, *, repo, base_commit, state_dir, limit=3):
+    def reserve_worker(self, owner, work_item_id, nonce, *, repo, base_commit, state_dir, limit=3,
+                       context_revision=None):
         owner, work_item_id, nonce = _text(owner, 512), _id(work_item_id), _id(nonce)
         with self._connection(write=True) as db:
             item = self._row(db, 'work_items', owner, work_item_id)
+            context = db.execute('SELECT revision FROM work_item_bot_context WHERE owner=? AND work_item_id=?',
+                                 (owner, work_item_id)).fetchone()
+            if context_revision != (context['revision'] if context is not None else None):
+                raise RuntimeStoreError('context_review_required')
             # Repo and revision come from the host after explicit approval. A retry
             # identifies that approval even if the repo has since changed or moved.
             worker_id, digest = self._intent(db, owner, nonce, 'start_worker', [work_item_id])
@@ -228,7 +273,8 @@ class RuntimeStore:
                 return _project_worker(self._row(db, 'workers', owner, worker_id)), False
             if db.execute('SELECT 1 FROM workers WHERE owner=? AND work_item_id=?', (owner, work_item_id)).fetchone():
                 raise RuntimeStoreError('worker_exists')
-            if item['status'] != 'awaiting_approval':
+            expected_status = _PENDING_CONTEXT_APPROVAL if context is not None else _PENDING_APPROVAL
+            if item['status'] != expected_status:
                 raise RuntimeStoreError('invalid_transition')
             if type(limit) is not int or limit < 1:
                 raise RuntimeStoreError()
