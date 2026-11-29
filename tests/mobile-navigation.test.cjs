@@ -11,6 +11,7 @@ function client(){
     constructor(){this.value='';this.children=[];this.hidden=false;this.attributes={};this.dataset={};}
     replaceChildren(...children){this.children=children;}
     append(...children){this.children.push(...children);}
+    insertBefore(child,reference){const index=this.children.indexOf(reference);this.children.splice(index<0?this.children.length:index,0,child);}
     setAttribute(name,value){this.attributes[name]=value;}
     addEventListener(){} showModal(){} close(){} reset(){} focus(){}
   }

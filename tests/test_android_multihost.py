@@ -130,6 +130,17 @@ async def check(playwright):
                         await page.wait_for_function('MobileTerminal.ready && MobileTerminal.hosts.every(h=>h.connected)')
                         assert await page.locator('#draft').input_value() == 'other unsent draft'
                         assert await page.locator('.xterm').count() == 1
+                        # A restart can leave the room absent during a fresh phone handshake.
+                        jobs[1].cancel()
+                        await asyncio.gather(jobs[1], return_exceptions=True)
+                        await wait_for(lambda: 'room-1' not in relay.rooms)
+                        await page.evaluate('MobileTerminal.reconnect()')
+                        await page.wait_for_function('MobileTerminal.hosts[1].status.startsWith("验证失败")')
+                        before_connections = await page.evaluate('MobileTerminal.metrics.connections')
+                        jobs[1] = asyncio.create_task(relay_uplink(daemons[1], url, 'room-1', '1'))
+                        await page.wait_for_function('MobileTerminal.ready && MobileTerminal.hosts.every(h=>h.connected)')
+                        assert await page.evaluate('MobileTerminal.metrics.connections') == before_connections + 1
+                        assert await page.locator('#draft').input_value() == 'other unsent draft'
                         await page.tap('#sessions')
                         assert 'Project 0' in await page.locator('#session-list').inner_text()
                         assert 'Project 1' in await page.locator('#session-list').inner_text()

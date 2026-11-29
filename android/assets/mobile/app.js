@@ -123,7 +123,7 @@
     for(const key of [...uncertainDrafts.keys(),...uncertainModelCommands]){try{if(JSON.parse(key)[0]===host)forgetNativeScope(key);}catch{}}
   }
   function setHostToken(host,token){
-    if(hostTokens.get(host)!==token)connections.get(host)?.managedCursors?.clear();
+    if(hostTokens.get(host)!==token){const c=connections.get(host);if(c){c.managedCursors?.clear();c.directoryAuthRetry=null;}}
     if(hostTokens.has(host)&&hostTokens.get(host)!==token){if(selected().host.id===host){composerSubmit.cancel('authorization_changed');if(typeof mobileFeedbackQa!=='undefined')mobileFeedbackQa?.invalidate();}clearNativeUncertainty(host);}
     hostTokens.set(host,token);
   }
@@ -822,7 +822,17 @@
       }catch(e){stopSocket(c);hostState(c,'终端数据异常: '+e.message);}
     };
     ws.onerror=()=>{if(current())hostState(c,'网络不可用');};
-    ws.onclose=event=>{if(!current())return;stopSocket(c);hostState(c,event.code===4001?'验证失败，请更新令牌':event.code===4004?'电脑离线 · 等待重连':'已断线 · 等待重连');if(!paused&&event.code!==4001)c.retryTimer=setTimeout(()=>connect(c),C.retryDelay(c.retry++));};
+    ws.onclose=event=>{
+      if(!current())return;
+      if(event.code===4001&&c.directoryAuthRetry==='eligible'){
+        c.directoryAuthRetry=c.connected&&c.directoryOnline!==false?'needs-offline':'waiting';
+      }
+      stopSocket(c);
+      hostState(c,event.code===4001?'验证失败，请更新令牌':event.code===4004?'电脑离线 · 等待重连':'已断线 · 等待重连');
+      if(paused)return;
+      if(event.code===4001&&c.directoryAuthRetry)refreshWatchers();
+      if(event.code!==4001)c.retryTimer=setTimeout(()=>connect(c),C.retryDelay(c.retry++));
+    };
   }
   // Only explicit profiles grant directory access. Discovered rooms never become
   // credential roots, nor persist tokens or room lists across a UI navigation.
@@ -839,7 +849,18 @@
       if(!entry||typeof entry.code!=='string'||!entry.code||entry.code.length>128)continue;
       if(!roomCodeAllowed(w.url,entry.code))continue;
       const known=w.known.filter(h=>h.code===entry.code);
-      for(const h of known){const c=connection(h);c.directoryOnline=entry.online===true;if(entry.online===true){c.machine=String(entry.machine||'');c.project=String(entry.project||'');}}
+      for(const h of known){
+        const c=connection(h);c.directoryOnline=entry.online===true;
+        if(entry.online!==true){if(c.directoryAuthRetry==='needs-offline')c.directoryAuthRetry='waiting';continue;}
+        c.machine=String(entry.machine||'');c.project=String(entry.project||'');
+        // A missing room and a rejected token both close with 4001. Retry one
+        // handshake only after the directory confirms this room and credential.
+        if(c.directoryAuthRetry==='waiting'&&!c.socket&&discovery&&Number.isInteger(entry.token_index)
+          && entry.token_index>=0&&entry.token_index<w.tokens.length
+          && w.tokens[entry.token_index]===hostTokens.get(h.id)){
+          c.directoryAuthRetry=null;connect(c);
+        }
+      }
       if(known.length||!discovery||entry.online!==true||!Number.isInteger(entry.token_index)||entry.token_index<0||entry.token_index>=w.tokens.length)continue;
       const id='discovered:'+JSON.stringify([w.url,entry.code]);
       // Match canonical transport identity, including migrated legacy profiles.
@@ -935,7 +956,7 @@
   function updateHistoryQuality(){const text=selected().historyQuality.get(active)||'';$('history-quality').textContent=text;$('history-quality').hidden=!text;}
   function sync(info,c=selected()){
     if(!info.capabilities?.multiplex){stopSocket(c);hostState(c,'后台版本不兼容');return;}
-    if(!c.connected){c.connected=true;c.retry=0;c.status='已连接';c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
+    if(!c.connected){c.connected=true;c.retry=0;c.status='已连接';c.directoryAuthRetry=c.host.code&&!c.host.autoDirectory?'eligible':null;c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
     if(info.error)c.status=String(info.error);c.capabilities=info.capabilities||c.capabilities;
     if(info.windows||Object.hasOwn(info,'host_installation_id'))c.cockpitInstallationId=typeof info.host_installation_id==='string'?info.host_installation_id:'';
     if(info.controls)c.controls=info.controls;

@@ -8,7 +8,7 @@
 | P1 运行时事件 | 0.2.85 后台候选，随后双端界面候选 | 试点验证通过，公开发布并入 P2 |
 | P2 统一状态 | 0.2.85 完整候选，验证后逐端升级 | stable 已发布，现场核对通过 |
 | P3 WebRTC 验证 | 独立 QA 包、状态目录和 Relay 测试房间 | 同 LAN、5G、IPv6 实测通过，真实对称 NAT 待验收 |
-| P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | Windows 与 Relay 验证通过，待实体 Android |
+| P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | Windows/Android 5G 闭环通过，0.2.86 stable 已发布 |
 | P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | 待 P4 |
 | P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 待 P5 |
 
@@ -132,4 +132,12 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 - 从签名 APK 读取实际封装的界面资源，用 390 像素宽的 Chromium 经 WebSocket 连接隔离主机。创建、批准、接管、重连保留控制权、交还与工作树查看均通过。证据见 `.omx/artifacts/orca-p4-release/loop/android-packaged-browser.json`。
 - Windows 验收房间到期退出，凭据与临时状态已清理。授权目录返回空列表，Relay 健康检查返回 HTTP 200。证据见 `.omx/artifacts/orca-p4-release/loop/windows-summary.json`。
 - 首版 Worker 使用经版本校验的 Codex 0.167.0。真实进程测试单独提供了该版本，本机日常 CLI 环境仍需确认匹配的 app-server 可用。Windows Claude Worker 的隔离策略暂不支持。
-- P4 的实体 Android 门槛包括通过 5G 和 Relay 创建 Bot、确认启动 Worker、接管及重连恢复。手机经 ADB 可见，独立 QA 应用仍为 0.2.85，系统等待侧载确认。完成该门槛后再推进 stable 与 P5。
+- Android 0.2.86 独立 QA（构建 89）经 5G NR、阿里云 Relay 和 Windows 家庭 WLAN 完成创建、确认、启动、接管、普通重连保留控制权及交还。主机重启前后读回同一 Worker、worktree 和最终答复，恢复后没有新会话。旧客户端遇到 Relay 房间暂时消失时收到 4001，停在重连之前。证据见 `.omx/artifacts/orca-p4-release/loop/android-first-runtime-reopen.json`。
+- Android 客户端现在等待同一连接范围的 Relay 目录确认房间恢复，并只发起一次新的认证握手。真实 Relay 测试覆盖房间退场与重新注册，15 项 Python 集成和 215 项 Node 回归通过。正式 Android 0.2.86 APK（构建 88）的证书与手机上原有正式应用一致。
+- 修复版独立 QA（构建 90）用同一部手机和 5G NR 复验通过。主机故意下线后重新注册，手机无需点击重连便建立新连接，并打开同一个 Worker 的已完成记录及工作树。主机从同一 SQLite 读回同一 Worker 与 attempt、唯一最终答复，重启没有创建新会话。证据为 `.omx/artifacts/orca-p4-release/loop/android-5g-worker.json`、`windows-runtime-reopen.json` 和 `windows-summary.json`。
+
+### 0.2.86 stable 现场发布
+
+- 阿里云已发布 Windows 安装包、双端 UI 与正式 Android APK。公网回读的两份清单和四种产物均与本地候选逐字节一致，Relay 健康检查为 200。证据为 `.omx/artifacts/orca-p4-release/production-release.json`。
+- Windows 本机安装指针切至 0.2.86，保留原主机 PID、状态和现有三个会话。本机已校验并安装 Worker 依赖的 Codex 0.167.0 到对应的独立版本目录。仍在运行的旧 daemon 尚未协商 Worker，切换需等会话退出。证据为 `.omx/artifacts/orca-p4-release/windows-final/desktop-production-install.json` 和 `provider-readback.json`。
+- 正式 Android APK 已发起本机同签名更新，等待系统确认后回读原生版本、签名 UI 与 5G 连接。
