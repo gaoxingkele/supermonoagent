@@ -156,7 +156,11 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 
 - 混合版本验证覆盖旧客户端与启用直连的新主机、新客户端与默认关闭的主机，以及双方协商。无权或不同房间的查看端无法影响发起端的尝试。取消、超时、并行 Relay 查看和 Worker 同一回执均有回归覆盖。
 
-- 窄屏和窗口尺寸变化、后台挂起、Relay 优先恢复、ICE 失败和迟到信令丢弃的自动化回归通过。实体手机进入后台时关闭 Direct，返回 QA 应用可经 Relay 打开原终端和历史。实际休眠断开已观测。唤醒后系统锁屏生效，唤醒恢复和独立进程重开仍待回读。记录为 `.omx/artifacts/orca-p6-release/physical-android-lifecycle.json`。
-- 使用当前 Pion 源码离线构建 UDP4-only 测试件，重复构建字节一致。对称 NAT 虚拟拓扑和对照组复跑通过。实际 5G IPv4 失败和 STUN 不可达测试另行留证。记录为 `.omx/artifacts/orca-p6-release/ipv4-only/`。
+- 窄屏和窗口尺寸变化、后台挂起、Relay 优先恢复、ICE 失败和迟到信令丢弃的自动化回归通过。实体手机进入后台时关闭 Direct，返回 QA 应用可经 Relay 打开原终端和历史。强制重开独立 QA 进程，也从 Relay 找回原终端和历史。实际休眠断开已观测。最后一次唤醒后，安全锁屏等待用户解锁，同一房间保留至本轮试验期限。记录为 `.omx/artifacts/orca-p6-release/physical-android-lifecycle.json`。
+- 使用当前 Pion 源码离线构建 UDP4-only 测试件，重复构建字节一致。对称 NAT 虚拟拓扑和对照组复跑通过。实际 5G 的 IPv4-only 对照约 6.56 秒完成直连准备。改为不可达 STUN 后约 10.19 秒超时，原会话继续走 Relay，且未自动重试。记录为 `.omx/artifacts/orca-p6-release/physical-android-ipv4_nat.json` 和 `physical-android-unreachable_stun.json`。
+- 实体手机从 5G NR 切至已核对的 Windows 家庭 Wi-Fi，再回到 5G NR，原终端可用，直连仍保持。手机网络恢复测试前设置。证据见 `.omx/artifacts/orca-p6-release/physical-android-network-flip.json`。
 - 原生 Windows 签名包在隔离目录完成 0.2.86 → 0.2.87 → 0.2.86。切换期间已连接的 daemon 保持原进程并回复 PONG。安装标识和凭据保持一致，两个版本默认均使用 Relay。证据见 `.omx/artifacts/orca-p6-release/windows-rollback/verification.json`。
+- 经真实阿里云测试房间重开隔离 Windows 主机。旧 Direct 关闭，原安装标识和房间恢复，运行代次与终端进程代次更新。约 3.8 秒后收到新 Relay PONG。试验房间及凭据已回收。证据见 `.omx/artifacts/orca-p6-release/loop/windows-reopen-direct.json`。
+- 30 分钟本机 Relay 稳定性测试完成。10 个托管页签保持就绪，空闲固定状态查询、运行态事件、重连和浏览器错误均为零。结束后 10 轮测试提交各派发一次。证据见 `.omx/artifacts/orca-p6-release/relay-soak.json`。
+- 带诊断输出的全量重跑完成，2149 项通过、155 项跳过、72 个子测试通过。混合版本和直连定向回归在提供真实签名 APK 与 Pion 可执行文件后，39 项及 5 个子测试通过。证据见 `.omx/artifacts/orca-p5-release/p6-full-pytest.xml` 和 `.omx/artifacts/orca-p6-release/targeted-regression.xml`。
 - Android 正式 0.2.87 原生包（构建 89）、Windows 原生包及双端签名 UI 已上传阿里云隔离候选目录，六份产物逐项哈希一致。stable 两份清单保持原字节，Relay 健康检查为 HTTP 200。证据见 `.omx/artifacts/orca-p6-release/remote-qa-staged.json`。
