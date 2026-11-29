@@ -9,8 +9,8 @@
 | P2 统一状态 | 0.2.85 完整候选，验证后逐端升级 | stable 已发布，现场核对通过 |
 | P3 WebRTC 验证 | 独立 QA 包、状态目录和 Relay 测试房间 | 同 LAN、5G、IPv6 实测通过，真实对称 NAT 待验收 |
 | P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | Windows/Android 5G 闭环通过，0.2.86 stable 已发布 |
-| P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | 双端已接入，待实体 Android 5G 验收 |
-| P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 待 P5 |
+| P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | Windows 与实体 Android 5G 已通过 |
+| P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 回归与故障矩阵执行中 |
 
 ## P0 连接与会话边界
 
@@ -150,4 +150,13 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 - Windows 工作台实测菜单切换、直连中输出、断线回退，以及同一会话输出游标连续。另一个 Windows 查看端经真实阿里云 Relay 完成信令，Pion 直连成功，另外一个 Relay 查看者持续收到 PONG。该同机 Windows 对照的 Relay RTT 约 101.3 ms，Direct RTT 约 2.35 ms。证据见 `.omx/artifacts/orca-p5-release/loop/windows-cloud-direct.json`。
 - 38 项 Python 定向回归、236 项 Node 测试及 3 项 Go 测试通过。复核发现备用连接保持原订阅时会跳过切换间隙的输出。正式接管前清除预读订阅，接管后从最新 Relay 游标重订阅。交接修正后复跑 15 项直连 Python 和全部 236 项 Node 测试通过。签名 Windows 包在隔离目录完成安装与 WebView2 启动。
 - 从构建 92 的签名 APK 载入原界面资源，使用窄屏 Edge 与真实 Pion 验证手动切换、强制断线和自动回退。宿主关闭时排空响应器输出并等待正在取消的启动任务退出。最新直连 Python 测试 18 项通过。真实手机验收仍使用后续 5G 闭环。
-- 实体 Android 5G 至 Windows 家庭 WLAN 的 P5 手动切换和自动回退仍需用修正后的签名 QA 构建 92 复验。通过 P5 后再做 P6 的网络失败、并发查看者及发布矩阵。0.2.87 产物留在本地 QA，stable 使用 0.2.86。
+- 实体 Android 签名 QA 构建 92 经 5G NR 到 Windows 家庭 WLAN 通过。冷启动使用 Relay，尝试期间中继仍可用。应用 RTT 读数为中继 117 ms、直连 62 ms。用户确认切换用时 164 ms。强制关闭直连后，930 ms 内回到 Relay，保留同一终端与历史，且没有再次发起打洞。证据见 `.omx/artifacts/orca-p5-release/loop/android-direct-5g.json`。0.2.87 产物仍处 QA，stable 使用 0.2.86。
+
+## P6 稳定化与发布预检
+
+- 混合版本验证覆盖旧客户端与启用直连的新主机、新客户端与默认关闭的主机，以及双方协商。无权或不同房间的查看端无法影响发起端的尝试。取消、超时、并行 Relay 查看和 Worker 同一回执均有回归覆盖。
+
+- 窄屏和窗口尺寸变化、后台挂起、Relay 优先恢复、ICE 失败和迟到信令丢弃的自动化回归通过。实体手机进入后台时关闭 Direct，返回 QA 应用可经 Relay 打开原终端和历史。实际休眠断开已观测。唤醒后系统锁屏生效，唤醒恢复和独立进程重开仍待回读。记录为 `.omx/artifacts/orca-p6-release/physical-android-lifecycle.json`。
+- 使用当前 Pion 源码离线构建 UDP4-only 测试件，重复构建字节一致。对称 NAT 虚拟拓扑和对照组复跑通过。实际 5G IPv4 失败和 STUN 不可达测试另行留证。记录为 `.omx/artifacts/orca-p6-release/ipv4-only/`。
+- 原生 Windows 签名包在隔离目录完成 0.2.86 → 0.2.87 → 0.2.86。切换期间已连接的 daemon 保持原进程并回复 PONG。安装标识和凭据保持一致，两个版本默认均使用 Relay。证据见 `.omx/artifacts/orca-p6-release/windows-rollback/verification.json`。
+- Android 正式 0.2.87 原生包（构建 89）、Windows 原生包及双端签名 UI 已上传阿里云隔离候选目录，六份产物逐项哈希一致。stable 两份清单保持原字节，Relay 健康检查为 HTTP 200。证据见 `.omx/artifacts/orca-p6-release/remote-qa-staged.json`。

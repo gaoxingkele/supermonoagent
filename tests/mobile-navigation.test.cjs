@@ -15,7 +15,7 @@ function client({room='',directSwitch}={}){
     setAttribute(name,value){this.attributes[name]=value;}
     addEventListener(){} showModal(){} close(){} reset(){} focus(){}
   }
-  const nodes=new Map(),storage=new Map(),sockets=[];
+  const nodes=new Map(),storage=new Map(),sockets=[],resizes=[];
   const get=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
   class Socket{
     constructor(url){this.url=url;this.sent=[];this.readyState=1;sockets.push(this);}
@@ -26,14 +26,15 @@ function client({room='',directSwitch}={}){
     addEventListener(){},history:{replaceState(){}},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
     TerminalClient:{pack:(op,value)=>({op,value}),unpack:value=>value,retryDelay:()=>100,secureEndpoint:TerminalClient.secureEndpoint},MobileCore,
     TextEncoder,TextDecoder,URL,Uint8Array,Uint32Array,AbortController,crypto:webcrypto,WebSocket:Socket,performance:{now:()=>10},SmaDirectSwitch:directSwitch,
-    ResizeObserver:class{observe(){}},setTimeout:()=>1,clearTimeout(){},setInterval:()=>2,clearInterval(){},cancelAnimationFrame(){}};
+    ResizeObserver:class{constructor(callback){this.callback=callback;}observe(node){if(node===get('screen'))resizes.push(this.callback);}},
+    setTimeout:()=>1,clearTimeout(){},setInterval:()=>2,clearInterval(){},cancelAnimationFrame(){}};
   context.window=context;
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../android/assets/mobile/app.js'),'utf8'),context);
   const add=(name,token)=>{
     get('host-name').value=name;get('host-endpoint').value='https://other:5678';get('host-code').value='room';get('host-token').value=token;
     get('host-form').onsubmit({preventDefault(){}});
   };
-  return {get,storage,sockets,add,terminal:context.MobileTerminal};
+  return {get,storage,sockets,add,terminal:context.MobileTerminal,resize:()=>resizes.forEach(callback=>callback())};
 }
 test('saved computers retain independent transports and scope authentication',()=>{
   const c=client(),home=c.sockets[0];home.onopen();
@@ -56,11 +57,26 @@ test('invalid endpoint cannot create a saved computer or transport',()=>{
   assert.equal(c.sockets.length,1);assert.equal(c.storage.size,0);assert.equal(c.get('host-error').hidden,false);
 });
 
-test('Android keeps Relay through preparation, adopts on confirmation, and falls back once',async()=>{
-  const direct={readyState:1,sent:[],send(value){this.sent.push(value);},close(){this.readyState=3;}};
+function relayFixture(directSwitch){
   const epoch='daemon-generation',installation='signed-host';
   const catalog={windows:[],host_installation_id:installation,
     capabilities:{multiplex:true,direct_webrtc:1},direct_runtime_epoch:epoch,direct_ice_servers:['stun:fixture.invalid:3478']};
+  const c=client({room:'room',directSwitch}),relay=c.sockets[0],encoder=new TextEncoder(),decoder=new TextDecoder();
+  const frame=(socket,op,value)=>socket.onmessage({data:{op,payload:encoder.encode(typeof value==='string'?value:JSON.stringify(value))}});
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const handshake=socket=>{socket.onopen();socket.onmessage({data:'{"op":"ready"}'});frame(socket,2,catalog);};
+  const payload=(socket,op)=>JSON.parse(decoder.decode(socket.sent.findLast(packet=>packet.op===op).value));
+  const attempt=()=>{button.onclick();frame(relay,11,decoder.decode(relay.sent.findLast(packet=>packet.op===10).value));};
+  const lastRelay=()=>c.sockets.filter(socket=>socket.binaryType==='arraybuffer').at(-1);
+  handshake(relay);
+  c.get('options').onclick();
+  const setting=id=>c.get('settings-dialog').children.find(child=>child.id==='mobile-direct-'+id);
+  const button=setting('primary');
+  return {c,relay,epoch,catalog,frame,flush,handshake,payload,attempt,lastRelay,button,setting};
+}
+
+for(const stoppedBy of ['transport loss','backgrounding'])test(`Android keeps Relay through preparation and adopts explicitly before ${stoppedBy}`,async()=>{
+  const direct={readyState:1,sent:[],send(value){this.sent.push(value);},close(){this.readyState=3;}};
   let prepared=0,activated=0;
   const directSwitch={async prepare(input){
     prepared++;
@@ -72,32 +88,61 @@ test('Android keeps Relay through preparation, adopts on confirmation, and falls
     assert.equal(answer.runtime_epoch,epoch);
     return {socket:direct,directRtt:3,recommended:true,cancel(){direct.close();},async activate(){activated++;return direct;}};
   }};
-  const c=client({room:'room',directSwitch}),relay=c.sockets[0],encoder=new TextEncoder(),decoder=new TextDecoder();
-  const frame=(socket,op,value)=>socket.onmessage({data:{op,payload:encoder.encode(typeof value==='string'?value:JSON.stringify(value))}});
-  const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  relay.onopen();relay.onmessage({data:'{"op":"ready"}'});frame(relay,2,catalog);
-  c.get('options').onclick();
-  const button=c.get('settings-dialog').children.find(child=>child.id==='mobile-direct-primary');
+  const {c,relay,epoch,catalog,frame,flush,handshake,payload,attempt,lastRelay,button}=relayFixture(directSwitch);
   assert.equal(button.textContent,'尝试直连');assert.equal(prepared,0);
-  assert.equal(JSON.parse(decoder.decode(relay.sent.find(packet=>packet.op===1).value)).direct_webrtc,1);
-  button.onclick();
-  frame(relay,11,decoder.decode(relay.sent.findLast(packet=>packet.op===10).value));
-  await flush();
-  const offer=JSON.parse(decoder.decode(relay.sent.findLast(packet=>packet.op===27).value));
+  assert.equal(payload(relay,1).direct_webrtc,1);
+  attempt();await flush();
+  const offer=payload(relay,27);
   assert.equal(offer.action,'offer');
   frame(relay,27,{request_id:offer.request_id,direct_id:'a'.repeat(32),ticket:'B'.repeat(43),sdp:'v=0\r\n',runtime_epoch:epoch});
   await flush();
   assert.equal(button.textContent,'切换直连');assert.equal(prepared,1);assert.equal(activated,0);assert.ok(!relay.closed);
   button.onclick();await flush();
   assert.equal(activated,1);assert.ok(relay.closed);assert.equal(c.terminal.transport,'direct');
-  const hello=JSON.parse(decoder.decode(direct.sent[0].value));
+  const hello=payload(direct,1);
   assert.equal(direct.sent[0].op,1);assert.ok(!Object.hasOwn(hello,'token'));
   frame(direct,2,{...catalog,capabilities:{multiplex:true}});
   assert.equal(c.terminal.connected,true);
-  direct.onclose({code:4000});
-  const fallback=c.sockets.filter(socket=>socket.binaryType==='arraybuffer').at(-1);
+  c.resize();assert.equal(c.terminal.transport,'direct');assert.equal(prepared,1);
+  if(stoppedBy==='backgrounding'){
+    const before=c.sockets.length;
+    c.terminal.pause();assert.equal(direct.readyState,3);assert.equal(c.terminal.connected,false);
+    assert.equal(c.sockets.length,before);c.terminal.resume();
+  }else direct.onclose({code:4000});
+  const fallback=lastRelay();
   assert.notEqual(fallback,relay);assert.equal(c.terminal.transport,'relay');
-  fallback.onopen();fallback.onmessage({data:'{"op":"ready"}'});frame(fallback,2,catalog);
+  handshake(fallback);
   assert.equal(c.terminal.connected,true);assert.equal(c.terminal.transport,'relay');assert.equal(prepared,1);
-  assert.match(c.get('notice').textContent,/已回退中继/);
+  assert.equal(fallback.sent.some(packet=>packet.op===27),false);
+  if(stoppedBy==='transport loss')assert.match(c.get('notice').textContent,/已回退中继/);
+});
+
+test('Android keeps Relay after ICE failure and abandons a manually retried offer when backgrounded',async()=>{
+  let calls=0,retriedSignal,acceptedAnswer=false;
+  const {c,relay,epoch,frame,flush,handshake,payload,attempt,lastRelay,button,setting}=relayFixture({
+    async prepare(input){
+      if(++calls===1)throw Error('private STUN diagnostics');
+      retriedSignal=input.signal;
+      await input.exchange('v=0\r\n');
+      acceptedAnswer=true;
+      assert.fail('an offer cancelled by backgrounding cannot produce an answer');
+    }
+  });
+  attempt();await flush();
+  assert.equal(calls,1);assert.equal(c.terminal.connected,true);assert.equal(relay.closed,undefined);
+  assert.equal(button.textContent,'尝试直连');
+  assert.match(setting('status').textContent,/中继仍在使用/);
+  assert.doesNotMatch(setting('status').textContent,/private|STUN/);
+  assert.equal(relay.sent.some(packet=>packet.op===27),false);
+  attempt();await flush();
+  assert.equal(calls,2);assert.equal(retriedSignal.aborted,false);
+  const offer=payload(relay,27);
+  c.resize();assert.equal(calls,2);assert.equal(retriedSignal.aborted,false);
+  c.terminal.pause();await flush();
+  assert.equal(retriedSignal.aborted,true);assert.ok(relay.closed);
+  c.terminal.resume();const fallback=lastRelay();handshake(fallback);
+  frame(relay,27,{request_id:offer.request_id,direct_id:'a'.repeat(32),ticket:'B'.repeat(43),sdp:'v=0\r\n',runtime_epoch:epoch});
+  await flush();
+  assert.equal(c.terminal.connected,true);assert.equal(c.terminal.transport,'relay');assert.equal(calls,2);assert.equal(acceptedAnswer,false);
+  assert.equal(button.textContent,'尝试直连');assert.equal(fallback.sent.some(packet=>packet.op===27),false);
 });
