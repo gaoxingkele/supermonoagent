@@ -6,7 +6,7 @@ const {webcrypto}=require('node:crypto');
 const MobileCore=require('../android/assets/mobile/mobile-core.js');
 const TerminalClient=require('../src/supermonoagent/static/terminal-client.js');
 
-function client(){
+function client({room='',directSwitch}={}){
   class Element{
     constructor(){this.value='';this.children=[];this.hidden=false;this.attributes={};this.dataset={};}
     replaceChildren(...children){this.children=children;}
@@ -22,10 +22,10 @@ function client(){
     send(value){this.sent.push(value);} close(){this.closed=true;}
   }
   const context={document:{getElementById:get,createElement:()=>new Element(),querySelectorAll:()=>[],addEventListener(){}},
-    location:{hash:'#'+encodeURIComponent(JSON.stringify({endpoint:'https://home:1234',token:'home-secret'})),pathname:'/mobile/index.html'},
+    location:{hash:'#'+encodeURIComponent(JSON.stringify({endpoint:'https://home:1234',token:'home-secret',code:room})),pathname:'/mobile/index.html'},
     addEventListener(){},history:{replaceState(){}},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
-    TerminalClient:{pack:(op,value)=>({op,value}),retryDelay:()=>100,secureEndpoint:TerminalClient.secureEndpoint},MobileCore,
-    TextEncoder,TextDecoder,URL,Uint8Array,Uint32Array,crypto:webcrypto,WebSocket:Socket,performance:{now:()=>0},
+    TerminalClient:{pack:(op,value)=>({op,value}),unpack:value=>value,retryDelay:()=>100,secureEndpoint:TerminalClient.secureEndpoint},MobileCore,
+    TextEncoder,TextDecoder,URL,Uint8Array,Uint32Array,AbortController,crypto:webcrypto,WebSocket:Socket,performance:{now:()=>10},SmaDirectSwitch:directSwitch,
     ResizeObserver:class{observe(){}},setTimeout:()=>1,clearTimeout(){},setInterval:()=>2,clearInterval(){},cancelAnimationFrame(){}};
   context.window=context;
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../android/assets/mobile/app.js'),'utf8'),context);
@@ -33,7 +33,7 @@ function client(){
     get('host-name').value=name;get('host-endpoint').value='https://other:5678';get('host-code').value='room';get('host-token').value=token;
     get('host-form').onsubmit({preventDefault(){}});
   };
-  return {get,storage,sockets,add};
+  return {get,storage,sockets,add,terminal:context.MobileTerminal};
 }
 test('saved computers retain independent transports and scope authentication',()=>{
   const c=client(),home=c.sockets[0];home.onopen();
@@ -54,4 +54,50 @@ test('invalid endpoint cannot create a saved computer or transport',()=>{
   const c=client();c.get('host-name').value='Bad';c.get('host-endpoint').value='https://user:secret@example.test/?token=secret';
   c.get('host-form').onsubmit({preventDefault(){}});
   assert.equal(c.sockets.length,1);assert.equal(c.storage.size,0);assert.equal(c.get('host-error').hidden,false);
+});
+
+test('Android keeps Relay through preparation, adopts on confirmation, and falls back once',async()=>{
+  const direct={readyState:1,sent:[],send(value){this.sent.push(value);},close(){this.readyState=3;}};
+  const epoch='daemon-generation',installation='signed-host';
+  const catalog={windows:[],host_installation_id:installation,
+    capabilities:{multiplex:true,direct_webrtc:1},direct_runtime_epoch:epoch,direct_ice_servers:['stun:fixture.invalid:3478']};
+  let prepared=0,activated=0;
+  const directSwitch={async prepare(input){
+    prepared++;
+    assert.equal(input.expectedEpoch,epoch);
+    assert.deepEqual(Array.from(input.iceServers),catalog.direct_ice_servers);
+    assert.ok(input.validateCatalog(catalog));
+    assert.ok(!input.validateCatalog({...catalog,host_installation_id:'different-host'}));
+    const answer=await input.exchange('v=0\r\n');
+    assert.equal(answer.runtime_epoch,epoch);
+    return {socket:direct,directRtt:3,recommended:true,cancel(){direct.close();},async activate(){activated++;return direct;}};
+  }};
+  const c=client({room:'room',directSwitch}),relay=c.sockets[0],encoder=new TextEncoder(),decoder=new TextDecoder();
+  const frame=(socket,op,value)=>socket.onmessage({data:{op,payload:encoder.encode(typeof value==='string'?value:JSON.stringify(value))}});
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  relay.onopen();relay.onmessage({data:'{"op":"ready"}'});frame(relay,2,catalog);
+  c.get('options').onclick();
+  const button=c.get('settings-dialog').children.find(child=>child.id==='mobile-direct-primary');
+  assert.equal(button.textContent,'尝试直连');assert.equal(prepared,0);
+  assert.equal(JSON.parse(decoder.decode(relay.sent.find(packet=>packet.op===1).value)).direct_webrtc,1);
+  button.onclick();
+  frame(relay,11,decoder.decode(relay.sent.findLast(packet=>packet.op===10).value));
+  await flush();
+  const offer=JSON.parse(decoder.decode(relay.sent.findLast(packet=>packet.op===27).value));
+  assert.equal(offer.action,'offer');
+  frame(relay,27,{request_id:offer.request_id,direct_id:'a'.repeat(32),ticket:'B'.repeat(43),sdp:'v=0\r\n',runtime_epoch:epoch});
+  await flush();
+  assert.equal(button.textContent,'切换直连');assert.equal(prepared,1);assert.equal(activated,0);assert.ok(!relay.closed);
+  button.onclick();await flush();
+  assert.equal(activated,1);assert.ok(relay.closed);assert.equal(c.terminal.transport,'direct');
+  const hello=JSON.parse(decoder.decode(direct.sent[0].value));
+  assert.equal(direct.sent[0].op,1);assert.ok(!Object.hasOwn(hello,'token'));
+  frame(direct,2,{...catalog,capabilities:{multiplex:true}});
+  assert.equal(c.terminal.connected,true);
+  direct.onclose({code:4000});
+  const fallback=c.sockets.filter(socket=>socket.binaryType==='arraybuffer').at(-1);
+  assert.notEqual(fallback,relay);assert.equal(c.terminal.transport,'relay');
+  fallback.onopen();fallback.onmessage({data:'{"op":"ready"}'});frame(fallback,2,catalog);
+  assert.equal(c.terminal.connected,true);assert.equal(c.terminal.transport,'relay');assert.equal(prepared,1);
+  assert.match(c.get('notice').textContent,/已回退中继/);
 });

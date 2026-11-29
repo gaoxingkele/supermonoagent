@@ -91,8 +91,10 @@ foreach ($name in @('index.html', 'app.js', 'app.css', 'mobile-core.js')) {
     Copy-Item -LiteralPath "$repoRoot/android/assets/mobile/$name" -Destination $mobileAssets
 }
 $mobileApp = Join-Path $mobileAssets 'app.js'
-$botsScript = Join-Path $repoRoot 'src/supermonoagent/static/bots.js'
-[IO.File]::AppendAllText($mobileApp, ([Environment]::NewLine + ';' + [Environment]::NewLine + [IO.File]::ReadAllText($botsScript)), [Text.UTF8Encoding]::new($false))
+foreach ($name in @('bots.js', 'direct-transport.js', 'direct-switch.js')) {
+    $source = Join-Path $repoRoot "src/supermonoagent/static/$name"
+    [IO.File]::AppendAllText($mobileApp, ([Environment]::NewLine + ';' + [Environment]::NewLine + [IO.File]::ReadAllText($source)), [Text.UTF8Encoding]::new($false))
+}
 if ($qaProfile) {
     $utf8 = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText((Join-Path $stagedAssets 'cockpit-feedback-qa.json'), ($qaProfile | ConvertTo-Json -Compress), $utf8)

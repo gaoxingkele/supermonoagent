@@ -10,7 +10,7 @@ const app=fs.readFileSync(path.join(__dirname,'../android/assets/mobile/app.js')
 test('Raw mode enables native input without focus, remembers explicit choice, and cannot open Managed input',()=>{
   let managed=false,focuses=0;
   const elements=new Map(),$=id=>{if(!elements.has(id))elements.set(id,{attributes:{},setAttribute(k,v){this.attributes[k]=v;},focus(){focuses++;}});return elements.get(id);};
-  const context={nativeRawInput:false,rawInputPreferences:new Map(),sessionKey:()=> 'session-a',isManagedSession:()=>managed,
+  const context={nativeRawInput:false,rawInputPreferences:new Map(),sessionKey:()=> 'session-a',isManagedSession:()=>managed,selected:()=>({}),
     ready:true,connected:true,submissionPending:()=>false,$,showJournalRaw:()=>{},term:{textarea:{setAttribute(){}},focus(){focuses++;}}};
   vm.createContext(context);vm.runInContext(app.slice(app.indexOf('  function setRawInput('),app.indexOf('  function syncDraftFields(')),context);
   context.setRawInput(true);

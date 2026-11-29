@@ -26,7 +26,7 @@ async def eventually(predicate):
 
 
 @asynccontextmanager
-async def fixture(playwright):
+async def fixture(playwright, *, per_host_state=False):
     with tempfile.TemporaryDirectory(prefix='sma-profile-rooms-') as tmp, patch(
         'supermonoagent.daemon.STATE', Path(tmp)
     ), patch.dict(os.environ, {'SUPERMONO_STATE_DIR': tmp}):
@@ -34,7 +34,10 @@ async def fixture(playwright):
         jobs = []
         try:
             for index in range(2):
-                daemon = Daemon('profile-owner-'+str(index))
+                state = Path(tmp) / str(index) if per_host_state else Path(tmp)
+                state.mkdir(exist_ok=True)
+                with patch('supermonoagent.daemon.STATE', state):
+                    daemon = Daemon('profile-owner-'+str(index))
                 daemons.append(daemon)
                 daemon.hub.persist = False
                 daemon.hub.pty_factory = lambda *_: ControlledPty()

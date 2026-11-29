@@ -3,6 +3,7 @@
   'use strict';
   const $=id=>document.getElementById(id),C=TerminalClient,M=MobileCore;
   const encoder=new TextEncoder(),decoder=new TextDecoder();
+  const directSignalOp=27;
   let config;
   let terminalAction=null;
   let mobileFeedbackQa=null;
@@ -123,7 +124,7 @@
     for(const key of [...uncertainDrafts.keys(),...uncertainModelCommands]){try{if(JSON.parse(key)[0]===host)forgetNativeScope(key);}catch{}}
   }
   function setHostToken(host,token){
-    if(hostTokens.get(host)!==token){const c=connections.get(host);if(c){c.managedCursors?.clear();c.directoryAuthRetry=null;}}
+    if(hostTokens.get(host)!==token){const c=connections.get(host);if(c){if(c.directJob)stopDirectAttempt(c);c.managedCursors?.clear();c.directoryAuthRetry=null;}}
     if(hostTokens.has(host)&&hostTokens.get(host)!==token){if(selected().host.id===host){composerSubmit.cancel('authorization_changed');if(typeof mobileFeedbackQa!=='undefined')mobileFeedbackQa?.invalidate();}clearNativeUncertainty(host);}
     hostTokens.set(host,token);
   }
@@ -242,7 +243,7 @@
     const h=[home,...hosts].find(x=>x.id===id);if(!h||id===hostId)return;
     mobileFeedbackQa?.invalidate();
     if(active)drafts.set(sessionKey(),$('draft').value);
-    const previous=selected();sendHost(previous,16,{sessions:[]});previous.subscription='';
+    const previous=selected();stopDirectAttempt(previous);sendHost(previous,16,{sessions:[]});previous.subscription='';
     disposeTerminal();active='';hostId=id;loadSelected();$('draft').value='';$('quick-draft').value='';notice('');
     if(inventory.length)activate(inventory[0].id);renderHosts();renderList();
   }
@@ -251,7 +252,11 @@
     if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw new Error('无效的服务器地址');
     u.pathname=u.pathname.replace(/\/+$/,'')+'/ws';u.protocol=u.protocol==='https:'?'wss:':'ws:';return u.toString();
   }
-  function sendHost(c,op,value){if(!c.connected||paused||c.socket?.readyState!==1)return false;c.socket.send(C.pack(op,value instanceof Uint8Array?value:encoder.encode(JSON.stringify(value))));return true;}
+  function sendHost(c,op,value){
+    if(!c.connected||paused||c.socket?.readyState!==1||c.directSwitching&&![10,16,directSignalOp].includes(op))return false;
+    try{c.socket.send(C.pack(op,value instanceof Uint8Array?value:encoder.encode(JSON.stringify(value))));return true;}
+    catch{return false;}
+  }
   function send(op,value){return sendHost(selected(),op,value);}
   // JOURNAL_INTEGRATION_START: transport and draft guards are independent of xterm.
   let journalRequestSequence=0,journalContextVersion=0,journalStatusPending=false,journalRefreshTimer=null;
@@ -754,6 +759,9 @@
   $('managed-interrupt').onclick=()=>managedController?.interrupt();$('managed-close').onclick=()=>openTerminalAction('close');
   // MANAGED_INTEGRATION_END
   function stopSocket(c=selected(),preserveArchive=preserveJournalArchive(c)){
+    stopDirectAttempt(c,false);
+    c.directActive=false;c.directSwitching=false;c.directEpoch='';c.directIceServers=[];
+    clearTimeout(c.directHelloTimer);c.directHelloTimer=null;
     if(terminalAction?.target.host===c)stopTerminalAction('连接已变化，请关闭后重新核对目标。');
     if(c===selected())mobileFeedbackQa?.invalidate();
     c.cockpitInstallationId='';
@@ -764,20 +772,126 @@
     if(c.socket){c.socket.onclose=null;c.socket.close();c.socket=null;}c.connected=false;c.subscription='';
     if(c===selected()){composerSubmit.cancel('disconnected');connected=false;ready=false;pendingKeys=[];composing=false;setCtrl(false);clearTimeout(controlAction?.timer);controlAction=null;updateControlButton();if(term)term.options.disableStdin=true;if($('composer').open)updateAttachments();}
     if(c===selected()&&isManagedSession()){renderManagedState();updateComposer();}
+    renderDirectSettings(c);
   }
   function hostState(c,text){c.status=text;if(c===selected())state(text);renderHosts();renderList();}
-  function subscribeSessions(c,refresh=''){
-    // TD-006D/I: unopened terminals never subscribe to output. Activity dots use
-    // received visible-terminal activity only; directory state is independent.
+  function subscriptionFor(c){
     const session=c===selected()?active:'';
-    if(session&&restoringTerms.has(term)&&(terminalWrites.get(term)||0)>0){const current=term,generation=c.generation;settledSubscriptions.set(current,()=>{if(term===current&&selected()===c&&active===session&&c.generation===generation)subscribeSessions(c,refresh);});return;}
     const body={sessions:session?[session]:[]},cursor=session&&initializedTerms.has(term)&&streamPositions.get(term);
-    if(cursor&&c.capabilities?.history_resume===1){if(restoringTerms.has(term))queuedPositions.set(term,cursor);body.history_after={[session]:{position:cursor.position,epoch:cursor.epoch,stream_id:cursor.stream_id}};}
+    if(cursor&&c.capabilities?.history_resume===1)body.history_after={[session]:cursor};
     if(session&&wantsManagedEvents(c)&&isManagedSession()){
       const t=managedTarget(),known=managedContext?.events&&managedCurrent(managedContext.target)?managedController.runtimeCursor():savedManagedCursor(t);
       if(known)body.managed_after={[session]:known};
     }
+    return body;
+  }
+  function subscribeSessions(c,refresh=''){
+    // Unopened terminals never subscribe to output.
+    const session=c===selected()?active:'';
+    if(session&&restoringTerms.has(term)&&(terminalWrites.get(term)||0)>0){const current=term,generation=c.generation;settledSubscriptions.set(current,()=>{if(term===current&&selected()===c&&active===session&&c.generation===generation)subscribeSessions(c,refresh);});return;}
+    const body=subscriptionFor(c),cursor=body.history_after?.[session];
+    if(cursor&&restoringTerms.has(term))queuedPositions.set(term,cursor);
     if((refresh||c.subscription!==session)&&sendHost(c,16,body))c.subscription=session;
+  }
+  function directAvailable(c){
+    return !!(window.SmaDirectSwitch&&c.connected&&!paused&&c.host.code&&c.cockpitInstallationId&&
+      c.capabilities?.direct_webrtc===1&&c.directEpoch&&!c.directActive);
+  }
+  function directIdle(c){
+    return !composing&&!pendingKeys.length&&!submissionPending()&&!uploadJob&&!attachmentPickerTarget&&!attachmentsPending()&&
+      !uncertainDrafts.has(sessionKey())&&!uncertainModelCommands.has(sessionKey())&&!c.createPending&&
+      !c.managedCreation&&!c.journalPending?.size&&!controlAction&&!terminalAction&&!pendingRefresh&&
+      (!active||ready&&!replaying&&!(terminalWrites.get(term)>0)&&c.capabilities?.history_resume===1);
+  }
+  function directCurrent(job){
+    const {target,c,socket,installation,epoch}=job;
+    return c.directJob===job&&c.socket===socket&&directAvailable(c)&&journalTargetCurrent(target)&&
+      c.cockpitInstallationId===installation&&c.directEpoch===epoch;
+  }
+  function directCatalog(job,body){
+    if(body?.host_installation_id!==job.installation||body.capabilities?.multiplex!==true||!Array.isArray(body.windows))return false;
+    const {target}=job;
+    if(!target.session)return true;
+    const session=body.windows.find(window=>window.id===target.window)?.sessions?.find(s=>s.id===target.session);
+    return !!(target.process_generation&&session?.process_generation===target.process_generation&&
+      (!target.journalId||session.journal_id===target.journalId));
+  }
+  function stopDirectAttempt(c,signal=true){
+    const job=c.directJob;if(!job)return;
+    const wasSwitching=c.directSwitching;
+    c.directJob=null;c.directSwitching=false;
+    clearTimeout(job.readyTimer);
+    job.finishProbe?.(null);job.rejectOffer?.(new Error('direct_attempt_ended'));
+    job.abort.abort();job.prepared?.cancel();
+    if(signal&&job.directId&&c.socket===job.socket&&c.generation===job.target.generation){
+      sendHost(c,directSignalOp,{action:'cancel',request_id:managedNonce(),direct_id:job.directId});
+    }
+    if(wasSwitching&&c===selected())updateControlButton();
+    renderDirectSettings(c);
+  }
+  function directRelaySample(job){
+    return new Promise(resolve=>{
+      job.ping='direct-'+managedNonce();const sent=performance.now();
+      job.finishProbe=received=>{clearTimeout(timer);job.finishProbe=null;resolve(received===null?null:received-sent);};
+      const timer=setTimeout(()=>job.finishProbe?.(null),800);
+      if(!sendHost(job.c,10,encoder.encode(job.ping)))job.finishProbe(null);
+    });
+  }
+  function directExchange(job,sdp){
+    return new Promise((resolve,reject)=>{
+      if(!directCurrent(job)){reject(new Error('direct_scope_changed'));return;}
+      job.requestId=managedNonce();job.resolveOffer=resolve;job.rejectOffer=reject;
+      if(!sendHost(job.c,directSignalOp,{action:'offer',request_id:job.requestId,sdp}))reject(new Error('direct_offer_unavailable'));
+    });
+  }
+  function directResponse(c,payload){
+    const job=c.directJob;
+    if(!job?.requestId||!directCurrent(job)||payload.length>40960)return;
+    let message;try{message=JSON.parse(decoder.decode(payload));}catch{return;}
+    if(message?.request_id!==job.requestId)return;
+    job.requestId=null;
+    if(message.error||message.runtime_epoch!==job.epoch||typeof message.direct_id!=='string'||
+      !/^[a-f0-9]{32}$/.test(message.direct_id)||typeof message.ticket!=='string'||
+      !/^[A-Za-z0-9_-]{43}$/.test(message.ticket)||typeof message.sdp!=='string'){
+      job.rejectOffer?.(new Error('direct_offer_refused'));return;
+    }
+    job.directId=message.direct_id;job.resolveOffer?.(message);
+  }
+  async function prepareDirect(c){
+    if(!directAvailable(c)||c.directJob)return;
+    if(!directIdle(c)){notice('请先完成当前操作，再尝试直连。');return;}
+    const target=journalTarget(),iceServers=c.directIceServers||[];
+    const job={c,target,socket:c.socket,installation:c.cockpitInstallationId,epoch:c.directEpoch,abort:new AbortController()};
+    c.directJob=job;c.directNote='';renderDirectSettings(c);
+    try{
+      const relayRtt=await directRelaySample(job);
+      if(!directCurrent(job))throw new Error('direct_scope_changed');
+      job.prepared=await window.SmaDirectSwitch.prepare({exchange:sdp=>directExchange(job,sdp),
+        iceServers,expectedEpoch:job.epoch,hello:helloOptions(),subscription:subscriptionFor(c),
+        validateCatalog:body=>directCurrent(job)&&directCatalog(job,body),relayRtt,signal:job.abort.signal});
+      job.relayRtt=relayRtt;
+      if(!directCurrent(job)){job.prepared.cancel();throw new Error('direct_scope_changed');}
+      job.readyTimer=setTimeout(()=>{
+        if(c.directJob===job){stopDirectAttempt(c);c.directNote='直连确认已超时，中继仍在使用。';renderDirectSettings(c);}
+      },30000);
+      renderDirectSettings(c);
+    }catch{
+      if(c.directJob===job){stopDirectAttempt(c);c.directNote='直连未建立，中继仍在使用。';renderDirectSettings(c);}
+    }
+  }
+  async function activateDirect(c){
+    const job=c.directJob;
+    if(!job?.prepared||!directCurrent(job)||c.directSwitching)return;
+    if(!directIdle(c)){notice('请先完成当前操作，再切换直连。');return;}
+    clearTimeout(job.readyTimer);c.directSwitching=true;updateControlButton();renderDirectSettings(c);
+    try{
+      const socket=await job.prepared.activate()||job.prepared.socket;
+      if(!directCurrent(job)||socket?.readyState!==1){socket?.close();throw new Error('direct_scope_changed');}
+      c.directJob=null;c.directNote='';
+      connect(c,{direct:socket,directRtt:job.prepared.directRtt,preserveView:true,validateCatalog:body=>directCatalog(job,body)});
+    }catch{
+      if(c.directJob===job){stopDirectAttempt(c);c.directNote='直连切换未完成，中继仍在使用。';renderDirectSettings(c);}
+    }
   }
   let updateHint='',updateCheckPending=false;
   function receiveUpdateHint(message){
@@ -787,21 +901,34 @@
     if(!window.NativeUpdates?.check)return;
     updateCheckPending=true;Promise.resolve(window.NativeUpdates.check()).catch(()=>{}).finally(()=>{updateCheckPending=false;});
   }
-  function connect(c=selected()){
-    if(paused)return;const preserveArchive=preserveJournalArchive(c);stopSocket(c,preserveArchive);const gen=c.generation;c.lastPing=0;hostState(c,'正在连接');
-    if(!roomAllowed(c.host)){hostState(c,'此房间未勾选，请返回连接设置重新选择');return;}
-    if(c===selected()&&active&&!preserveArchive){const sid=active;drafts.set(sessionKey(),$('draft').value);disposeTerminal();active='';activate(sid);}
-    let url;try{url=endpoint(c.host);}catch(e){hostState(c,e.message);return;}
-    const ws=c.socket=new WebSocket(url);ws.binaryType='arraybuffer';metrics.connections++;
+  function helloOptions(){return {multiplex:true,reliable:true,history_context:1,history_resume:1,
+    history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1};}
+  function connect(c=selected(),{direct=null,directRtt=null,preserveView=false,validateCatalog=null,fallbackNotice=''}={}){
+    if(paused){direct?.close();return;}
+    preserveView=preserveView||c.directActive||!!c.fallbackNotice;
+    const preserveArchive=preserveJournalArchive(c);stopSocket(c,preserveArchive);const gen=c.generation;
+    c.lastPing=0;c.directActive=!!direct;c.directSwitching=!!direct;c.directRtt=directRtt;c.fallbackNotice=fallbackNotice||c.fallbackNotice;
+    hostState(c,direct?'正在切换直连':'正在连接');
+    if(!roomAllowed(c.host)){direct?.close();c.directActive=c.directSwitching=false;hostState(c,'此房间未勾选，请返回连接设置重新选择');return;}
+    if(c===selected()&&active&&!preserveArchive&&!preserveView){const sid=active;drafts.set(sessionKey(),$('draft').value);disposeTerminal();active='';activate(sid);}
+    let url;try{if(!direct)url=endpoint(c.host);}catch(e){hostState(c,e.message);return;}
+    const ws=c.socket=direct||new WebSocket(url);ws.binaryType='arraybuffer';metrics.connections++;
     const current=()=>gen===c.generation;
-    const hello=()=>ws.send(C.pack(1,encoder.encode(JSON.stringify({token:hostTokens.get(c.host.id)||'',multiplex:true,reliable:true,history_context:1,history_resume:1,history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1}))));
-    ws.onopen=()=>{if(!current())return;if(c.host.code)ws.send(JSON.stringify({op:'phone',code:c.host.code,token:hostTokens.get(c.host.id)||'',reliable:true}));else hello();};
+    const fallback=()=>{if(current())connect(c,{preserveView:true,fallbackNotice:'直连已断开，已回退中继。'});};
+    const hello=()=>ws.send(C.pack(1,encoder.encode(JSON.stringify({...helloOptions(),...(!direct&&{
+      token:hostTokens.get(c.host.id)||'',...(c.host.code&&window.SmaDirectSwitch&&{direct_webrtc:1})})}))));
+    if(!direct)ws.onopen=()=>{if(!current())return;if(c.host.code)ws.send(JSON.stringify({op:'phone',code:c.host.code,token:hostTokens.get(c.host.id)||'',reliable:true}));else hello();};
     ws.onmessage=event=>{
       if(!current())return;
       try{
         if(typeof event.data==='string'){const m=JSON.parse(event.data);if(m.op==='ready')hello();else if(m.op==='ui_update')receiveUpdateHint(m);else if(m.error)hostState(c,String(m.error));return;}
         const {op,payload}=C.unpack(event.data);metrics.frames++;metrics.bytes+=payload.length;
-        if(op===2||op===7)sync(JSON.parse(decoder.decode(payload)),c);
+        if(op===2||op===7){
+          const catalog=JSON.parse(decoder.decode(payload));
+          if(!c.connected&&validateCatalog&&!validateCatalog(catalog)){fallback();return;}
+          if(direct){clearTimeout(c.directHelloTimer);c.directHelloTimer=null;c.directSwitching=false;}
+          sync(catalog,c);
+        }
         else if(op===24){try{if(payload.length>196608)throw journalError('invalid_response');journalHostResponse(c,JSON.parse(decoder.decode(payload)),event.data.byteLength);}catch{for(const entry of c.journalPending?.values()||[])entry.finish(journalError('invalid_response'));}}
         else if(op===26){
           if(c===selected()&&wantsManagedEvents(c)&&payload.length<=16384){
@@ -809,6 +936,7 @@
             managedRuntimeEvent(c,value);
           }
         }
+        else if(op===directSignalOp&&!direct)directResponse(c,payload);
         else if(op===3||op===8||op===23){
           if(!payload.length)return;const feed=op===23?M.historyPayload(payload):C.sessionPayload(payload);
           if(op===8&&(c.historyContexts.has(feed.session)||restoringTerms.has(term)&&c.capabilities?.history_resume===1&&c===selected()&&feed.session===active))return;
@@ -818,12 +946,17 @@
           if(c!==selected()||feed.session!==active||!writer)return;
           if(!context&&!controls[active]){if(waitingBytes+feed.bytes.length>524288){M.closeForRecovery(ws,'等待终端尺寸的输出积压');return;}waitingFeeds.push({sid:active,bytes:feed.bytes,replay});waitingBytes+=feed.bytes.length;}
           else consumeFeed(active,feed.bytes,replay,context,op===23);
-        }else if(op===11){c.lastPing=0;hostState(c,'已连接');}
-      }catch(e){stopSocket(c);hostState(c,'终端数据异常: '+e.message);}
+        }else if(op===11){
+          const job=c.directJob;
+          if(job?.finishProbe&&decoder.decode(payload)===job.ping)job.finishProbe(performance.now());
+          c.lastPing=0;hostState(c,direct?'直连':'已连接');
+        }
+      }catch(e){if(direct){fallback();return;}stopSocket(c);hostState(c,'终端数据异常: '+e.message);}
     };
     ws.onerror=()=>{if(current())hostState(c,'网络不可用');};
     ws.onclose=event=>{
       if(!current())return;
+      if(direct){fallback();return;}
       if(event.code===4001&&c.directoryAuthRetry==='eligible'){
         c.directoryAuthRetry=c.connected&&c.directoryOnline!==false?'needs-offline':'waiting';
       }
@@ -833,6 +966,7 @@
       if(event.code===4001&&c.directoryAuthRetry)refreshWatchers();
       if(event.code!==4001)c.retryTimer=setTimeout(()=>connect(c),C.retryDelay(c.retry++));
     };
+    if(direct){c.directHelloTimer=setTimeout(fallback,2500);try{hello();}catch{fallback();}}
   }
   // Only explicit profiles grant directory access. Discovered rooms never become
   // credential roots, nor persist tokens or room lists across a UI navigation.
@@ -956,9 +1090,14 @@
   function updateHistoryQuality(){const text=selected().historyQuality.get(active)||'';$('history-quality').textContent=text;$('history-quality').hidden=!text;}
   function sync(info,c=selected()){
     if(!info.capabilities?.multiplex){stopSocket(c);hostState(c,'后台版本不兼容');return;}
-    if(!c.connected){c.connected=true;c.retry=0;c.status='已连接';c.directoryAuthRetry=c.host.code&&!c.host.autoDirectory?'eligible':null;c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
+    if(!c.connected){c.connected=true;c.retry=0;c.status=c.directActive?'直连':'已连接';c.directoryAuthRetry=c.host.code&&!c.host.autoDirectory?'eligible':null;c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
     if(info.error)c.status=String(info.error);c.capabilities=info.capabilities||c.capabilities;
     if(info.windows||Object.hasOwn(info,'host_installation_id'))c.cockpitInstallationId=typeof info.host_installation_id==='string'?info.host_installation_id:'';
+    c.directEpoch=info.capabilities.direct_webrtc===1&&managedID(info.direct_runtime_epoch)?info.direct_runtime_epoch:'';
+    c.directIceServers=c.directEpoch&&Array.isArray(info.direct_ice_servers)&&info.direct_ice_servers.length<=4&&
+      info.direct_ice_servers.every(server=>typeof server==='string'&&server.length<=256&&server.startsWith('stun:'))?info.direct_ice_servers:[];
+    if(c.directJob&&!directCurrent(c.directJob))stopDirectAttempt(c);
+    renderDirectSettings(c);
     if(info.controls)c.controls=info.controls;
     if(info.machine!==undefined)c.machine=String(info.machine||'');if(info.project!==undefined)c.project=String(info.project||'');
     if(info.groups)c.groups=info.groups;
@@ -969,6 +1108,7 @@
     if(info.windows){const ids=new Set(c.inventory.map(s=>s.id));for(const cache of [c.activity,c.agents])for(const sid of cache.keys())if(!ids.has(sid))cache.delete(sid);for(const [key,draft] of attachmentDrafts)if(draft.target.host===c&&!ids.has(draft.target.session)){if(uploadJob?.target.key===key)cancelAttachmentUpload();attachmentDrafts.delete(key);}}
     if(c!==selected()){renderHosts();renderList();return;}
     loadSelected();renderHosts();renderList();
+    if(c.fallbackNotice){notice(c.fallbackNotice);c.fallbackNotice='';}
     if(c.createPending){const created=inventory.find(s=>!c.beforeCreate.has(s.id));if(created){c.createPending=false;createPending=false;activate(created.id);}}
     restoreSelected();
     if(!inventory.some(s=>s.id===active)){if(inventory.length)activate(inventory[0].id);else{disposeTerminal();active='';}}
@@ -1260,6 +1400,7 @@
     if(attachmentReturnKey&&attachmentReturnKey!==sessionKey(sid))attachmentReturnKey=null;
     cancelTouchMomentum();if(scrollFrame!==null)cancelAnimationFrame(scrollFrame);scrollFrame=null;scrollRows=0;gesture=M.createGesture();
     if(sid===active&&term)return;
+    stopDirectAttempt(selected());
     mobileFeedbackQa?.invalidate();
     if(active)drafts.set(sessionKey(),$('draft').value);disposeTerminal();active=sid;selected().subscription='';
     const s=inventory.find(x=>x.id===sid);if(!s)return;updateHistoryQuality();$('title').textContent=s.title+'（'+M.agentType(s,s.title)+'）';
@@ -1298,7 +1439,13 @@
     if(connected)subscribeSessions(selected(),active);refreshJournalStatus();syncManagedContext();
     // Deliberately do not focus: switching sessions must not pop the keyboard.
   }
-  function input(text,source='external'){if(isManagedSession())return false;if(!text)return false;if(source!=='composer'&&nativeInputDepth===0&&composerSubmit.pending)composerSubmit.cancel('auxiliary_input');if(!ready||paused||!connected||selected().socket?.readyState!==1)return false;if(historyRenderer){leaveScreenHistory();term.scrollToBottom();localBottom();}selected().socket.send(C.targetFrame(17,active,text));return true;}
+  function input(text,source='external'){
+    const c=selected();if(isManagedSession()||!text||c.directSwitching)return false;
+    if(source!=='composer'&&nativeInputDepth===0&&composerSubmit.pending)composerSubmit.cancel('auxiliary_input');
+    if(!ready||paused||!connected||c.socket?.readyState!==1)return false;
+    if(historyRenderer){leaveScreenHistory();term.scrollToBottom();localBottom();}
+    try{c.socket.send(C.targetFrame(17,active,text));return true;}catch{return false;}
+  }
   function key(text){if(isManagedSession())return;if(composerSubmit.pending&&nativeInputDepth===0)composerSubmit.cancel('auxiliary_key');if(composing){pendingKeys.push({sid:sessionKey(),text});return;}input(text);}
   function flushKeys(){const keys=pendingKeys;pendingKeys=[];for(const k of keys)if(k.sid===sessionKey())input(k.text);}
   const localViews=new WeakMap();
@@ -1376,7 +1523,7 @@
   }
   function updateControlButton(){
     const button=$('control');button.textContent=controlAction?'切换中…':control?'跟随':'接管';
-    button.disabled=!!controlAction||!!followReplay||!!pendingRefresh||!ready||!connected;
+    button.disabled=!!controlAction||!!followReplay||!!pendingRefresh||selected().directSwitching||!ready||!connected;
     $('refresh-screen').disabled=!!controlAction||!!followReplay;
     button.setAttribute('aria-pressed',String(control));
     button.title=control?'当前手机接管；点击释放尺寸控制并跟随远端':'当前跟随远端；点击按手机屏幕接管尺寸';
@@ -1425,7 +1572,7 @@
   function setCtrl(value){ctrl=value;$('ctrl').setAttribute('aria-pressed',String(ctrl));}
   function setRawInput(value,focus=false,remember=false){
     if(remember&&!isManagedSession())rawInputPreferences.set(sessionKey(),!!value);
-    nativeRawInput=!!value&&!isManagedSession()&&!!term&&ready&&connected&&!submissionPending();
+    nativeRawInput=!!value&&!isManagedSession()&&!!term&&ready&&connected&&!selected().directSwitching&&!submissionPending();
     const button=$('raw-input');button.hidden=isManagedSession();button.disabled=isManagedSession()||!term||!ready||!connected||submissionPending();button.textContent=nativeRawInput?'原始':'草稿';button.title=nativeRawInput?'当前原始输入；点击切换到本地草稿':'当前本地草稿；点击切换到原始输入';button.setAttribute('aria-label',button.title);button.setAttribute('aria-pressed',String(nativeRawInput));
     if(term?.textarea){term.textarea.readOnly=!nativeRawInput;term.textarea.inputMode=nativeRawInput?'text':'none';term.textarea.setAttribute('aria-readonly',String(!nativeRawInput));}
     if(focus){if(nativeRawInput){showJournalRaw(true);term.focus();}else $('quick-draft').focus();}
@@ -1539,7 +1686,7 @@
   function attachmentError(error){return ({host_unavailable:'目标电脑未安装或连接文件助手。',connection_failed:'无法连接文件服务，请检查接收端。',authentication_failed:'文件服务凭据验证失败。',project_required:'目标电脑暂存目录不可用，请检查文件助手。',upload_dir_unavailable:'目标电脑暂存目录不可用，请检查文件助手。',unsupported:'目标连接不支持文件服务。'})[error.code]||error.message;}
   async function uploadAttachments(){
     if(isManagedSession()){notice('独立模式暂不支持附件上传；现有文件和草稿已保留。');return;}
-    if(uploadJob||composerSubmit.pending)return;
+    if(uploadJob||composerSubmit.pending||selected().directSwitching)return;
     const draft=attachmentDrafts.get(sessionKey());if(!draft||!attachmentTargetMatches(draft.target))return;
     if(!ready||!connected){$('attachment-status').textContent='终端尚未连接，附件尚未上传。';return;}
     const target={...attachmentTarget(),socket:selected().socket,generation:selected().generation},job={target,controller:new AbortController()};uploadJob=job;updateComposer();
@@ -1871,7 +2018,33 @@
   botButton.id='mobile-bots';botButton.type='button';botButton.textContent='本地 Bot 与 Worker';botButton.hidden=true;
   botButton.onclick=()=>{$('settings-dialog').close();void openBots().catch(()=>notice('暂时无法打开本地 Bot 与 Worker。'));};
   $('settings-dialog').insertBefore(botButton,$('settings-close'));
-  $('options').onclick=()=>{botButton.hidden=!botAvailable(selected())||!window.SmaBots;$('settings-dialog').showModal();};
+  const directStatus=document.createElement('p'),directButton=document.createElement('button'),keepRelay=document.createElement('button');
+  directStatus.id='mobile-direct-status';directStatus.setAttribute('role','status');
+  directButton.id='mobile-direct-primary';directButton.type='button';
+  keepRelay.id='mobile-direct-keep';keepRelay.type='button';keepRelay.textContent='保留中继';
+  for(const item of [directStatus,directButton,keepRelay]){item.hidden=true;$('settings-dialog').insertBefore(item,$('settings-close'));}
+  function renderDirectSettings(c=selected()){
+    if(c!==selected())return;
+    const job=c.directJob,available=directAvailable(c),direct=c.directActive,prepared=job?.prepared;
+    directStatus.hidden=directButton.hidden=!(available||direct);
+    keepRelay.hidden=!prepared||c.directSwitching;
+    directButton.disabled=!!c.directSwitching;
+    directButton.textContent=direct?'切回中继':prepared?'切换直连':job?'取消':'尝试直连';
+    const relayMs=Number.isFinite(job?.relayRtt)?' · '+Math.round(job.relayRtt)+' ms':'';
+    const directMs=Number.isFinite(prepared?.directRtt)?Math.round(prepared.directRtt)+' ms':'';
+    const activeMs=Number.isFinite(c.directRtt)?' · '+Math.round(c.directRtt)+' ms':'';
+    directStatus.textContent=direct?'直连'+activeMs:prepared?('中继'+relayMs+' ／ 直连 · '+directMs+(prepared.recommended?'，建议切换。':'，可保留中继。')):
+      job?'正在协商直连，中继仍可使用。':c.directNote||'中继';
+  }
+  directButton.onclick=()=>{
+    const c=selected();
+    if(c.directActive){if(!directIdle(c)){notice('请先完成当前操作，再切回中继。');return;}connect(c,{preserveView:true});}
+    else if(c.directJob?.prepared)void activateDirect(c);
+    else if(c.directJob)stopDirectAttempt(c);
+    else void prepareDirect(c);
+  };
+  keepRelay.onclick=()=>stopDirectAttempt(selected());
+  $('options').onclick=()=>{botButton.hidden=!botAvailable(selected())||!window.SmaBots;renderDirectSettings();$('settings-dialog').showModal();};
   $('settings-close').onclick=()=>$('settings-dialog').close();
   for(const link of document.querySelectorAll('#settings-dialog a'))link.onclick=e=>{e.preventDefault();location.assign(link.getAttribute('href'));};
   $('font').oninput=()=>{localStorage.setItem('sma.mobile.font',$('font').value);rendererGridGeometry=null;if(term)term.options.fontSize=Number($('font').value);if(historyRenderer){historyRenderer.options.fontSize=Number($('font').value);sizeHistoryRenderer();}scheduleFit();};
@@ -1991,7 +2164,7 @@
     if(active)syncDraftFields(drafts.get(sessionKey())||'');
     restoreSelected();if(isManagedSession())syncManagedContext();
   }
-  window.MobileTerminal={roomSelectionVersion:1,pause,resume,captureUIState,restoreUIState,prepareUIReload,cancelUIReload,openNotification,clipboardTarget,pasteClipboardText,reconnect:()=>{if(paused)resume();else{connect();refreshWatchers();}},chooseHost,get hosts(){return [...connections.values()].map(c=>({id:c.host.id,connected:c.connected,status:c.status,sessions:c.inventory.map(s=>s.id),subscription:c.subscription}));},get terminal(){return term;},get active(){return active;},get activeKey(){return sessionKey();},get connected(){return connected;},get ready(){return ready;},get controls(){return controls[active]||null;},revision:config.uiRevision||'bundled',metrics};
+  window.MobileTerminal={roomSelectionVersion:1,pause,resume,captureUIState,restoreUIState,prepareUIReload,cancelUIReload,openNotification,clipboardTarget,pasteClipboardText,reconnect:()=>{if(paused)resume();else{connect();refreshWatchers();}},chooseHost,get hosts(){return [...connections.values()].map(c=>({id:c.host.id,connected:c.connected,status:c.status,sessions:c.inventory.map(s=>s.id),subscription:c.subscription}));},get terminal(){return term;},get active(){return active;},get activeKey(){return sessionKey();},get connected(){return connected;},get ready(){return ready;},get transport(){return selected().directActive?'direct':'relay';},get controls(){return controls[active]||null;},revision:config.uiRevision||'bundled',metrics};
   // MOBILE_FEEDBACK_QA_START
   function createMobileFeedbackQa(profile){
     if(!profile||typeof profile!=='object'||Array.isArray(profile)||!window.SuperMonoCockpitFeedback?.open)return null;

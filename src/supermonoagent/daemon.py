@@ -37,6 +37,7 @@ from .protocol import (
     OP_ASSISTANT_CONTEXT,
     OP_HISTORY_CONTEXT,
     OP_JOURNAL,
+    OP_DIRECT_SIGNAL,
     OP_RUNTIME_EVENT,
     OP_FOCUS,
     OP_GROUP,
@@ -273,6 +274,7 @@ class Daemon:
         self.relay_live: set[str] = set()
         self._relay_sockets: dict = {}
         self._direct_sockets: dict = {}
+        self.direct_routes = None
         self.relay_targets: list[dict] = []
         self._uplinks: dict[str, tuple[asyncio.Task, str]] = {}
         self._relay_slot = 0
@@ -418,6 +420,8 @@ class Daemon:
         return client
 
     def forget_relay_client(self, client, reason: str = "Relay authorization ended") -> None:
+        if self.direct_routes is not None:
+            self.direct_routes.disconnect(client)
         self._delegations.pop(id(client), None)
         # Failure and queue pruning precede detach broadcasts or socket shutdown.
         client.failure = reason
@@ -454,6 +458,9 @@ class Daemon:
 
     async def close_sidecars(self):
         """Called after sockets close; leave no optional-feature worker tasks."""
+        if self.direct_routes is not None:
+            routes, self.direct_routes = self.direct_routes, None
+            await routes.aclose()
         jobs = [worker[1] for worker in self._sidecar_workers.values()]
         for job in jobs:
             job.cancel()
@@ -884,6 +891,10 @@ class Daemon:
             return [], 4001
         if op == OP_JOURNAL:
             return await self._journal_request(client, payload)
+        if op == OP_DIRECT_SIGNAL:
+            if self.direct_routes is not None:
+                self.direct_routes.offer(client, payload)
+            return [], None
         if op == OP_URL_OPEN:
             body = unpack_json(payload)
             request, url = body.get('request', ''), body.get('url', '')
@@ -979,6 +990,9 @@ class Daemon:
             client.bot_worker = (client.managed_conversation
                 and type(body.get('bots')) is int and body['bots'] == 1
                 and type(body.get('workers')) is int and body['workers'] == 1)
+            client.direct_webrtc = (body.get('multiplex') is True and type(body.get('direct_webrtc')) is int
+                                    and body['direct_webrtc'] == 1 and self.direct_routes is not None
+                                    and self.direct_routes.binding(client) is not None)
             client.multiplex = body.get("multiplex") is True
             client.managed_events = (client.managed_conversation and client.multiplex
                 and getattr(getattr(self, 'managed', None), 'events', None) is not None
@@ -1341,6 +1355,12 @@ class Daemon:
     def _add_cockpit_identity(self, client, body):
         # OP2 and OP7 both carry complete, freshly negotiated capabilities.
         installation = getattr(getattr(self.journals, 'store', None), 'host_installation_id', None)
+        if client.direct_webrtc and self.direct_routes is not None:
+            direct = self.direct_routes.binding(client)
+            if direct is not None:
+                body['direct_runtime_epoch'] = direct.runtime_epoch
+                body['direct_ice_servers'] = list(self.direct_routes.ice_servers)
+                body['capabilities'] = {**body['capabilities'], 'direct_webrtc': 1}
         if installation and self._worker_allowed(client):
             body['host_installation_id'] = installation
             body['capabilities'] = {**body['capabilities'], 'bots': 1, 'workers': 1}
@@ -1534,6 +1554,7 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                                         if delegated:
                                             await ws.send(json.dumps({"op": "joined", "id": phone_id, "ok": False}))
                                         continue
+                                    attached.relay_room = code
                                     phones[phone_id] = (attached, asyncio.create_task(bridge(phone_id, attached)))
                                     LOGGER.info('relay_client_connected clients=%d', len(daemon.hub.clients))
                                     if delegated:
@@ -1624,6 +1645,8 @@ def main() -> None:
     parser.add_argument("--state-dir", help="Isolated state directory; ignores global token-file defaults unless --token-file is explicit")
     parser.add_argument("--receive-dir", help="Preset folder for received clipboard files; defaults to the state directory's received-files folder")
     parser.add_argument("--no-relay", action="store_true", help="Do not load saved outbound relays")
+    parser.add_argument('--direct-peer', type=Path, help='Explicit QA WebRTC responder executable')
+    parser.add_argument('--direct-stun', default=[], action='append', help='Opt-in STUN URI for the QA responder')
     log_window = parser.add_mutually_exclusive_group()
     log_window.add_argument('--log-window', dest='log_window', action='store_true', default=None, help='Open the independent scrolling daemon log window')
     log_window.add_argument('--no-log-window', dest='log_window', action='store_false', help='Keep file logs without opening a window')
@@ -1699,6 +1722,9 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     daemon = Daemon(token)
+    if args.direct_peer:
+        from .direct_routes import DirectRoutes
+        daemon.direct_routes = DirectRoutes(daemon, args.direct_peer, args.direct_stun)
     if args.receive_dir:
         daemon.receive_dir = Path(args.receive_dir).absolute()
     daemon.allowed_origins = args.allowed_origin

@@ -1,4 +1,4 @@
-param([string]$Python = "", [string]$OutputDir = "", [string]$Version = "")
+param([string]$Python = "", [string]$OutputDir = "", [string]$Version = "", [string]$DirectPeer = "")
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 New-Item -ItemType Directory -Force (Join-Path $repoRoot '.omx') | Out-Null
@@ -64,6 +64,11 @@ foreach ($helper in @('OpenConsole.exe', 'winpty-agent.exe')) {
 }
 & $Python @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed' }
+if ($DirectPeer) {
+    $responder = Get-Item -LiteralPath $DirectPeer
+    if ($responder.PSIsContainer -or $responder.Extension -ne '.exe') { throw 'Expected a compiled WebRTC responder executable.' }
+    Copy-Item -LiteralPath $responder.FullName -Destination (Join-Path $dist 'SuperMonoAgent/sma-direct.exe')
+}
 $entries = [ordered]@{'01-Browser.cmd'='browser --workspace'; '02-Orca-Workspace.cmd'='workspace'; '03-Intelligent-Terminal.cmd'='microsoft'}
 foreach ($entry in $entries.GetEnumerator()) {
     if ($entry.Value -eq 'microsoft') {

@@ -9,7 +9,7 @@
 | P2 统一状态 | 0.2.85 完整候选，验证后逐端升级 | stable 已发布，现场核对通过 |
 | P3 WebRTC 验证 | 独立 QA 包、状态目录和 Relay 测试房间 | 同 LAN、5G、IPv6 实测通过，真实对称 NAT 待验收 |
 | P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | Windows/Android 5G 闭环通过，0.2.86 stable 已发布 |
-| P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | 待 P4 |
+| P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | 双端已接入，待实体 Android 5G 验收 |
 | P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 待 P5 |
 
 ## P0 连接与会话边界
@@ -140,4 +140,13 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 
 - 阿里云已发布 Windows 安装包、双端 UI 与正式 Android APK。公网回读的两份清单和四种产物均与本地候选逐字节一致，Relay 健康检查为 200。证据为 `.omx/artifacts/orca-p4-release/production-release.json`。
 - Windows 本机安装指针切至 0.2.86，保留原主机 PID、状态和现有三个会话。本机已校验并安装 Worker 依赖的 Codex 0.167.0 到对应的独立版本目录。正式安装的可执行文件在隔离状态目录完成真实 Codex Worker 工作树写入和幂等回读，模型端使用合成响应。仍在运行的旧 daemon 尚未协商 Worker，切换需等会话退出。证据为 `.omx/artifacts/orca-p4-release/windows-final/desktop-production-install.json`、`desktop-installed-worker.json` 和 `provider-readback.json`。
-- 正式 Android APK 已发起本机同签名更新，等待系统确认后回读原生版本、签名 UI 与 5G 连接。
+- 正式 Android 同签名升级完成，回读原生 0.2.86（构建 88）和签名界面 0.2.86。经原有凭据重新选择经核对的 Windows 房间，5G NR 显示已连接。证据见 `.omx/artifacts/orca-p4-release/android-stable-readback.json`。
+
+## P5 直连集成
+
+0.2.87 QA 在 `codex/orca-p5` 工作树开发。客户端冷启动使用 Relay，用户从菜单手动尝试直连。宿主需显式配置 Pion 响应器和可选 STUN。未启用或未兼容协商的连接沿用原 Relay 流程。
+
+- OP27 通过既有 Relay 授权连接交换信令。一次性票据绑定已验证的房间、发起连接、主机运行代次和实际 Pion 对端。备用直连先完成 HELLO、目录核对、历史订阅与稳定性测量。用户显式确认后启用输入，断开时重新走 Relay。账号委托连接和其他未协商的客户端维持原路径。
+- Windows 工作台实测菜单切换、直连中输出、断线回退，以及同一会话输出游标连续。另一个 Windows 查看端经真实阿里云 Relay 完成信令，Pion 直连成功，另外一个 Relay 查看者持续收到 PONG。该同机 Windows 对照的 Relay RTT 约 101.3 ms，Direct RTT 约 2.35 ms。证据见 `.omx/artifacts/orca-p5-release/loop/windows-cloud-direct.json`。
+- 38 项 Python 定向回归、236 项 Node 测试及 3 项 Go 测试通过。签名 Windows 安装包在隔离目录完成安装和 WebView2 启动，签名 Android 独立 QA APK 的构建号为 91。候选与证据位于 `.omx/artifacts/orca-p5-release/`。
+- 实体 Android 5G 至 Windows 家庭 WLAN 的 P5 手动切换和自动回退仍需用构建 91 复验。通过 P5 后再做 P6 的网络失败、并发查看者及发布矩阵。0.2.87 产物留在本地 QA，stable 使用 0.2.86。

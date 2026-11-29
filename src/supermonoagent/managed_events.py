@@ -34,6 +34,10 @@ class ManagedEvents:
         self._scheduled = None
         self._closed = False
 
+    @property
+    def runtime_epoch(self):
+        return self._identity['runtime_epoch']
+
     def observe(self, session, status, receipt=None):
         if self._closed or self._hub.sessions.get(session.id) is not session:
             return None
