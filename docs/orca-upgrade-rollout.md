@@ -128,5 +128,8 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 - 家庭 WLAN 经阿里云 Relay 的独立房间测试通过。测试在启动 ACK 未读时断开，重连后以同一 nonce 读回同一个 Worker 和 attempt。用户接管、交还与旧 nonce 重放均符合预期。隔离环境运行真实 Codex 0.167.0 app-server，模型端响应由本机合成服务提供。证据见 `.omx/artifacts/orca-p4-release/loop/windows-remote-viewer.json`。
 - Windows 本机测试验证了 worktree 内文件写入、任务结果持久化以及重启后读回回执且没有新会话。证据见 `.omx/artifacts/orca-p4-release/loop/windows-local-preflight.json` 和 `.omx/artifacts/orca-p4-worker-sandbox-smoke.json`。
 - 67 项 P4 定向回归通过。签名 Windows 0.2.86 安装包在隔离目录完成安装、WebView2 启动和 Bot/Worker 协议验证。Android 0.2.86 独立 QA APK（构建号 89）通过签名验证。证据见 `.omx/artifacts/orca-p4-release/windows-final/windows-smoke.json` 和 `.omx/artifacts/orca-p4-release/android-qa-89/`。
+- 全量回归首次通过 2122 项、跳过 155 项，另有 72 个子测试通过。3 项 Windows 终端外观断言在 P3 基线 `1a2846c` 同样失败。按现有块光标、Hermes 高亮和末次选择语义校正测试预期后，原失败用例及相邻回归共 8 项通过。
+- 从签名 APK 读取实际封装的界面资源，用 390 像素宽的 Chromium 经 WebSocket 连接隔离主机。创建、批准、接管、重连保留控制权、交还与工作树查看均通过。证据见 `.omx/artifacts/orca-p4-release/loop/android-packaged-browser.json`。
+- Windows 验收房间到期退出，凭据与临时状态已清理。授权目录返回空列表，Relay 健康检查返回 HTTP 200。证据见 `.omx/artifacts/orca-p4-release/loop/windows-summary.json`。
 - 首版 Worker 使用经版本校验的 Codex 0.167.0。真实进程测试单独提供了该版本，本机日常 CLI 环境仍需确认匹配的 app-server 可用。Windows Claude Worker 的隔离策略暂不支持。
 - P4 的实体 Android 门槛包括通过 5G 和 Relay 创建 Bot、确认启动 Worker、接管及重连恢复。手机经 ADB 可见，独立 QA 应用仍为 0.2.85，系统等待侧载确认。完成该门槛后再推进 stable 与 P5。

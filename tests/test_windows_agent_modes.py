@@ -87,7 +87,7 @@ async def check_profiles(tmp_path,frontend,playwright):
                     profile=json.loads((Path(__file__).parents[1]/'src/supermonoagent/static/agent-modes'/f'{"codex" if mode=="hermes" else mode}.json').read_text(encoding='utf-8'))
                     assert value['theme']['background']==profile['theme']['background']
                     assert value['theme']['cursor']==profile['theme']['cursor']=='#7ee787'
-                    assert value['cursorStyle']==('bar' if mode=='cursor-cli' else 'block')
+                    assert value['cursorStyle']=='block'
                     assert value['screen']==await page.evaluate('originalScreen')
                     assert value['ansi']==0xF0B4D2
                     assert 'rgb(240, 180, 210)' in value['nativeDOM'],value
@@ -102,7 +102,11 @@ async def check_profiles(tmp_path,frontend,playwright):
                 assert len(set(themes))==1
                 baseline_colors=set(decoration_sets[0])
                 for mode,colors in zip(MODES,decoration_sets):
-                    expected=baseline_colors|({'#c678dd','#56b6c2'} if mode in {'grok','claude-code','cursor-cli','hermes'} else set())
+                    expected=baseline_colors.copy()
+                    if mode in {'grok','claude-code','cursor-cli','hermes'}:
+                        expected.add('#56b6c2')
+                    if mode in {'grok','claude-code','cursor-cli'}:
+                        expected.add('#c678dd')
                     assert set(colors)==expected,(mode,colors,expected)
                 assert resizes==baseline
                 assert all(not session.pty.written for session in sessions)
@@ -112,11 +116,12 @@ async def check_profiles(tmp_path,frontend,playwright):
                 await page.locator('#agent-mode').select_option('kimi')
                 await wait_ui(page,"smaWorkspace.activePane.agentProfile==='kimi'")
                 await page.evaluate('id=>smaWorkspace.openSession(id,false)',sessions[0].id)
-                await wait_ui(page,"document.querySelector('#agent-mode').value==='cursor-cli'")
+                last_mode = MODES[-1]
+                await wait_ui(page,"mode=>document.querySelector('#agent-mode').value===mode",arg=last_mode)
                 await page.reload()
                 await wait_ui(page,'window.smaWorkspace?.connected&&smaWorkspace.panes.size===2')
                 await page.evaluate('id=>smaWorkspace.openSession(id,false)',sessions[0].id)
-                await wait_ui(page,"smaWorkspace.activePane.agentProfile==='cursor-cli'")
+                await wait_ui(page,"mode=>smaWorkspace.activePane.agentProfile===mode",arg=last_mode)
                 await page.evaluate('id=>smaWorkspace.openSession(id,false)',sessions[1].id)
                 await wait_ui(page,"smaWorkspace.activePane.agentProfile==='kimi'")
                 for mode in MODES:
@@ -240,7 +245,7 @@ async def check_cursor_content_detection(tmp_path, playwright):
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 await wait_ui(page, "smaWorkspace.activePane.agentProfile==='cursor-cli'")
                 assert await page.locator('#agent-mode').input_value() == 'auto'
-                assert await page.evaluate("smaWorkspace.activePane.term.options.cursorStyle") == 'bar'
+                assert await page.evaluate("smaWorkspace.activePane.term.options.cursorStyle") == 'block'
                 assert 'Cursor CLI' in await page.locator('.pane.active .pane-header').inner_text()
                 assert all(not session.pty.written for session in sessions)
                 assert not errors
