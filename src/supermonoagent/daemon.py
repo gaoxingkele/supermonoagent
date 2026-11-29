@@ -264,6 +264,7 @@ class Daemon:
         self.hub.default_owner = token
         self.journals = None
         self.managed = None
+        self.worker_service = None
         self._journal_started = False
         self.hub.journal_factory = self._start_journals
         self.hub.load_desktop()
@@ -309,7 +310,64 @@ class Daemon:
                     self.hub.managed_service = self.journals.managed_sources = self.managed
                 except Exception:
                     LOGGER.warning('managed_unavailable reason=initialization_failed')
+                if self.managed is not None:
+                    try:
+                        from .bot_service import BotService
+                        from .runtime_store import RuntimeStore
+                        from .worker_service import WorkerService
+                        runtime = RuntimeStore(self.log_state_dir / 'runtime')
+                        runtime.recover_unverifiable()
+                        self.worker_service = WorkerService(runtime,
+                            BotService(self.log_state_dir, self.journals.store.host_installation_id),
+                            self.log_state_dir, launch=self._launch_worker,
+                            is_live=lambda worker: self._worker_target(worker) is not None,
+                            set_controller=self._set_worker_controller,
+                            max_workers=int(os.environ.get('SUPERMONO_WORKER_LIMIT', '3')))
+                    except Exception:
+                        LOGGER.warning('worker_unavailable reason=initialization_failed')
         return self.journals
+
+    def _worker_target(self, worker):
+        session = self.hub.sessions.get(worker.get('session_id'))
+        if (session is None or session.interaction_mode != 'managed'
+                or session.process_generation != worker.get('process_generation')
+                or session.window_id != worker.get('window_id') or session.stop.is_set()):
+            return None
+        return dict(window_id=session.window_id, session_id=session.id,
+                    journal_id=session.journal_id, process_generation=session.process_generation)
+
+    def _set_worker_controller(self, worker, controller):
+        from .conversation_contract import JournalError
+        target = self._worker_target(worker)
+        if target is None or self.managed is None:
+            raise JournalError('worker_not_live')
+        self.managed.set_worker_controller(target, controller)
+
+    async def _launch_worker(self, owner, worker, bot, task):
+        from .conversation_contract import JournalError
+        token = self.token
+        group = self.hub.ensure_owner(token)
+        managed, service = self.managed, self.worker_service
+
+        def authorized():
+            return (managed is not None and self.managed is managed and self.worker_service is service
+                    and self.allowed(token) and self.token == token
+                    and self.hub.groups.get(group.id) is group and group.owner == token)
+
+        async def report(status, **fields):
+            await service.report(owner, worker['worker_id'], status, **fields)
+
+        if not authorized():
+            raise JournalError('worker_unavailable')
+        return await managed.create_worker(owner, token, group.channel, group.id, worker, bot, task,
+                                           authorize=authorized, on_status=report)
+
+    def _worker_allowed(self, client):
+        group = self.hub.groups.get('default')
+        return (getattr(self, 'worker_service', None) is not None and self.managed is not None and
+                getattr(client, 'bot_worker', False) and not client.delegated
+                and client.token == self.token and
+                (not client.channel or group is not None and client.channel == group.channel))
 
     def _managed_credential_authorized(self, owner_scope, owner_token, room, session):
         """Dispatch follows current credentials and target, not an open viewer."""
@@ -405,6 +463,8 @@ class Daemon:
             await asyncio.gather(*list(self._file_cleanup_tasks), return_exceptions=True)
         if self._sidecar_calls:
             await asyncio.gather(*list(self._sidecar_calls), return_exceptions=True)
+        if getattr(self, 'worker_service', None) is not None:
+            await self.worker_service.aclose()
         if getattr(self, 'managed', None) is not None:
             await self.managed.aclose()
         if self.journals is not None:
@@ -509,6 +569,16 @@ class Daemon:
                 'close_managed': target_fields | {'nonce'},
             }
             fields.update(managed_fields)
+            bot_fields = {
+                'bot_list': set(),
+                'bot_create_bot': {'name', 'repo', 'provider', 'nonce'},
+                'bot_propose': {'bot_id', 'title', 'task', 'nonce'},
+                'bot_start': {'work_item_id', 'nonce', 'approved'},
+                'bot_take_control': {'worker_id', 'nonce'},
+                'bot_relinquish': {'worker_id', 'nonce'},
+                'bot_inspect': {'worker_id', 'work_item_id'},
+            }
+            fields.update(bot_fields)
             if (set(body) - {'request_id', 'action', 'params'} or not isinstance(action, str)
                     or action not in fields or not isinstance(params, dict) or set(params) - fields[action]):
                 raise JournalError()
@@ -522,6 +592,20 @@ class Daemon:
             token, channel = client.token, client.channel
             owner = manager.owner_scope(token, default_token=self.token, accounts=self.accounts)
             rooms = {channel} if channel else None
+            if action in bot_fields:
+                if not self._worker_allowed(client) or not self.client_authorized(client):
+                    raise JournalError('permission_denied')
+                from .runtime_store import RuntimeStoreError
+                from .bot_service import BotWorkerError
+                try:
+                    result = await self.worker_service.dispatch(owner, action.removeprefix('bot_'), params)
+                except (RuntimeStoreError, BotWorkerError) as error:
+                    raise JournalError(error.code) from None
+                if not self.client_authorized(client):
+                    return [], 4001
+                if not self._worker_allowed(client) or client.token != token or client.channel != channel:
+                    raise JournalError('permission_denied')
+                return [self._journal_frame(request_id, result=result)], None
             if action in managed_fields:
                 if not getattr(client, 'managed_conversation', False):
                     raise JournalError('not_negotiated')
@@ -892,6 +976,9 @@ class Daemon:
                                            and body['conversation_journal'] == 1 and not client.delegated)
             client.managed_conversation = (client.conversation_journal
                 and type(body.get('managed_conversation')) is int and body['managed_conversation'] == 1)
+            client.bot_worker = (client.managed_conversation
+                and type(body.get('bots')) is int and body['bots'] == 1
+                and type(body.get('workers')) is int and body['workers'] == 1)
             client.multiplex = body.get("multiplex") is True
             client.managed_events = (client.managed_conversation and client.multiplex
                 and getattr(getattr(self, 'managed', None), 'events', None) is not None
@@ -1254,6 +1341,9 @@ class Daemon:
     def _add_cockpit_identity(self, client, body):
         # OP2 and OP7 both carry complete, freshly negotiated capabilities.
         installation = getattr(getattr(self.journals, 'store', None), 'host_installation_id', None)
+        if installation and self._worker_allowed(client):
+            body['host_installation_id'] = installation
+            body['capabilities'] = {**body['capabilities'], 'bots': 1, 'workers': 1}
         if (installation and client.managed_events and self.managed is not None
                 and not client.delegated and body['capabilities'].get('managed_conversation')):
             body['host_installation_id'] = installation

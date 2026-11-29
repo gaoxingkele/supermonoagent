@@ -1,0 +1,318 @@
+"""Durable WorkItem, Worker attempt, and nonce records for one daemon."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+import hashlib
+from pathlib import Path
+import sqlite3
+import stat
+import time
+import uuid
+
+from .conversation_contract import JournalError, canonical_json, checked_id
+from .conversation_sources import private_directory, private_file
+from .runtime_state import TARGET
+
+
+_LIST_LIMIT = 50
+_TITLE_MAX_CHARS = 200
+_TASK_MAX_BYTES = 64 * 1024
+_TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
+_CONTROLLED = frozenset({'starting', 'running', 'waiting_user'})
+_WORK_ITEM_STATUS = {'starting': 'queued', 'unverifiable': 'waiting_user'}
+_WORKER_TRANSITIONS = {
+    'starting': frozenset({'running', 'waiting_user', 'unverifiable'}) | _TERMINAL,
+    'running': frozenset({'waiting_user', 'unverifiable'}) | _TERMINAL,
+    'waiting_user': frozenset({'running', 'unverifiable'}) | _TERMINAL,
+    'unverifiable': _TERMINAL,
+}
+_WORKER_FIELDS = frozenset((*TARGET, 'status', 'warning', 'error', 'provider_request_sent', 'target'))
+_WORKER_LIST_OMIT = {'repo', 'base_commit', 'worktree_path', 'error'}
+
+
+class RuntimeStoreError(ValueError):
+    def __init__(self, code='invalid_request'):
+        super().__init__(code)
+        self.code = code
+
+
+def _id(value):
+    try:
+        return checked_id(value)
+    except JournalError:
+        raise RuntimeStoreError() from None
+
+
+def _text(value, maximum, *, multiline=False):
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeStoreError()
+    try:
+        size = len(value.encode('utf-8'))
+    except UnicodeEncodeError:
+        raise RuntimeStoreError() from None
+    if size > maximum or any((ord(char) < 32 or ord(char) == 127)
+                             and not (multiline and char in '\n\r\t') for char in value):
+        raise RuntimeStoreError()
+    return value
+
+
+def _project_work_item(row, *, full=True):
+    excluded = {'owner'} if full else {'owner', 'task'}
+    return {key: row[key] for key in row.keys() if key not in excluded}
+
+
+def _project_worker(row, *, full=True):
+    excluded = {'owner'} if full else {'owner'} | _WORKER_LIST_OMIT
+    worker = {key: row[key] for key in row.keys() if key not in excluded}
+    worker['provider_request_sent'] = bool(worker['provider_request_sent'])
+    target = {key: worker[key] for key in TARGET if worker[key] is not None}
+    worker['target'] = target or None
+    return worker
+
+
+class RuntimeStore:
+    """Persist intent and state in one transaction before the caller starts Git or PTY."""
+
+    def __init__(self, directory: Path | str):
+        try:
+            self.path = private_directory(directory) / 'runtime.sqlite3'
+            with self._connection() as db:
+                db.executescript('''
+                    CREATE TABLE IF NOT EXISTS work_items (
+                        owner TEXT NOT NULL,
+                        work_item_id TEXT NOT NULL,
+                        bot_id TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY(owner, work_item_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS workers (
+                        owner TEXT NOT NULL,
+                        worker_id TEXT PRIMARY KEY,
+                        bot_id TEXT NOT NULL,
+                        work_item_id TEXT NOT NULL,
+                        attempt_id TEXT NOT NULL UNIQUE,
+                        repo TEXT NOT NULL,
+                        base_commit TEXT NOT NULL,
+                        branch TEXT NOT NULL,
+                        worktree_path TEXT NOT NULL,
+                        window_id TEXT,
+                        session_id TEXT,
+                        journal_id TEXT,
+                        process_generation TEXT,
+                        controller_owner TEXT NOT NULL DEFAULT 'bot',
+                        controller_revision INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        provider_request_sent INTEGER NOT NULL DEFAULT 0,
+                        warning TEXT,
+                        error TEXT,
+                        created_at REAL NOT NULL,
+                        UNIQUE(owner, work_item_id),
+                        FOREIGN KEY(owner, work_item_id) REFERENCES work_items(owner, work_item_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS intents (
+                        owner TEXT NOT NULL,
+                        nonce TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        payload_digest TEXT NOT NULL,
+                        record_id TEXT NOT NULL,
+                        PRIMARY KEY(owner, nonce)
+                    );
+                    CREATE INDEX IF NOT EXISTS work_items_recent ON work_items(owner, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS workers_recent ON workers(owner, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS workers_status ON workers(status);
+                ''')
+            private_file(self.path)
+        except (JournalError, OSError):
+            raise RuntimeStoreError('storage_unavailable') from None
+
+    @contextmanager
+    def _connection(self, *, write=False):
+        try:
+            for path in (self.path, *(self.path.with_name(self.path.name + suffix)
+                                      for suffix in ('-journal', '-wal', '-shm'))):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or getattr(info, 'st_file_attributes', 0) & 0x400):
+                    raise RuntimeStoreError('storage_unavailable')
+            with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+                db.row_factory = sqlite3.Row
+                db.execute('PRAGMA foreign_keys=ON')
+                db.execute('PRAGMA synchronous=FULL')
+                if write:
+                    db.execute('BEGIN IMMEDIATE')
+                yield db
+        except (OSError, sqlite3.Error):
+            raise RuntimeStoreError('storage_unavailable') from None
+
+    @staticmethod
+    def _row(db, table, owner, record_id):
+        id_column = 'work_item_id' if table == 'work_items' else 'worker_id'
+        row = db.execute(f'SELECT * FROM {table} WHERE owner=? AND {id_column}=?', (owner, record_id)).fetchone()
+        if row is None:
+            raise RuntimeStoreError('not_found')
+        return row
+
+    @staticmethod
+    def _intent(db, owner, nonce, action, payload):
+        digest = hashlib.sha256(canonical_json(payload)).hexdigest()
+        row = db.execute('SELECT action, payload_digest, record_id FROM intents WHERE owner=? AND nonce=?',
+                         (owner, nonce)).fetchone()
+        if row and (row['action'], row['payload_digest']) != (action, digest):
+            raise RuntimeStoreError('nonce_conflict')
+        return row['record_id'] if row else None, digest
+
+    @staticmethod
+    def _remember(db, owner, nonce, action, digest, record_id):
+        db.execute('INSERT INTO intents(owner,nonce,action,payload_digest,record_id) VALUES (?,?,?,?,?)',
+                   (owner, nonce, action, digest, record_id))
+
+    def list_work_items(self, owner):
+        with self._connection() as db:
+            rows = db.execute('''SELECT * FROM work_items WHERE owner=? ORDER BY
+                status IN ('queued','running','waiting_user') DESC, created_at DESC, work_item_id DESC LIMIT ?''',
+                              (_text(owner, 512), _LIST_LIMIT))
+            return [_project_work_item(row, full=False) for row in rows]
+
+    def list_workers(self, owner):
+        with self._connection() as db:
+            rows = db.execute('''SELECT * FROM workers WHERE owner=? ORDER BY
+                status IN ('starting','running','waiting_user','unverifiable') DESC,
+                created_at DESC, worker_id DESC LIMIT ?''', (_text(owner, 512), _LIST_LIMIT))
+            return [_project_worker(row, full=False) for row in rows]
+
+    def get_work_item(self, owner, work_item_id):
+        with self._connection() as db:
+            return _project_work_item(self._row(db, 'work_items', _text(owner, 512), _id(work_item_id)))
+
+    def get_worker(self, owner, worker_id):
+        with self._connection() as db:
+            return _project_worker(self._row(db, 'workers', _text(owner, 512), _id(worker_id)))
+
+    def propose(self, owner, bot_id, title, task, nonce):
+        owner, bot_id, nonce = _text(owner, 512), _id(bot_id), _id(nonce)
+        title = _text(title, 4 * _TITLE_MAX_CHARS)
+        if len(title) > _TITLE_MAX_CHARS:
+            raise RuntimeStoreError()
+        task = _text(task, _TASK_MAX_BYTES, multiline=True)
+        with self._connection(write=True) as db:
+            work_item_id, digest = self._intent(db, owner, nonce, 'propose', [bot_id, title, task])
+            if work_item_id is None:
+                work_item_id = uuid.uuid4().hex
+                db.execute('''INSERT INTO work_items(owner,work_item_id,bot_id,title,task,status,created_at)
+                    VALUES (?,?,?,?,?,'awaiting_approval',?)''', (owner, work_item_id, bot_id, title, task, time.time()))
+                self._remember(db, owner, nonce, 'propose', digest, work_item_id)
+            return _project_work_item(self._row(db, 'work_items', owner, work_item_id))
+
+    def find_reserved_worker(self, owner, nonce, work_item_id):
+        owner, nonce, work_item_id = _text(owner, 512), _id(nonce), _id(work_item_id)
+        with self._connection() as db:
+            worker_id, _ = self._intent(db, owner, nonce, 'start_worker', [work_item_id])
+            if worker_id is not None:
+                return _project_worker(self._row(db, 'workers', owner, worker_id))
+        return None
+
+    def reserve_worker(self, owner, work_item_id, nonce, *, repo, base_commit, state_dir, limit=3):
+        owner, work_item_id, nonce = _text(owner, 512), _id(work_item_id), _id(nonce)
+        with self._connection(write=True) as db:
+            item = self._row(db, 'work_items', owner, work_item_id)
+            # Repo and revision come from the host after explicit approval. A retry
+            # identifies that approval even if the repo has since changed or moved.
+            worker_id, digest = self._intent(db, owner, nonce, 'start_worker', [work_item_id])
+            if worker_id is not None:
+                return _project_worker(self._row(db, 'workers', owner, worker_id)), False
+            if db.execute('SELECT 1 FROM workers WHERE owner=? AND work_item_id=?', (owner, work_item_id)).fetchone():
+                raise RuntimeStoreError('worker_exists')
+            if item['status'] != 'awaiting_approval':
+                raise RuntimeStoreError('invalid_transition')
+            if type(limit) is not int or limit < 1:
+                raise RuntimeStoreError()
+            if db.execute('''SELECT COUNT(*) FROM workers
+                    WHERE status IN ('starting','running','waiting_user','unverifiable')''').fetchone()[0] >= limit:
+                raise RuntimeStoreError('worker_limit')
+
+            worker_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
+            branch = 'sma-worker/' + worker_id
+            worktree_path = str(Path(state_dir).absolute() / 'worktrees' / worker_id)
+            db.execute('''INSERT INTO workers(owner,worker_id,bot_id,work_item_id,attempt_id,repo,base_commit,
+                branch,worktree_path,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,'starting',?)''',
+                       (owner, worker_id, item['bot_id'], work_item_id, attempt_id, str(repo), _id(base_commit),
+                        branch, worktree_path, time.time()))
+            self._remember(db, owner, nonce, 'start_worker', digest, worker_id)
+            db.execute("UPDATE work_items SET status='queued' WHERE owner=? AND work_item_id=?", (owner, work_item_id))
+            return _project_worker(self._row(db, 'workers', owner, worker_id)), True
+
+    def update_worker(self, owner, worker_id, *, expected_status=None, **changes):
+        owner, worker_id = _text(owner, 512), _id(worker_id)
+        if changes.keys() - _WORKER_FIELDS:
+            raise RuntimeStoreError()
+        with self._connection(write=True) as db:
+            current = self._row(db, 'workers', owner, worker_id)
+            if expected_status is not None and expected_status != current['status']:
+                return _project_worker(current)
+
+            target = changes.pop('target', None)
+            if target is not None:
+                if not isinstance(target, dict) or target.keys() - set(TARGET):
+                    raise RuntimeStoreError()
+                for key, value in target.items():
+                    if changes.setdefault(key, value) != value:
+                        raise RuntimeStoreError('target_conflict')
+            for key in changes.keys() & set(TARGET):
+                value = changes[key]
+                if value is not None:
+                    _id(value)
+                if current[key] is not None and value != current[key]:
+                    raise RuntimeStoreError('target_conflict')
+            for key in changes.keys() & {'warning', 'error'}:
+                if changes[key] is not None:
+                    _text(changes[key], 512)
+            if 'provider_request_sent' in changes:
+                if type(changes['provider_request_sent']) is not bool:
+                    raise RuntimeStoreError()
+                changes['provider_request_sent'] = current['provider_request_sent'] or changes['provider_request_sent']
+
+            status = changes.get('status', current['status'])
+            if not isinstance(status, str) or (status != current['status']
+                    and status not in _WORKER_TRANSITIONS.get(current['status'], ())):
+                raise RuntimeStoreError('invalid_transition')
+            if not changes:
+                return _project_worker(current)
+
+            assignments = ', '.join(f'{key}=?' for key in changes)
+            db.execute(f'UPDATE workers SET {assignments} WHERE owner=? AND worker_id=?',
+                       (*changes.values(), owner, worker_id))
+            if status != current['status']:
+                db.execute('UPDATE work_items SET status=? WHERE owner=? AND work_item_id=?',
+                           (_WORK_ITEM_STATUS.get(status, status), owner, current['work_item_id']))
+            return _project_worker(self._row(db, 'workers', owner, worker_id))
+
+    def take_control(self, owner, worker_id, nonce, controller_owner):
+        owner, worker_id, nonce = _text(owner, 512), _id(worker_id), _id(nonce)
+        if controller_owner not in ('user', 'bot'):
+            raise RuntimeStoreError()
+        with self._connection(write=True) as db:
+            worker = self._row(db, 'workers', owner, worker_id)
+            previous, digest = self._intent(db, owner, nonce, 'take_control', [worker_id, controller_owner])
+            if previous is not None:
+                return _project_worker(worker)
+            if worker['status'] not in _CONTROLLED:
+                raise RuntimeStoreError('invalid_transition')
+            if worker['controller_owner'] != controller_owner:
+                db.execute('''UPDATE workers SET controller_owner=?, controller_revision=controller_revision+1
+                    WHERE owner=? AND worker_id=?''', (controller_owner, owner, worker_id))
+            self._remember(db, owner, nonce, 'take_control', digest, worker_id)
+            return _project_worker(self._row(db, 'workers', owner, worker_id))
+
+    def recover_unverifiable(self):
+        """Call during daemon bootstrap when prior process identities cannot be proven live."""
+        with self._connection(write=True) as db:
+            db.execute('''UPDATE work_items SET status='waiting_user' WHERE (owner, work_item_id) IN
+                (SELECT owner, work_item_id FROM workers WHERE status IN ('starting','running','waiting_user'))''')
+            db.execute('''UPDATE workers SET status='unverifiable'
+                WHERE status IN ('starting','running','waiting_user')''')

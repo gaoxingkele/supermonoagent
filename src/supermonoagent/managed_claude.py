@@ -74,6 +74,9 @@ class ClaudeManagedDriver:
 
     async def start(self):
         if self._process is not None: raise ManagedProcessError("managed_already_started")
+        if self.binding.get("worker_sandbox") is not None:
+            # Its host-mode ready event does not attest worktree confinement.
+            raise ManagedProcessError("worker_policy_unsupported")
         binary = resolve_native_binary("claude", self.binary)
         self._version = await verify_version(binary, VERSION, process_factory=self.process_factory)
         argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",

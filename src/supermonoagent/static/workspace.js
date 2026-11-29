@@ -152,7 +152,7 @@
       &&accountFor(host.config.relay)?.session===target.account;
   }
   function rejectJournalHost(host){
-    for(const [id,pending] of journalPending)if(pending.target.host===host){clearTimeout(pending.timer);journalPending.delete(id);pending.reject(Error('journal_target_changed'));}
+    for(const [id,pending] of journalPending)if(pending.target.host===host){clearTimeout(pending.timer);journalPending.delete(id);pending.reject(pending.bot?botError('disconnected'):Error('journal_target_changed'));}
     for(const pane of panes.values())if(pane.host===host){
       let archived=false;try{archived=journalArchiveCurrent(pane.journalDialogTarget)&&!!centralJournalURL(pane.journalDialogTarget);}catch{}
       if(!archived){pane.journalDialog?.dispose();pane.journalDialog=null;}
@@ -163,8 +163,40 @@
     const pending=journalPending.get(value?.request_id);if(!pending||pending.target.host!==host)return;
     if(pending.action==='managed_status')metrics.managedStatusBytes+=frameBytes;
     clearTimeout(pending.timer);journalPending.delete(value.request_id);
-    if(!(pending.isCurrent?pending.isCurrent():journalCurrent(pending.target)))pending.reject(Error('journal_target_changed'));
-    else if(value.ok===true)pending.resolve(value.result);else pending.reject(Error('journal_request_failed'));
+    if(!(pending.isCurrent?pending.isCurrent():journalCurrent(pending.target)))pending.reject(pending.bot?botError('disconnected'):Error('journal_target_changed'));
+    else if(value.ok===true)pending.resolve(value.result);else pending.reject(pending.bot?botError(value.error||'unavailable'):Error('journal_request_failed'));
+  }
+  function botError(code){return Object.assign(new Error(code),{code});}
+  function botAvailable(host){return host?.connected&&host.supported&&host.cockpitInstallationId&&host.capabilities.bots===1&&host.capabilities.workers===1;}
+  async function openBots(){
+    const host=currentHost();if(!botAvailable(host)||!window.SmaBots)return;
+    const auth=managedAuth(host),installation=host.cockpitInstallationId,context={...owner(host),ws:host.ws};
+    const current=()=>validOwner(context)&&host===currentHost()&&host.ws===context.ws&&botAvailable(host)&&
+      host.cockpitInstallationId===installation&&managedAuth(host)===auth;
+    const retryScope=JSON.stringify([installation,await managedIdentity(host)]);
+    if(!current())return;
+    const request=(action,params)=>new Promise((resolve,reject)=>{
+      if(!current()){reject(botError('disconnected'));return;}
+      const id='desktop-bot-'+(++journalSequence);
+      const timer=setTimeout(()=>{journalPending.delete(id);reject(botError('timeout'));},30000);
+      journalPending.set(id,{target:context,resolve,reject,timer,isCurrent:current,bot:true});
+      if(!send(context,24,{request_id:id,action:'bot_'+action,params})){
+        clearTimeout(timer);journalPending.delete(id);reject(botError('disconnected'));
+      }
+    });
+    const openSession=async worker=>{
+      for(let attempt=0;attempt<20&&current();attempt++){
+        const found=sessionInfo(key(host,worker.session_id));
+        if(found&&found.session.process_generation===worker.process_generation&&
+           (!worker.journal_id||found.session.journal_id===worker.journal_id)&&
+           (!worker.window_id||found.win.raw===worker.window_id)){
+          openView(key(host,worker.session_id));return true;
+        }
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      return false;
+    };
+    window.SmaBots.open({request,current,openSession,retryScope});
   }
   function centralJournalURL(target){
     // Central reads are opt-in and pinned to the already configured relay authority.
@@ -502,6 +534,7 @@
   }
   function updateConnection(){
     const host=currentHost();if(!host)return;
+    if($('menu-bots'))$('menu-bots').hidden=!botAvailable(host);
     const quality=host.meter.quality(performance.now(),host.phase);
     $('connection-label').textContent=host.phase==='connected'?connectionName(host)+'已连接':{connecting:'正在连接',reconnecting:'离线 · 重连中','auth-failed':'验证失败',unsupported:'协议不兼容',invalid:'连接配置无效',offline:'离线'}[host.phase]||'离线';
     $('connection-dot').classList.toggle('online',host.connected);
@@ -518,7 +551,7 @@
   }
   function handshake(host){
     if(host.helloSent||host.ws?.readyState!==WebSocket.OPEN)return;
-    host.helloSent=true;socketSend(host,C.pack(1,encoder.encode(JSON.stringify({...(tokenlessLocal(host.config)||host.config.authMode==='account'?{}:{token:host.config.token}),multiplex:true,reliable:true,history_context:1,history_resume:1,history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,
+    host.helloSent=true;socketSend(host,C.pack(1,encoder.encode(JSON.stringify({...(tokenlessLocal(host.config)||host.config.authMode==='account'?{}:{token:host.config.token}),multiplex:true,reliable:true,history_context:1,history_resume:1,history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1,
       channel:host.id==='local'?params.get('channel')||undefined:undefined}))));
   }
   function stopHost(host){
@@ -1604,6 +1637,10 @@
   $('tabs').addEventListener('scroll',updateTabNavigation,{passive:true});addEventListener('resize',updateTabNavigation);
   const titlebarObserver=new ResizeObserver(()=>{document.documentElement.style.setProperty('--workspace-titlebar-height',titlebar.getBoundingClientRect().height+'px');updateTabNavigation();});titlebarObserver.observe(titlebar);addEventListener('beforeunload',()=>titlebarObserver.disconnect(),{once:true});
   $('app-menu-toggle').onclick=()=>{closeTabPicker();closeRoomMenu();const menu=$('app-menu');menu.hidden=!menu.hidden;$('app-menu-toggle').setAttribute('aria-expanded',String(!menu.hidden));if(!menu.hidden)menu.querySelector('button')?.focus();};
+  const botMenu=node('button',null,'本地 Bot 与 Worker');botMenu.id='menu-bots';botMenu.type='button';
+  botMenu.setAttribute('role','menuitem');botMenu.hidden=true;
+  botMenu.onclick=()=>{closeAppMenu();void openBots().catch(()=>notice('暂时无法打开本地 Bot 与 Worker。'));};
+  $('app-menu').append(botMenu);
   $('menu-connect').onclick=()=>showRelayProfiles();
   $('menu-daemon-monitor').onclick=showDaemonMonitor;
   $('daemon-monitor-close').onclick=()=>$('daemon-monitor-dialog').close();

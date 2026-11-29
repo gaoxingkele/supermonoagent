@@ -8,7 +8,7 @@
 | P1 运行时事件 | 0.2.85 后台候选，随后双端界面候选 | 试点验证通过，公开发布并入 P2 |
 | P2 统一状态 | 0.2.85 完整候选，验证后逐端升级 | stable 已发布，现场核对通过 |
 | P3 WebRTC 验证 | 独立 QA 包、状态目录和 Relay 测试房间 | 同 LAN、5G、IPv6 实测通过，真实对称 NAT 待验收 |
-| P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | 待 P3 对称 NAT 验收口径 |
+| P4 本地 Bot 与 Worker | 0.2.86 原生候选，完成接管和重启恢复后升级 | Windows 与 Relay 验证通过，待实体 Android |
 | P5 直连集成 | 0.2.87 QA，有成功切换和 Relay 回退两类证据 | 待 P4 |
 | P6 直连稳定化 | 0.2.87 原生发布，直连默认关闭 | 待 P5 |
 
@@ -118,5 +118,15 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 - 初始 Pion 同 LAN 测试的 SDP 已有 8 个 host 候选，ICE 最后失败。将试验探针的 mDNS 调整为 QueryOnly 后，同一物理 WLAN 通过，并复查 5G。aiortc 在实际同 LAN 通过，在 WLAN 到 5G 的两次尝试超时。Pion 的实际 IPv4-only 尝试也超时，关闭试验后 Relay 仍可用。
 - Pion 暂定为可选 sidecar 候选。校验的 Windows 单文件样本为 10,597,888 字节，aiortc 对照单文件为 49,412,219 字节，两者均实测本机回显。正式签名和安全软件兼容留在原生交付验收。对照来源为 [Pion API](https://pkg.go.dev/github.com/pion/webrtc/v4) 和 [aiortc API](https://aiortc.readthedocs.io/en/stable/api.html)。
 - Windows 绑定实际 WLAN 后，两处公开 STUN 地址均未返回有效 IPv4 UDP Binding 响应。5G 手机在相应 WebView 试验仍产生 srflx 候选。结果只界定本次客户端路径，不判定运营商的 NAT 类型。[Cloudflare STUN 文档](https://developers.cloudflare.com/realtime/sfu/get-started/connection-patterns/) · [WebRTC STUN 样例](https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/)。
-- 两端地址和端口相关映射、过滤的对称 NAT 模型在 Pion 进程内仿真。两端收到 STUN 响应，对照组完成回显，对称模型的直连在约 6 秒内超时。真实对称 NAT 的设备样本仍缺。验收需确认是否以隔离仿真覆盖该场景后进入 P4。证据为 `.omx/artifacts/orca-p3-webrtc/native-comparison/synthetic-nat-test.log`。
+- 两端地址和端口相关映射、过滤的对称 NAT 模型在 Pion 进程内仿真。两端收到 STUN 响应，对照组完成回显，对称模型的直连在约 6 秒内超时。P3 已有真实直连成功和失败后 Relay 可用的证据，按原退出条件进入 P4。真实对称 NAT 的设备样本留在直连交付的覆盖记录中。证据为 `.omx/artifacts/orca-p3-webrtc/native-comparison/synthetic-nat-test.log`。
 - 两个 QA 测试房间清理后，以原凭据查找结果均为零，临时凭据和状态已清理。手机 Wi‑Fi 恢复原关闭状态，正式 App 通过 5G 显示已连接。业务继续使用已经发布的 0.2.85 stable。
+
+## P4 本地 Bot 与 Worker
+
+0.2.86 候选在 `codex/orca-p4` 工作树实现。Windows 和 Android 共用 Bot 面板。任务内容经用户确认后，主机从已提交的 Git HEAD 创建独立 worktree。WorkItem、Worker、attempt、接管状态和重试回执由主机持久保存。重启时无法核实的运行中进程标记为 `unverifiable`。客户端可查看 worktree、差异和对应的受管会话。
+
+- 家庭 WLAN 经阿里云 Relay 的独立房间测试通过。测试在启动 ACK 未读时断开，重连后以同一 nonce 读回同一个 Worker 和 attempt。用户接管、交还与旧 nonce 重放均符合预期。隔离环境运行真实 Codex 0.167.0 app-server，模型端响应由本机合成服务提供。证据见 `.omx/artifacts/orca-p4-release/loop/windows-remote-viewer.json`。
+- Windows 本机测试验证了 worktree 内文件写入、任务结果持久化以及重启后读回回执且没有新会话。证据见 `.omx/artifacts/orca-p4-release/loop/windows-local-preflight.json` 和 `.omx/artifacts/orca-p4-worker-sandbox-smoke.json`。
+- 67 项 P4 定向回归通过。签名 Windows 0.2.86 安装包在隔离目录完成安装、WebView2 启动和 Bot/Worker 协议验证。Android 0.2.86 独立 QA APK（构建号 89）通过签名验证。证据见 `.omx/artifacts/orca-p4-release/windows-final/windows-smoke.json` 和 `.omx/artifacts/orca-p4-release/android-qa-89/`。
+- 首版 Worker 使用经版本校验的 Codex 0.167.0。真实进程测试单独提供了该版本，本机日常 CLI 环境仍需确认匹配的 app-server 可用。Windows Claude Worker 的隔离策略暂不支持。
+- P4 的实体 Android 门槛包括通过 5G 和 Relay 创建 Bot、确认启动 Worker、接管及重连恢复。手机经 ADB 可见，独立 QA 应用仍为 0.2.85，系统等待侧载确认。完成该门槛后再推进 stable 与 P5。

@@ -145,6 +145,9 @@ def files_for_platform(root,platform,feed):
         files['workspace.js']=run([sys.executable,'-c','from supermonoagent.workspace import javascript; import sys; sys.stdout.buffer.write(javascript().encode("utf-8"))'],env=environment)
     else:
         files={'mobile/'+name:(root/'android/assets/mobile'/name).read_bytes() for name in MOBILE}
+        bots=static/'bots.js'
+        if bots.is_file():
+            files['mobile/app.js']+=b'\n;\n'+bots.read_bytes()
         files.update({'mobile/vendor/'+name:(static/name).read_bytes() for name in VENDOR})
         files.update({'mobile/agent-modes/'+name+'.json':(static/'agent-modes'/(name+'.json')).read_bytes() for name in AGENT_MODES})
     if sum(map(len,files.values()))>MAX_SNAPSHOT or any(len(data)>MAX_FILE for data in files.values()):
@@ -155,6 +158,9 @@ def source_fingerprint(root,*,include_android=True):
     paths=[root/'src/supermonoagent/workspace.py',root/'src/supermonoagent/defaults.py']
     paths += [root/'src/supermonoagent/static'/name for name in DESKTOP if name!='workspace.html']
     paths += [root/'src/supermonoagent/static'/name for name in ('file-client.js','file-workspace-ui.js','file-upload.js','clipboard-files.js','terminal-composer.js','terminal-questions.js','clipboard-context-menu.js','mylib-assistant.js','assistant-chat.js','cockpit-feedback.js')]
+    bots=root/'src/supermonoagent/static/bots.js'
+    if bots.is_file():
+        paths.append(bots)
     if include_android:
         paths += [root/'android/assets/mobile'/name for name in MOBILE]
     return {str(path.relative_to(root)):digest(path.read_bytes()) for path in paths}

@@ -9,6 +9,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import os
 import time
 import uuid
 
@@ -21,6 +22,11 @@ _PENDING_LIMIT = 8 * 1024 * 1024
 _IDENTITIES_LIMIT = 4096
 _APPROVALS = {"item/commandExecution/requestApproval": "commandExecution",
               "item/fileChange/requestApproval": "fileChange"}
+_WORKER_DISABLED_FEATURES = ("hooks", "plugins", "apps", "computer_use", "browser_use", "in_app_browser",
+                             "multi_agent", "multi_agent_v2", "code_mode", "code_mode_only",
+                             "skill_mcp_dependency_install", "goals", "default_mode_request_user_input")
+_WORKER_INSTRUCTIONS = ("Work in the supplied worktree and report the changes for human review. "
+                        "Do not commit, push, merge, change permissions, or write outside the worktree.")
 
 
 def _identity(value):
@@ -33,6 +39,10 @@ def _rpc_key(value):
     if isinstance(value, str) and not _identity(value):
         raise ManagedError("invalid_protocol")
     return type(value).__name__, value
+
+
+def _normalized_path(value):
+    return os.path.normcase(os.path.normpath(value))
 
 
 class CodexManagedDriver:
@@ -148,8 +158,15 @@ class CodexManagedDriver:
             raise ManagedError("already_started")
         binary = resolve_native_binary("codex", self._binary)
         self._version = await verify_version(binary, VERSION, process_factory=self._process_factory)
+        worker_sandbox = self.binding.get("worker_sandbox")
+        if worker_sandbox is not None and worker_sandbox != "workspace-write":
+            raise ManagedError("worker_policy_unsupported")
+        command = [binary, "--no-daemon", "app-server", "--listen", "stdio://"]
+        if worker_sandbox is not None:
+            for feature in _WORKER_DISABLED_FEATURES:
+                command.extend(("--disable", feature))
         self._process = JsonLineProcess(
-            [binary, "--no-daemon", "app-server", "--listen", "stdio://"], self.cwd,
+            command, self.cwd,
             on_frame=self._on_frame, on_exit=self._on_exit, can_send=self._fence,
             process_factory=self._process_factory, env=inherited_environment())
         try:
@@ -161,8 +178,12 @@ class CodexManagedDriver:
                 raise ManagedError("unsupported_version")
             if not await self._process.send({"method": "initialized"}, self._context("initialize")):
                 raise ManagedError("send_fenced")
-            started = await self._rpc("thread/start", {"cwd": self.cwd, "ephemeral": False},
-                                      self._context("initialize"))
+            request = {"cwd": self.cwd, "ephemeral": False}
+            if worker_sandbox is not None:
+                request.update(await self._worker_policy(worker_sandbox))
+            started = await self._rpc("thread/start", request, self._context("initialize"))
+            if worker_sandbox is not None:
+                self._verify_worker_policy(started)
             root = started.get("thread", {}).get("id")
             if not _identity(root) or not all(key in started for key in
                     ("approvalPolicy", "approvalsReviewer", "sandbox", "model", "modelProvider")):
@@ -190,6 +211,45 @@ class CodexManagedDriver:
                     continue
             cleanup.result()
             raise
+
+    async def _worker_policy(self, sandbox):
+        # Disable configured MCP servers individually. An empty override table
+        # can merge with inherited entries and leave a configured tool active.
+        effective = await self._rpc("config/read", {"cwd": self.cwd}, self._context("initialize"))
+        config = effective.get("config")
+        if not isinstance(config, dict):
+            raise ManagedError("worker_policy_unconfirmed")
+        servers = config.get("mcp_servers", {})
+        if not isinstance(servers, dict):
+            raise ManagedError("worker_policy_unconfirmed")
+        restrictions = {
+            "sandbox_workspace_write": {"network_access": False, "writable_roots": [self.cwd],
+                                        "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True},
+            "mcp_servers": {name: {"enabled": False} for name in servers},
+            "features": dict.fromkeys(_WORKER_DISABLED_FEATURES, False),
+            "web_search": "disabled", "allow_login_shell": False,
+        }
+        if os.name == "nt":
+            # MXC provides OS-enforced network isolation without privileged setup.
+            # Codex selects its configured legacy backend when MXC is unavailable.
+            restrictions["features"]["prefer_mxc"] = True
+            if not (config.get("windows") or {}).get("sandbox"):
+                restrictions["windows"] = {"sandbox": "unelevated"}
+        return {"sandbox": sandbox, "approvalPolicy": "on-request", "approvalsReviewer": "user",
+                "developerInstructions": _WORKER_INSTRUCTIONS, "config": restrictions}
+
+    def _verify_worker_policy(self, started):
+        sandbox = started.get("sandbox")
+        cwd = started.get("cwd")
+        expected = _normalized_path(self.cwd)
+        roots = sandbox.get("writableRoots") if isinstance(sandbox, dict) else None
+        if (not isinstance(cwd, str) or _normalized_path(cwd) != expected
+                or not isinstance(sandbox, dict) or sandbox.get("type") != "workspaceWrite"
+                or sandbox.get("networkAccess") is not False or not isinstance(roots, list)
+                or any(not isinstance(root, str) or _normalized_path(root) != expected for root in roots)
+                or sandbox.get("excludeTmpdirEnvVar") is not True or sandbox.get("excludeSlashTmp") is not True
+                or started.get("approvalPolicy") != "on-request" or started.get("approvalsReviewer") != "user"):
+            raise ManagedError("worker_policy_unconfirmed")
 
     async def submit(self, submission):
         if self._state != "ready" or self._active is not None or self._fatal:

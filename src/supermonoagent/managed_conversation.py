@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import hashlib
+import inspect
+import logging
 import re
 import threading
 import time
@@ -33,6 +35,23 @@ _PARAMS = {
 }
 _POLICY_KEYS = frozenset({'approvalPolicy', 'approvalsReviewer', 'sandbox', 'model',
     'modelProvider', 'permission_mode', 'source', 'host_prompts'})
+_WORKER_TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class _WorkerLaunch:
+    metadata: dict
+    nonce: str
+    text: str | None = field(repr=False)
+    on_status: object = field(repr=False)
+    initial_allowed: bool = True
+    initial_submission_id: str | None = None
+    initial_dispatched: bool = False
+    provider_request_sent: bool = False
+    user_closed: bool = False
+    announced: tuple[str, bool] = ('starting', False)
+    status_task: asyncio.Task | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -63,6 +82,7 @@ class _Conversation:
     start_task: object = field(default=None, repr=False)
     close_task: object = field(default=None, repr=False)
     jobs: set = field(default_factory=set, repr=False)
+    worker: _WorkerLaunch | None = field(default=None, repr=False)
 
     @property
     def target(self):
@@ -104,6 +124,17 @@ class ManagedConversationService:
         return cls(cwd, binding, emit, can_send, binary=binary)
 
     @staticmethod
+    def _validate_text(value):
+        if not isinstance(value, str) or not value.strip():
+            raise JournalError('invalid_prompt')
+        try:
+            size = len(value.encode('utf-8'))
+        except UnicodeError:
+            raise JournalError('invalid_prompt') from None
+        if size > 65536:
+            raise JournalError('prompt_too_large')
+
+    @staticmethod
     def _validate(action, params):
         allowed = _PARAMS.get(action) if isinstance(action, str) else None
         if allowed is None or not isinstance(params, dict) or set(params) - allowed:
@@ -115,14 +146,7 @@ class ManagedConversationService:
             raise JournalError()
         for key, value in params.items():
             if key == 'text':
-                if not isinstance(value, str) or not value.strip():
-                    raise JournalError('invalid_prompt')
-                try:
-                    size = len(value.encode('utf-8'))
-                except UnicodeError:
-                    raise JournalError('invalid_prompt') from None
-                if size > 65536:
-                    raise JournalError('prompt_too_large')
+                ManagedConversationService._validate_text(value)
             elif key == 'provider':
                 if not isinstance(value, str) or value not in {'claude', 'codex'}:
                     raise JournalError('invalid_provider')
@@ -196,7 +220,20 @@ class ManagedConversationService:
         if healthy and (c.failed or c.closing or c.ended or c.session.journal_error or self._closed):
             raise JournalError('managed_unavailable')
 
-    async def _handle(self, action, params, owner, token, rooms, authorize, *, event_cursor=False):
+    @staticmethod
+    def _check_controller(c, *, worker_bot=False):
+        worker = c.worker
+        if worker is None:
+            return
+        with c.fence:
+            if worker_bot:
+                if worker.metadata['controller_owner'] != 'bot' or not worker.initial_allowed:
+                    raise JournalError('worker_initial_fenced')
+            elif worker.metadata['controller_owner'] != 'user':
+                raise JournalError('worker_requires_takeover')
+
+    async def _handle(self, action, params, owner, token, rooms, authorize, *, event_cursor=False,
+                      worker_bot=False):
         if not authorize():
             raise JournalError('not_authorized')
         if action == 'create_managed':
@@ -226,11 +263,15 @@ class ManagedConversationService:
         if target != c.target:
             raise JournalError('stale_target')
         self._check(c, owner, token, rooms, authorize)
+        if action != 'managed_status':
+            self._check_controller(c, worker_bot=worker_bot)
         if action == 'interrupt_managed':
             return await self._interrupt(c, params, owner, token, rooms, authorize)
         if action == 'close_managed':
             with c.fence:
                 c.closing = True
+                if c.worker is not None:
+                    c.worker.user_closed = True
                 c.set_public_state('closing', clear_permissions=True)
             self._publish(c)
             self._schedule_close(c, 'closed')
@@ -249,9 +290,11 @@ class ManagedConversationService:
                 if len(canonical_json(result)) > 192 * 1024 - 4096:
                     raise JournalError('managed_status_limit')
                 return result
+            self._check_controller(c, worker_bot=worker_bot)
             if action == 'submit_managed':
                 prior = await self._refresh(c, nonce=params['nonce'], rooms=rooms)
                 self._check(c, owner, token, rooms, authorize)
+                self._check_controller(c, worker_bot=worker_bot)
                 if prior['receipt'] is None:
                     self._check(c, owner, token, rooms, authorize, healthy=True)
                     if c.provider_busy or c.state != 'ready':
@@ -262,6 +305,9 @@ class ManagedConversationService:
                         raise JournalError('managed_unavailable')
                 receipt = await self._store(c, 'accept_managed_submission',
                     nonce=params['nonce'], text=params['text'], rooms=rooms)
+                if worker_bot and not receipt['replayed']:
+                    with c.fence:
+                        c.worker.initial_submission_id = receipt['submission_id']
                 await self._refresh(c, rooms=rooms, accepted=receipt if not receipt['replayed'] else None)
                 if receipt['replayed']:
                     self._check(c, owner, token, rooms, lambda: True)
@@ -271,8 +317,11 @@ class ManagedConversationService:
                     # the websocket that happened to deliver it. A disconnected
                     # viewer loses its reply, never the already-accepted turn.
                     self._check(c, owner, token, rooms, lambda: True, healthy=True)
-                except JournalError:
-                    await self._settle_local(c, 'interrupted', 'authorization_revoked')
+                    if worker_bot:
+                        self._check_controller(c, worker_bot=True)
+                except JournalError as error:
+                    reason = 'not_dispatched' if error.code == 'worker_initial_fenced' else 'authorization_revoked'
+                    await self._settle_local(c, 'interrupted', reason)
                     raise
                 try:
                     await self._render(c, params['text'])
@@ -286,6 +335,7 @@ class ManagedConversationService:
                 # Use the request's retained permission version for nonce replay
                 # even after its turn has settled. No replay executes again.
                 control = await self._refresh(c, rooms=rooms)
+                self._check_controller(c)
                 pending = c.permissions.get(params['permission_request_id'])
                 if params['decision'] == 'allow_once' and not c.provider.get('confirmed'):
                     raise JournalError('managed_root_unconfirmed')
@@ -319,6 +369,7 @@ class ManagedConversationService:
         try:
             async with c.mutation:
                 self._check(c, owner, token, rooms, authorize)
+                self._check_controller(c)
                 receipt = await self._store(c, 'cancel_managed_submission',
                     submission_id=params['submission_id'], nonce=params['nonce'],
                     provider_turn_id=params.get('provider_turn_id'), rooms=rooms)
@@ -334,7 +385,62 @@ class ManagedConversationService:
             self._job(c, self._call_driver(c, 'interrupt', params['submission_id'], receipt['cancel_version']))
         return receipt
 
-    async def _create(self, params, owner, token, rooms, authorize):
+    async def create_worker(self, owner, token, room, group_id, worker, bot, task, *, authorize, on_status):
+        """Open the exact approved local Worker with its own managed journal and no native anchor."""
+        checked_id(owner)
+        metadata = {key: checked_id(worker[key]) for key in ('worker_id', 'bot_id', 'work_item_id')}
+        if bot['bot_id'] != metadata['bot_id'] or worker['controller_owner'] != 'bot':
+            raise JournalError('invalid_worker')
+        if bot['provider'] != 'codex' or bot['sandbox_policy'] != 'workspace-write':
+            # A provider must prove its effective confinement before running a Worker task.
+            raise JournalError('worker_policy_unsupported')
+        self._validate_text(task)
+        attempt = checked_id(worker['attempt_id'])
+        metadata['controller_owner'] = 'bot'
+        key = hashlib.sha256(canonical_json([metadata['worker_id'], attempt])).hexdigest()[:48]
+        params = dict(session_id=metadata['worker_id'], process_generation=attempt,
+            provider=bot['provider'], nonce='worker-create-' + key)
+        context = hashlib.sha256(canonical_json([metadata['bot_id'], metadata['work_item_id'], task])).hexdigest()
+        request = dict(anchor_window_id='worker-context-' + context, anchor_session_id=params['session_id'],
+            anchor_process_generation=params['process_generation'], provider=params['provider'],
+            cwd=worker['worktree_path'], room=room)
+        group = self.hub.groups.get(group_id)
+
+        def worker_authorized():
+            try:
+                return (group is not None and self.hub.groups.get(group_id) is group
+                    and group.owner == token and group.channel == room and authorize() is True)
+            except Exception:
+                return False
+
+        launch = _WorkerLaunch(metadata, 'worker-task-' + key, task, on_status)
+        result = await self._create(params, owner, token, (room,), worker_authorized,
+            worker_context=(request, group_id, launch, bot['sandbox_policy']))
+        if result['state'] == 'ambiguous':
+            raise JournalError('managed_ambiguous')
+        return {field: result[field] for field in _TARGET}
+
+    def set_worker_controller(self, target, controller_owner):
+        if controller_owner not in {'bot', 'user'}:
+            raise JournalError('invalid_worker')
+        c = self._conversations.get(target.get('journal_id'))
+        if c is None or c.worker is None or c.target != target or not self._current(c):
+            raise JournalError('stale_target')
+        with c.fence:
+            if c.closing or c.ended or c.failed or self._closed or not c.authorized():
+                raise JournalError('managed_unavailable')
+            worker = c.worker
+            if worker.announced[0] in _WORKER_TERMINAL:
+                raise JournalError('managed_unavailable')
+            if worker.metadata['controller_owner'] == controller_owner:
+                return
+            worker.metadata['controller_owner'] = controller_owner
+            if controller_owner == 'user':
+                worker.initial_allowed = False
+        self.hub._catalog()
+        self._publish_worker(c)
+
+    async def _create(self, params, owner, token, rooms, authorize, *, worker_context=None):
         ids = managed_creation_ids(self.store.host_installation_id, owner, params['nonce'])
         lock = self._creation_locks.setdefault(ids['journal_id'], asyncio.Lock())
         async with lock:
@@ -355,7 +461,8 @@ class ManagedConversationService:
                 request = prior['request']
                 if (params['session_id'] != request['anchor_session_id']
                         or params['process_generation'] != request['anchor_process_generation']
-                        or params['provider'] != request['provider']):
+                        or params['provider'] != request['provider']
+                        or worker_context is not None and request != worker_context[0]):
                     raise JournalError('creation_conflict')
                 c = self._conversations.get(ids['journal_id'])
                 live = self.hub.sessions.get(ids['session_id'])
@@ -366,67 +473,82 @@ class ManagedConversationService:
                     raise JournalError('not_authorized')
                 return dict(target, interaction_mode='managed', provider=params['provider'],
                     state=c.state if c and self._current(c) else 'ambiguous', cwd=request['cwd'], replayed=True)
-            anchor = self.hub.sessions.get(params['session_id'])
-            window = self.hub.windows.get(anchor.window_id) if anchor else None
-            group = self.hub.groups.get(window.group_id) if window else None
-            if (anchor is None or group is None or anchor.process_generation != params['process_generation']
-                    or getattr(anchor, 'interaction_mode', 'native') != 'native'
-                    or rooms is not None and group.channel not in rooms
-                    or not self._credential(owner, token, group.channel, anchor) or not authorize()):
+            if worker_context is None:
+                request, group_id, launch_authorized = self._native_creation(params, owner, token, rooms, authorize)
+                launch = None
+            else:
+                request, group_id, launch, worker_sandbox = worker_context
+                launch_authorized = authorize
+            room, cwd = request['room'], request['cwd']
+            title = f"{params['provider']} managed" if launch is None else f"{params['provider']} Worker"
+            if self._closed or not launch_authorized():
                 raise JournalError('not_authorized')
-            request = dict(anchor_window_id=anchor.window_id, anchor_session_id=anchor.id,
-                anchor_process_generation=anchor.process_generation, provider=params['provider'],
-                cwd=anchor.cwd, room=group.channel)
-            room, cwd, group_id = group.channel, anchor.cwd, window.group_id
-
-            def anchor_current():
-                return (not self._closed and authorize() and self.hub.sessions.get(anchor.id) is anchor
-                    and self.hub.windows.get(anchor.window_id) is window
-                    and self.hub.groups.get(group_id) is group and window.group_id == group_id
-                    and group.channel == room and anchor.cwd == cwd
-                    and anchor.process_generation == params['process_generation']
-                    and self._credential(owner, token, room, anchor))
-            if not anchor_current():
-                raise JournalError('not_authorized')
-            await joined_io(self.store.create, owner, room=group.channel,
+            await joined_io(self.store.create, owner, room=room,
                 window_id=ids['window_id'], session_id=ids['session_id'],
                 process_generation=ids['process_generation'], journal_id=ids['journal_id'],
-                source_epoch=self.journals.source_epoch, title=f"{params['provider']} managed",
+                source_epoch=self.journals.source_epoch, title=title,
                 agent=params['provider'], managed_creation=dict(nonce=params['nonce'], request=request))
-            if not anchor_current():
+            if self._closed or not launch_authorized():
                 # Durable creation is retained, so retry can never relaunch it.
                 raise JournalError('not_authorized')
             binding = dict(binding_id=ids['binding_id'], journal_id=ids['journal_id'],
                 session_id=ids['session_id'], process_generation=ids['process_generation'], provider=params['provider'])
-            session = Session(ids['session_id'], ids['window_id'], params['provider'], anchor.cwd, None,
+            if launch is not None:
+                binding['worker_sandbox'] = worker_sandbox
+            session = Session(ids['session_id'], ids['window_id'], params['provider'], cwd, None,
                 process_generation=ids['process_generation'], journal_id=ids['journal_id'],
-                interaction_mode='managed', provider=params['provider'])
+                interaction_mode='managed', provider=params['provider'],
+                worker=launch.metadata if launch is not None else None)
             # Credentials live only in this private closure, never in a durable
             # control, process environment, event, catalog, or public snapshot.
             c = _Conversation(session, owner, room, binding,
-                lambda: self._credential(owner, token, room, session))
+                lambda: self._credential(owner, token, room, session), worker=launch)
             session.pty = ManagedPty(lambda: self._schedule_close(c, 'closed'))
             session.managed_snapshot = lambda: self._snapshot(c)
             try:
                 await joined_io(self.journals.register_managed_session, session,
-                    owner_scope=owner, room=group.channel, journal_id=ids['journal_id'])
-                if not anchor_current():
+                    owner_scope=owner, room=room, journal_id=ids['journal_id'])
+                if self._closed or not launch_authorized():
                     raise JournalError('not_authorized')
-                c.driver = self.driver_factory(params['provider'], anchor.cwd, binding,
+                c.driver = self.driver_factory(params['provider'], cwd, binding,
                     lambda event: self._event(c, event), lambda context: self._can_send(c, context),
                     binary=self.binaries.get(params['provider']))
                 self._conversations[ids['journal_id']] = c
-                self.hub.add_managed_session(session, group_id=window.group_id,
-                    title=f"{params['provider']} managed")
+                self.hub.add_managed_session(session, group_id=group_id, title=title)
+                if launch is not None:
+                    await self._notify_worker(launch, 'starting', target=dict(target))
+                    if self._closed or not c.authorized():
+                        raise JournalError('not_authorized')
                 self._publish(c)
-            except Exception:
+            except BaseException:
                 session.pty.feed_eof()
                 self._conversations.pop(ids['journal_id'], None)
                 self.journals.end_session(session, outcome='read_error') if hasattr(self.journals, 'end_session') else None
                 raise
-            c.start_task = self._job(c, self._start(c))
+            c.start_task = self._job(c, self._start(c, token))
             return dict(target, interaction_mode='managed', provider=params['provider'],
                 state='starting', cwd=request['cwd'], replayed=False)
+
+    def _native_creation(self, params, owner, token, rooms, authorize):
+        anchor = self.hub.sessions.get(params['session_id'])
+        window = self.hub.windows.get(anchor.window_id) if anchor else None
+        group = self.hub.groups.get(window.group_id) if window else None
+        if (anchor is None or group is None or anchor.process_generation != params['process_generation']
+                or anchor.interaction_mode != 'native' or rooms is not None and group.channel not in rooms):
+            raise JournalError('not_authorized')
+        room, cwd, group_id = group.channel, anchor.cwd, window.group_id
+        request = dict(anchor_window_id=anchor.window_id, anchor_session_id=anchor.id,
+            anchor_process_generation=anchor.process_generation, provider=params['provider'], cwd=cwd, room=room)
+
+        def anchor_current():
+            return (authorize() and self.hub.sessions.get(anchor.id) is anchor
+                and self.hub.windows.get(anchor.window_id) is window
+                and self.hub.groups.get(group_id) is group and window.group_id == group_id
+                and group.channel == room and anchor.cwd == cwd
+                and anchor.process_generation == params['process_generation']
+                and self._credential(owner, token, room, anchor))
+
+        return request, group_id, anchor_current
 
     async def _store(self, c, method, **kwargs):
         return await joined_io(getattr(self.store, method), c.owner, c.session.journal_id,
@@ -470,6 +592,65 @@ class ManagedConversationService:
 
     def _publish(self, c, *, receipt=None):
         self.events.observe(c.session, self._runtime_snapshot(c), receipt)
+        self._publish_worker(c)
+
+    @staticmethod
+    async def _notify_worker(worker, status, **fields):
+        result = worker.on_status(status, **fields)
+        if inspect.isawaitable(result):
+            await result
+
+    def _publish_worker(self, c):
+        worker = c.worker
+        if worker is None:
+            return
+        with c.fence:
+            previous_status, _ = worker.announced
+            if previous_status in _WORKER_TERMINAL:
+                return
+            unsent_initial = not worker.initial_allowed and not worker.initial_dispatched
+            outcome = c.last_outcome if c.active is None else None
+            if outcome and unsent_initial and outcome['submission_id'] == worker.initial_submission_id:
+                outcome = None
+            settled = {'completed': 'completed', 'interrupted': 'cancelled'}.get(outcome['outcome'], 'failed') if outcome else None
+            auto_close = (settled is not None and worker.metadata['controller_owner'] == 'bot'
+                and not c.closing and not c.ended and not c.failed)
+            if c.failed:
+                status = 'failed'
+            elif worker.user_closed:
+                status = settled or 'cancelled'
+            elif c.ended or c.state == 'ended':
+                status = settled or 'failed'
+            elif auto_close:
+                status = settled
+            elif settled or c.state == 'waiting_permission' or (c.state != 'starting' and unsent_initial
+                    and (c.active is None or c.active['submission_id'] == worker.initial_submission_id)):
+                status = 'waiting_user'
+            else:
+                status = 'running' if c.active else 'starting'
+            state = (status, worker.provider_request_sent)
+            if worker.announced == state:
+                return
+            worker.announced = state
+        previous = worker.status_task
+
+        async def report():
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+            try:
+                await self._notify_worker(worker, status, provider_request_sent=state[1])
+            except Exception:
+                _LOGGER.warning('worker_status_delivery_failed status=%s', status)
+
+        worker.status_task = self._job(c, report())
+        if auto_close:
+            self._job(c, self._close_finished_worker(c))
+
+    async def _close_finished_worker(self, c):
+        # Wait until the settlement callback has finished recording and rendering.
+        async with c.mutation:
+            if not c.closing and not c.ended:
+                self._schedule_close(c, 'worker_finished')
 
     @staticmethod
     def _status_result(target, control, *, state, last_outcome=None, negotiated=False):
@@ -530,6 +711,10 @@ class ManagedConversationService:
             if operation == 'submit':
                 if c.cancel_pending or active['cancel_requested'] or active['dispatch_state'] != 'dispatching':
                     return False
+                if c.worker is not None and active['submission_id'] == c.worker.initial_submission_id:
+                    if not c.worker.initial_allowed:
+                        return False
+                    c.worker.initial_dispatched = True
                 c.physically_sent = True
                 return True
             if operation == 'interrupt':
@@ -558,9 +743,19 @@ class ManagedConversationService:
         task.add_done_callback(finished)
         return task
 
-    async def _start(self, c):
+    async def _start(self, c, token):
         try:
             await c.driver.start()
+            worker = c.worker
+            if worker is not None:
+                text, worker.text = worker.text, None
+                try:
+                    await self._handle('submit_managed', dict(c.target, nonce=worker.nonce, text=text),
+                        c.owner, token, (c.room,), c.authorized, worker_bot=True)
+                except JournalError as error:
+                    if error.code != 'worker_initial_fenced':
+                        raise
+                    self._publish_worker(c)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -572,12 +767,14 @@ class ManagedConversationService:
             async with c.mutation:
                 with c.fence:
                     active = c.active
+                    suppressed = (c.worker is not None and receipt['submission_id'] == c.worker.initial_submission_id
+                        and not c.worker.initial_allowed and not c.worker.initial_dispatched)
                     eligible = (not c.closing and not c.failed and self._current(c) and c.authorized()
                         and active is not None and active['submission_id'] == receipt['submission_id']
                         and not active['cancel_requested'])
-                if not eligible:
+                if not eligible or suppressed:
                     if active and active['submission_id'] == receipt['submission_id']:
-                        await self._settle_local(c, 'interrupted', 'authorization_revoked')
+                        await self._settle_local(c, 'interrupted', 'not_dispatched' if suppressed else 'authorization_revoked')
                     return
                 await self._store(c, 'mark_managed_dispatching', submission_id=receipt['submission_id'],
                     cancel_version=receipt['cancel_version'])
@@ -638,6 +835,9 @@ class ManagedConversationService:
                 elif kind == 'turn_started':
                     await self._store(c, 'associate_managed_turn', **{key: event[key] for key in
                         ['submission_id', 'user_message_uuid', 'provider_root_id', 'provider_turn_id']})
+                    if c.worker is not None:
+                        with c.fence:
+                            c.worker.provider_request_sent = True
                     await self._refresh(c)
                 elif kind == 'permission':
                     await self._permission(c, event)
@@ -673,6 +873,7 @@ class ManagedConversationService:
                     with c.fence:
                         c.ended = True
                         c.set_public_state('error' if c.failed else 'ended', clear_permissions=True)
+                    self._publish_worker(c)
                     self.events.end(c.session, self._runtime_snapshot(c))
                     await asyncio.sleep(0)
                     c.session.pty.feed_eof()
@@ -834,6 +1035,7 @@ class ManagedConversationService:
                     pass  # RAM remains failed; unavailable storage cannot prove recovery.
             with c.fence:
                 c.set_public_state('error' if c.failed else 'ended')
+            self._publish_worker(c)
             self.events.end(c.session, self._runtime_snapshot(c))
             await asyncio.sleep(0)
             c.session.pty.feed_eof()

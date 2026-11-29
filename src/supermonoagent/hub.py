@@ -51,6 +51,7 @@ class Session:
     interaction_mode: str = 'native'
     provider: str = ''
     managed_snapshot: Callable | None = field(default=None, repr=False)
+    worker: dict | None = field(default=None, repr=False)
     reader_done: threading.Event = field(default_factory=threading.Event, repr=False)
 
 
@@ -88,6 +89,7 @@ class Client:
     conversation_journal: bool = False
     managed_conversation: bool = False
     managed_events: bool = False
+    bot_worker: bool = False
     managed_after: dict[str, int | None] = field(default_factory=dict)
     subscriptions: set[str] = field(default_factory=set)
     failure: str = ""
@@ -236,6 +238,7 @@ class Hub:
                          **({'interaction_mode': 'managed', 'provider': item.provider,
                              'managed_state': (item.managed_snapshot() if item.managed_snapshot else {}).get('state', 'starting')}
                             if item.interaction_mode == 'managed' else {}),
+                         **({'worker': dict(item.worker)} if item.worker is not None else {}),
                          **({"output_age_ms": item.pump.output_age_ms()} if history_context else {}),
                          **({"agent": item.task_detector.app} if item.task_detector.app else {})}
                         for item in window.sessions.values()

@@ -285,7 +285,42 @@
     if(!value||typeof value.request_id!=='string')return;
     const entry=c.journalPending?.get(value.request_id);
     if(entry?.statusRead&&Number.isSafeInteger(frameBytes))metrics.managedStatusBytes+=frameBytes;
-    entry?.finish(value.ok===true?null:journalError('request_refused'),value.result);
+    entry?.finish(value.ok===true?null:journalError(entry.bot?(value.error||'unavailable'):'request_refused'),value.result);
+  }
+  function botAvailable(c){return c.connected&&!paused&&c.cockpitInstallationId&&c.capabilities?.bots===1&&c.capabilities?.workers===1;}
+  async function openBots(){
+    const c=selected();if(!botAvailable(c)||!window.SmaBots)return;
+    const t=journalTarget(),socket=c.socket,installation=c.cockpitInstallationId;
+    const identity=JSON.stringify([installation,t.endpoint,t.room,t.token]);
+    const current=()=>selected()===c&&connections.get(c.host.id)===c&&c.socket===socket&&
+      c.generation===t.generation&&c.cockpitInstallationId===installation&&safeEndpoint(c.host)===t.endpoint&&
+      (c.host.code||'')===t.room&&(hostTokens.get(c.host.id)||'')===t.token&&botAvailable(c);
+    const key=await crypto.subtle.digest('SHA-256',encoder.encode(identity));
+    if(!current())return;
+    const retryScope=Array.from(new Uint8Array(key),byte=>byte.toString(16).padStart(2,'0')).join('');
+    const request=(action,params)=>new Promise((resolve,reject)=>{
+      if(!current()){reject(journalError('disconnected'));return;}
+      const request_id='mobile-bot-'+(++journalRequestSequence),pending=c.journalPending||(c.journalPending=new Map());
+      const finish=(error,result)=>{
+        const entry=pending.get(request_id);if(!entry)return;
+        clearTimeout(entry.timer);pending.delete(request_id);
+        if(error||!current())reject(error||journalError('disconnected'));else resolve(result);
+      };
+      pending.set(request_id,{timer:setTimeout(()=>finish(journalError('timeout')),30000),finish,bot:true});
+      try{if(!sendHost(c,24,{request_id,action:'bot_'+action,params}))finish(journalError('disconnected'));}
+      catch{finish(journalError('disconnected'));}
+    });
+    const openSession=async worker=>{
+      for(let attempt=0;attempt<20&&current();attempt++){
+        const session=c.inventory.find(s=>s.id===worker.session_id&&s.process_generation===worker.process_generation&&
+          (!worker.journal_id||s.journal_id===worker.journal_id)&&
+          (!worker.window_id||s.window===worker.window_id));
+        if(session){activate(session.id);return true;}
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      return false;
+    };
+    window.SmaBots.open({request,current,openSession,retryScope});
   }
   function journalArchiveURL(t){
     if(!t.room||!t.token)throw journalError('unsupported');
@@ -759,7 +794,7 @@
     let url;try{url=endpoint(c.host);}catch(e){hostState(c,e.message);return;}
     const ws=c.socket=new WebSocket(url);ws.binaryType='arraybuffer';metrics.connections++;
     const current=()=>gen===c.generation;
-    const hello=()=>ws.send(C.pack(1,encoder.encode(JSON.stringify({token:hostTokens.get(c.host.id)||'',multiplex:true,reliable:true,history_context:1,history_resume:1,history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1}))));
+    const hello=()=>ws.send(C.pack(1,encoder.encode(JSON.stringify({token:hostTokens.get(c.host.id)||'',multiplex:true,reliable:true,history_context:1,history_resume:1,history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1}))));
     ws.onopen=()=>{if(!current())return;if(c.host.code)ws.send(JSON.stringify({op:'phone',code:c.host.code,token:hostTokens.get(c.host.id)||'',reliable:true}));else hello();};
     ws.onmessage=event=>{
       if(!current())return;
@@ -1811,7 +1846,12 @@
   $('new').onclick=()=>{if($('new-interaction-mode').value==='managed'){createManaged();return;}if(isManagedSession()){notice('请先选择原始 CLI 窗口；新终端不会加入独立对话窗口。');return;}if(!connected)return;const c=selected();c.beforeCreate=new Set(inventory.map(s=>s.id));c.createPending=createPending=send(6,{shell:$('shell').value});$('session-dialog').close();};
   $('control').onclick=toggleControl;
   $('sizing').onchange=()=>{sizing=$('sizing').value;localStorage.setItem('sma.mobile.sizing',sizing);lastSize='';scheduleFit();};
-  $('options').onclick=()=>$('settings-dialog').showModal();$('settings-close').onclick=()=>$('settings-dialog').close();
+  const botButton=document.createElement('button');
+  botButton.id='mobile-bots';botButton.type='button';botButton.textContent='本地 Bot 与 Worker';botButton.hidden=true;
+  botButton.onclick=()=>{$('settings-dialog').close();void openBots().catch(()=>notice('暂时无法打开本地 Bot 与 Worker。'));};
+  $('settings-dialog').insertBefore(botButton,$('settings-close'));
+  $('options').onclick=()=>{botButton.hidden=!botAvailable(selected())||!window.SmaBots;$('settings-dialog').showModal();};
+  $('settings-close').onclick=()=>$('settings-dialog').close();
   for(const link of document.querySelectorAll('#settings-dialog a'))link.onclick=e=>{e.preventDefault();location.assign(link.getAttribute('href'));};
   $('font').oninput=()=>{localStorage.setItem('sma.mobile.font',$('font').value);rendererGridGeometry=null;if(term)term.options.fontSize=Number($('font').value);if(historyRenderer){historyRenderer.options.fontSize=Number($('font').value);sizeHistoryRenderer();}scheduleFit();};
   $('renderer').onchange=()=>{renderer=C.rendererName($('renderer').value);if(term)setRenderer();};

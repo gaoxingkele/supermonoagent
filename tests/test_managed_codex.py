@@ -12,6 +12,8 @@ BINDING = dict(binding_id="app-binding", journal_id="journal", session_id="app-s
 
 
 class Transport:
+    worker_reply = None
+
     def __init__(self, argv, cwd, **kwargs):
         self.argv, self.cwd, self.kw = argv, cwd, kwargs
         self.sent = []
@@ -34,10 +36,12 @@ class Transport:
         method = frame.get("method")
         if method == "initialize":
             await self.frame({"id": frame["id"], "result": {"userAgent": "supermono-managed-conversation/0.167.0 (Windows)"}})
+        elif method == "config/read":
+            await self.frame({"id": frame["id"], "result": {"config": {"mcp_servers": {"inherited": {"enabled": True}}}}})
         elif method == "thread/start":
             await self.frame({"id": frame["id"], "result": {"thread": {"id": "thread"},
                 "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": {"type": "workspaceWrite"},
-                "model": "configured", "modelProvider": "configured", "cwd": self.cwd}})
+                "model": "configured", "modelProvider": "configured", "cwd": self.cwd, **(self.worker_reply or {})}})
         elif method == "turn/start":
             self.start_request = frame
             for event in self.before_ack:
@@ -80,7 +84,7 @@ def completed(status="completed", error=None, items=None):
         "id": "turn", "status": status, "error": error, "items": items or []}}}
 
 
-async def setup(monkeypatch, fence=lambda c: True):
+async def setup(monkeypatch, fence=lambda c: True, binding=BINDING):
     async def version(binary, expected, **kwargs):
         assert binary == "verified-codex.exe" and expected == "0.167.0"
         return expected
@@ -90,7 +94,7 @@ async def setup(monkeypatch, fence=lambda c: True):
     events = []
     async def emit(event):
         events.append(event)
-    driver = engine.CodexManagedDriver("project", BINDING, emit, fence)
+    driver = engine.CodexManagedDriver("project", binding, emit, fence)
     await driver.start()
     return driver, events, driver._process
 
@@ -115,6 +119,31 @@ def test_launch_preserves_native_settings_and_exact_ids(monkeypatch):
         assert params == {"threadId": "thread", "clientUserMessageId": "user", "input": [
             {"type": "text", "text": "Hello", "text_elements": []}]}
         await driver.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("override", [{}, {"networkAccess": True}, {"writableRoots": ["outside"]},
+                                        {"type": "dangerFullAccess"}])
+def test_worker_proves_effective_scope_before_ready(monkeypatch, override):
+    sandbox = {"type": "workspaceWrite", "networkAccess": False, "writableRoots": ["project"],
+               "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+    monkeypatch.setattr(Transport, "worker_reply", {"sandbox": {**sandbox, **override}})
+    binding = dict(BINDING, worker_sandbox="workspace-write")
+
+    async def run():
+        if override:
+            with pytest.raises(engine.ManagedError, match="worker_policy_unconfirmed"):
+                await setup(monkeypatch, binding=binding)
+            return
+        driver, events, transport = await setup(monkeypatch, binding=binding)
+        params = next(frame["params"] for frame in transport.sent if frame.get("method") == "thread/start")
+        assert params["sandbox"] == "workspace-write"
+        assert params["approvalPolicy"] == "on-request" and params["approvalsReviewer"] == "user"
+        assert params["config"]["sandbox_workspace_write"]["network_access"] is False
+        assert params["config"]["mcp_servers"] == {"inherited": {"enabled": False}}
+        assert events[0]["policy"]["sandbox"] == sandbox
+        await driver.close()
+
     asyncio.run(run())
 
 

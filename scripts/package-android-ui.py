@@ -19,6 +19,7 @@ def package(output_root=None, revision=None):
     sources.update({f"mobile/vendor/{name}": ROOT / "src/supermonoagent/static" / name for name in VENDOR_FILES})
     sources.update({f"mobile/agent-modes/{name}.json": ROOT / "src/supermonoagent/static/agent-modes" / (name+".json") for name in AGENT_MODES})
     payloads = {path: source.read_bytes() for path, source in sources.items()}
+    payloads['mobile/app.js'] += b'\n;\n' + (ROOT / 'src/supermonoagent/static/bots.js').read_bytes()
     if sum(map(len, payloads.values())) > MAX_BYTES:
         raise ValueError("Mobile UI bundle exceeds the 5 MiB limit")
     hashes = {path: hashlib.sha256(data).hexdigest() for path, data in payloads.items()}
