@@ -139,5 +139,5 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 ### 0.2.86 stable 现场发布
 
 - 阿里云已发布 Windows 安装包、双端 UI 与正式 Android APK。公网回读的两份清单和四种产物均与本地候选逐字节一致，Relay 健康检查为 200。证据为 `.omx/artifacts/orca-p4-release/production-release.json`。
-- Windows 本机安装指针切至 0.2.86，保留原主机 PID、状态和现有三个会话。本机已校验并安装 Worker 依赖的 Codex 0.167.0 到对应的独立版本目录。仍在运行的旧 daemon 尚未协商 Worker，切换需等会话退出。证据为 `.omx/artifacts/orca-p4-release/windows-final/desktop-production-install.json` 和 `provider-readback.json`。
+- Windows 本机安装指针切至 0.2.86，保留原主机 PID、状态和现有三个会话。本机已校验并安装 Worker 依赖的 Codex 0.167.0 到对应的独立版本目录。正式安装的可执行文件在隔离状态目录完成真实 Codex Worker 工作树写入和幂等回读，模型端使用合成响应。仍在运行的旧 daemon 尚未协商 Worker，切换需等会话退出。证据为 `.omx/artifacts/orca-p4-release/windows-final/desktop-production-install.json`、`desktop-installed-worker.json` 和 `provider-readback.json`。
 - 正式 Android APK 已发起本机同签名更新，等待系统确认后回读原生版本、签名 UI 与 5G 连接。
