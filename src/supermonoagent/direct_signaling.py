@@ -150,6 +150,8 @@ class DirectSignaling:
         self._closed = True
         for attempt in tuple(self._attempts.values()):
             self._retire(attempt)
+        await asyncio.gather(*(asyncio.shield(task) for task in tuple(self._opening.values())),
+                             return_exceptions=True)
         await asyncio.gather(*(asyncio.shield(task) for task in tuple(self._closing.values())))
 
     def _find_origin(self, origin):

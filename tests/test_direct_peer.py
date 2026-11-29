@@ -3,6 +3,7 @@ import asyncio
 import os
 from pathlib import Path
 import struct
+import sys
 
 import pytest
 
@@ -25,6 +26,19 @@ def test_records_survive_coalesced_headers_and_fragmented_payloads():
 def test_inbound_rejects_unsupported_chunk_and_record_lengths(invalid):
     with pytest.raises(DirectPeerClosed):
         RecordReader().feed(invalid)
+
+
+def test_close_reaps_peer_with_unread_stdout():
+    async def run():
+        process = await asyncio.create_subprocess_exec(sys.executable, '-c',
+            'import sys;sys.stdout.buffer.write(b"x" * 1048576);sys.stdout.buffer.flush()',
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=16_384)
+        peer = DirectPeer(process)
+        await asyncio.sleep(.25)
+        await asyncio.wait_for(peer.close(), 3)
+        assert process.returncode is not None
+
+    asyncio.run(run())
 
 
 def test_signed_off_browser_and_native_peer_exchange_without_stun():

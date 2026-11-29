@@ -3,9 +3,12 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from urllib.parse import quote, urlsplit
+from zipfile import ZipFile
 
 import pytest
 from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
 
 from supermonoagent.direct_peer import DirectPeerClosed
 from supermonoagent.direct_routes import DirectRoutes, DirectSocket
@@ -91,6 +94,60 @@ def test_desktop_manual_direct_action_falls_back_in_the_same_workspace():
             assert await page.evaluate(marker_count, 'WHILE-DIRECT') == 1
 
     run(desktop)
+
+
+def test_signed_android_assets_switch_and_recover_through_native_peer():
+    responder = os.environ.get('SMA_QA_DIRECT_PEER')
+    apk = os.environ.get('SMA_QA_ANDROID_APK')
+    if not responder or not apk or not Path(responder).is_file() or not Path(apk).is_file():
+        pytest.skip('Optional Android QA artifact and native responder are not configured')
+    playwright = pytest.importorskip('playwright.async_api')
+    asyncio.run(_check_android_package(playwright, Path(responder), Path(apk)))
+
+
+async def _check_android_package(playwright, responder, apk):
+    from supermonoagent import web
+
+    with ZipFile(apk) as package:
+        names = frozenset(package.namelist())
+        async with isolated_host() as (daemon, _, relay_url):
+            routes = daemon.direct_routes = DirectRoutes(daemon, responder)
+            window = daemon.hub.open_window('Android direct fixture', owner=daemon.token)
+            session = daemon.hub.open_cli(window.id, 'cmd')
+
+            async def http(connection, request):
+                path = urlsplit(request.path).path
+                asset = 'assets' + path
+                if path.startswith('/mobile/') and asset in names:
+                    mime = {'.css': 'text/css', '.html': 'text/html', '.js': 'text/javascript',
+                            '.json': 'application/json'}.get(Path(path).suffix, 'text/plain')
+                    return web.text_response(connection, 200, package.read(asset).decode('utf-8'), mime + '; charset=utf-8')
+                return await daemon.serve_http(connection, request)
+
+            async with serve(daemon.handle_socket, '127.0.0.1', 0, process_request=http) as server:
+                url = f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mobile/index.html'
+                config = dict(endpoint=relay_url.replace('ws:', 'http:').removesuffix('/ws'),
+                              code='local-test', token=daemon.token, renderer='dom')
+                async with playwright.async_playwright() as runtime:
+                    browser = await runtime.chromium.launch(channel='msedge', headless=True)
+                    try:
+                        page = await browser.new_page(viewport={'width': 390, 'height': 844}, has_touch=True, is_mobile=True)
+                        await page.goto(url + '#' + quote(json.dumps(config)))
+                        await page.wait_for_function('window.MobileTerminal?.ready')
+                        assert await page.evaluate('MobileTerminal.transport') == 'relay' and not routes.peers
+                        await page.locator('#options').click()
+                        action = page.locator('#mobile-direct-primary')
+                        await action.click()
+                        await page.wait_for_function("document.getElementById('mobile-direct-primary').textContent==='切换直连'")
+                        assert await page.evaluate('MobileTerminal.transport') == 'relay'
+                        await action.click()
+                        await page.wait_for_function("MobileTerminal.connected && MobileTerminal.transport==='direct'")
+                        await routes._close_peer(next(iter(routes.peers)))
+                        await page.wait_for_function("MobileTerminal.connected && MobileTerminal.transport==='relay'")
+                        assert await page.evaluate('MobileTerminal.active') == session.id
+                        assert not routes.peers
+                    finally:
+                        await browser.close()
 
 
 async def _check_routes(playwright, executable):

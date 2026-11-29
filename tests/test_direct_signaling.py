@@ -187,3 +187,35 @@ def test_unclaimed_ticket_expires_and_cancel_requires_exact_binding():
         await signaling.aclose()
 
     asyncio.run(exercise())
+
+
+def test_shutdown_awaits_in_progress_launcher_cleanup():
+    async def exercise():
+        started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        closed = []
+
+        async def open_peer(direct_id, sdp):
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cleaning.set()
+                await release.wait()
+                return ANSWER
+
+        async def close_peer(direct_id):
+            closed.append(direct_id)
+
+        signaling = DirectSignaling(open_peer, close_peer)
+        offering = asyncio.create_task(signaling.offer(binding(), OFFER))
+        await asyncio.wait_for(started.wait(), 1)
+        shutdown = asyncio.create_task(signaling.aclose())
+        await asyncio.wait_for(cleaning.wait(), 1)
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        release.set()
+        await asyncio.wait_for(shutdown, 1)
+        assert len(closed) == 2 and closed[0] == closed[1]
+        await asyncio.gather(offering, return_exceptions=True)
+
+    asyncio.run(exercise())

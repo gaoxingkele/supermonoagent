@@ -149,4 +149,5 @@ P2 从试点提交 `eee23f953c13d19a40acede4d758ef897bd5ecf7` 开始，在 `code
 - OP27 通过既有 Relay 授权连接交换信令。一次性票据绑定已验证的房间、发起连接、主机运行代次和实际 Pion 对端。备用直连先完成 HELLO、目录核对、历史订阅与稳定性测量。用户显式确认后启用输入，断开时重新走 Relay。账号委托连接和其他未协商的客户端维持原路径。
 - Windows 工作台实测菜单切换、直连中输出、断线回退，以及同一会话输出游标连续。另一个 Windows 查看端经真实阿里云 Relay 完成信令，Pion 直连成功，另外一个 Relay 查看者持续收到 PONG。该同机 Windows 对照的 Relay RTT 约 101.3 ms，Direct RTT 约 2.35 ms。证据见 `.omx/artifacts/orca-p5-release/loop/windows-cloud-direct.json`。
 - 38 项 Python 定向回归、236 项 Node 测试及 3 项 Go 测试通过。复核发现备用连接保持原订阅时会跳过切换间隙的输出。正式接管前清除预读订阅，接管后从最新 Relay 游标重订阅。交接修正后复跑 15 项直连 Python 和全部 236 项 Node 测试通过。签名 Windows 包在隔离目录完成安装与 WebView2 启动。
+- 从构建 92 的签名 APK 载入原界面资源，使用窄屏 Edge 与真实 Pion 验证手动切换、强制断线和自动回退。宿主关闭时排空响应器输出并等待正在取消的启动任务退出。最新直连 Python 测试 18 项通过。真实手机验收仍使用后续 5G 闭环。
 - 实体 Android 5G 至 Windows 家庭 WLAN 的 P5 手动切换和自动回退仍需用修正后的签名 QA 构建 92 复验。通过 P5 后再做 P6 的网络失败、并发查看者及发布矩阵。0.2.87 产物留在本地 QA，stable 使用 0.2.86。

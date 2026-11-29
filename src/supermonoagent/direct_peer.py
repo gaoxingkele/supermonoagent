@@ -61,6 +61,8 @@ class DirectPeer:
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
         self._open = False
+        self._closed = False
+        self._reading = None
 
     @classmethod
     async def negotiate(cls, executable: Path, offer: str, ice_servers: tuple[str, ...]):
@@ -92,16 +94,27 @@ class DirectPeer:
             raise DirectPeerClosed('direct_peer_unavailable') from None
 
     async def _event(self):
+        if self._closed:
+            raise DirectPeerClosed('direct_peer_unavailable')
+        reader = self._reading = asyncio.create_task(self.process.stdout.readline())
         try:
-            line = await self.process.stdout.readline()
+            line = await reader
             event = json.loads(line)
+        except asyncio.CancelledError:
+            if self._closed:
+                raise DirectPeerClosed('direct_peer_unavailable') from None
+            raise
         except (ValueError, OSError):
             raise DirectPeerClosed('direct_peer_unavailable') from None
+        finally:
+            self._reading = None
         if not isinstance(event, dict) or event.get('op') == 'closed':
             raise DirectPeerClosed('direct_peer_unavailable')
         return event
 
     async def recv(self):
+        if self._closed:
+            raise DirectPeerClosed('direct_peer_unavailable')
         while (record := next(self._records, None)) is None:
             event = await self._event()
             if not self._open and event == {'op': 'open'}:
@@ -125,13 +138,32 @@ class DirectPeer:
 
     async def close(self):
         async with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._reading is not None:
+                self._reading.cancel()
+                await asyncio.gather(self._reading, return_exceptions=True)
             self.process.stdin.close()
-            if self.process.returncode is None:
+            # A full stdout pipe can prevent process.wait() from completing
+            # even after the child exits. Drain without retaining its bytes.
+            async def drain():
+                while await self.process.stdout.read(CHUNK_BYTES):
+                    pass
+
+            drained = asyncio.create_task(drain())
+            stopped = asyncio.create_task(self.process.wait())
+            try:
                 try:
-                    await asyncio.wait_for(self.process.wait(), 1)
+                    await asyncio.wait_for(asyncio.shield(stopped), 1)
                 except asyncio.TimeoutError:
-                    try:
-                        self.process.kill()
-                    except ProcessLookupError:
-                        pass
-                    await self.process.wait()
+                    if self.process.returncode is None:
+                        try:
+                            self.process.kill()
+                        except ProcessLookupError:
+                            pass
+                await asyncio.wait_for(asyncio.gather(stopped, drained), 2)
+            finally:
+                for task in (stopped, drained):
+                    task.cancel()
+                await asyncio.gather(stopped, drained, return_exceptions=True)
