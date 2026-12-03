@@ -52,8 +52,9 @@ def test_request_bounds(tmp_path, context, limit):
         library(tmp_path).recommend(context, limit)
 
 
-def test_native_bridge_rejects_navigation_before_library_access(tmp_path):
+def test_native_bridge_rejects_navigation_before_library_access(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from supermonoagent import cockpit_feed_native, coordinator_agy, desktop_direct_preferences
     from supermonoagent.desktop_assistant import DesktopAssistant
 
     class Event:
@@ -62,17 +63,61 @@ def test_native_bridge_rejects_navigation_before_library_access(tmp_path):
             return self
 
     exposed, scripts = [], []
-    current = ["http://127.0.0.1:6771/workspace"]
+    original = "http://127.0.0.1:6771/workspace?native_window=fixture"
+    current = [original]
     window = SimpleNamespace(expose=lambda *methods: exposed.extend(methods), run_js=scripts.append,
         get_current_url=lambda: current[0], events=SimpleNamespace(loaded=Event(), closed=Event()))
     library(tmp_path)
     preferences_path = tmp_path / 'assistant-preferences.json'
-    assistant = DesktopAssistant(window, current[0], tmp_path, preferences_path=preferences_path)
-    assert exposed == [assistant.recommend_skills, assistant.get_assistant_preferences, assistant.save_assistant_preferences,
-        assistant.set_assistant_api_key, assistant.assistant_chat, assistant.cancel_assistant_chat, assistant.read_assistant_skill,
-        assistant.library_status, assistant.pull_library, assistant.commit_library_preview, assistant.commit_library,
-        assistant.run_library_evolution, assistant.apply_library_evolution,
-        assistant.cockpit_library_search, assistant.cockpit_library_read]
+    assistant = DesktopAssistant(window, original, tmp_path, preferences_path=preferences_path)
+    native_calls = {
+        'coordinator_agy_status': (), 'open_coordinator_agy': (),
+        'direct_host_settings': (), 'direct_host_save': ({'enabled': True},),
+        'cockpit_feed_snapshot': (), 'cockpit_feed_history': ({},), 'cockpit_feed_history_updates': ({},),
+        'cockpit_feed_ask': ({},), 'cockpit_feed_ask_status': ({},),
+        'cockpit_feed_ask_history': (), 'cockpit_feed_ask_clear': (),
+        'cockpit_feed_enroll_source': ({},), 'cockpit_feed_remove_source': ({},),
+        'workspace_connections_load': (), 'workspace_connections_update': ({},),
+        'cockpit_feed_inspect': (), 'cockpit_feed_read': ({},), 'cockpit_feed_suggest': ({},),
+        'cockpit_feed_set_automatic': ({},),
+    }
+    bridge_names = {
+        'recommend_skills', 'get_assistant_preferences', 'save_assistant_preferences',
+        'set_assistant_api_key', 'assistant_chat', 'cancel_assistant_chat', 'read_assistant_skill',
+        'library_status', 'pull_library', 'commit_library_preview', 'commit_library',
+        'run_library_evolution', 'apply_library_evolution', 'cockpit_library_search', 'cockpit_library_read',
+    } | native_calls.keys()
+    assert len(exposed) == len(bridge_names)
+    assert set(exposed) == {getattr(assistant, name) for name in bridge_names}
+
+    calls = []
+
+    def fixture_reply(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {'ok': True}
+
+    monkeypatch.setattr(coordinator_agy, 'installed_cli', fixture_reply)
+    monkeypatch.setattr(coordinator_agy, 'launch_cli', fixture_reply)
+    monkeypatch.setattr(desktop_direct_preferences, 'settings', fixture_reply)
+    monkeypatch.setattr(desktop_direct_preferences, 'save', fixture_reply)
+    monkeypatch.setattr(cockpit_feed_native, 'request', fixture_reply)
+    monkeypatch.setattr(assistant._workspace_connections, 'load', fixture_reply)
+    monkeypatch.setattr(assistant._workspace_connections, 'update', fixture_reply)
+    for name, args in native_calls.items():
+        assert getattr(assistant, name)(*args) == (
+            {'available': True} if name == 'coordinator_agy_status' else {'ok': True})
+    assert len(calls) == len(native_calls) + 1  # Opening AGY first checks the executable.
+    calls.clear()
+
+    def assert_native_denied():
+        for name, args in native_calls.items():
+            if name == 'coordinator_agy_status':
+                expected = {'available': False}
+            else:
+                expected = {'ok': False, 'error': 'agy_unavailable' if name == 'open_coordinator_agy' else 'permission_denied'}
+            assert getattr(assistant, name)(*args) == expected
+        assert not calls
+
     assert assistant.get_assistant_preferences()['status'] == 'default'
     assert not preferences_path.exists()
     assistant._loaded()
@@ -82,7 +127,9 @@ def test_native_bridge_rejects_navigation_before_library_access(tmp_path):
     page = assistant.cockpit_library_search("patent")
     assert page['root'] == str(tmp_path) and page['total'] == 1
     assert '专利' in assistant.cockpit_library_read(page['skills'][0]['id'], page['revision'])['text']
-    for unsafe in ["https://example.com/workspace", "http://127.0.0.1:6772/workspace", "http://127.0.0.1:6771/"]:
+    for unsafe in ["https://example.com/workspace?native_window=fixture",
+                   "http://127.0.0.1:6772/workspace?native_window=fixture",
+                   "http://127.0.0.1:6771/?native_window=fixture"]:
         current[0] = unsafe
         with pytest.raises(ValueError):
             assistant.recommend_skills("patent")
@@ -97,8 +144,26 @@ def test_native_bridge_rejects_navigation_before_library_access(tmp_path):
         for action in (lambda: assistant.set_assistant_api_key('fixture'), lambda: assistant.assistant_chat({'question': 'no'}), assistant.cancel_assistant_chat):
             with pytest.raises(ValueError):
                 action()
+        assert_native_denied()
         assistant._loaded()
     assert len(scripts) == 1
+
+    for query in ('', '?native_window=other', '?native_window=fixture&native_window=forged'):
+        current[0] = 'http://127.0.0.1:6771/workspace' + query
+        assert_native_denied()
+
+    def after_navigation(*args):
+        current[0] = original.replace('fixture', 'other')
+        return {'ok': True, 'private': 'must-not-return'}
+
+    for target, name, read in (
+        (desktop_direct_preferences, 'settings', assistant.direct_host_settings),
+        (cockpit_feed_native, 'request', assistant.cockpit_feed_snapshot),
+        (assistant._workspace_connections, 'load', assistant.workspace_connections_load),
+    ):
+        current[0] = original
+        monkeypatch.setattr(target, name, after_navigation)
+        assert read() == {'ok': False, 'error': 'permission_denied'}
 
 
 def test_native_skill_preview_rechecks_navigation_and_close(tmp_path):

@@ -52,6 +52,32 @@ def checked_integer(value, minimum=0, maximum=2**53-1):
     return value
 
 
+def cockpit_outcome_state(event):
+    """Return a verified negative outcome classification from journal metadata."""
+    if not isinstance(event, dict) or event.get('kind') != 'turn_outcome' or event.get('actor') != 'system':
+        return None
+    state, origin = event.get('state'), event.get('origin')
+    try:
+        checked_id(event.get('binding_id'), 512)
+        for key in ('provider_thread_id', 'provider_turn_id', 'source_record_id'):
+            if event.get(key) is not None:
+                checked_id(event[key], 512)
+        if origin == 'native_cli' and state in ('failed', 'interrupted'):
+            checked_id(event.get('provider_thread_id'), 512)
+            checked_id(event.get('provider_turn_id'), 512)
+            proof = event.get('proof')
+            return state if (proof.get('kind') if isinstance(proof, dict) else proof) == 'provider_terminal_result' else None
+        if origin == 'managed' and state in ('failed', 'interrupted', 'blocked'):
+            metadata = event.get('metadata')
+            if not isinstance(metadata, dict) or metadata.get('outcome') != state:
+                return None
+            submission = checked_id(metadata.get('submission_id'))
+            return state if event.get('source_record_id') == 'managed-outcome:' + submission else None
+    except JournalError:
+        return None
+    return None
+
+
 def canonical_json(value):
     try:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')

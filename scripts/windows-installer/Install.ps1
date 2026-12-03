@@ -1,6 +1,8 @@
 param(
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\SuperMonoAgent'),
     [string]$StateDir = (Join-Path $env:USERPROFILE '.supermonoagent'),
+    [string]$CockpitProfile,
+    [switch]$CockpitAtLogon,
     [switch]$NoLaunch,
     [switch]$NoShortcuts,
     [switch]$NoRegistry
@@ -355,6 +357,7 @@ function New-SmaShortcut([string]$Root, [string]$Executable, [string]$Destinatio
     $link.Save()
 }
 function Invoke-SmaInstall {
+    if ($CockpitAtLogon -and (!$CockpitProfile -or $NoShortcuts)) { throw 'Cockpit logon startup requires CockpitProfile and shortcut management.' }
     $root = Assert-SmaRoot $InstallRoot
     $state = Assert-SmaRoot $StateDir
     $package = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -362,6 +365,15 @@ function Invoke-SmaInstall {
     $catalog = $validated.Catalog
     $currentPath = Join-Path $root 'current.json'
     $configuration = Join-Path $root 'config.json'
+    $profileSettings = Join-Path $root 'cockpit.json'
+    $profile = $null
+    if ($CockpitProfile) {
+        if ($CockpitProfile -notmatch '^[A-Za-z]:[\\/]') { throw 'Cockpit profile requires an absolute local file.' }
+        $profile = [IO.Path]::GetFullPath($CockpitProfile)
+        Assert-SmaNoLink $profile
+        Assert-SmaNoLink $profileSettings
+        if (!(Test-Path -LiteralPath $profile -PathType Leaf)) { throw 'Cockpit profile file is unavailable.' }
+    }
     $oldConfiguration = $null
     if (Test-Path -LiteralPath $configuration) {
         Assert-SmaNoLink $configuration
@@ -414,10 +426,12 @@ function Invoke-SmaInstall {
         if ($null -ne $oldCurrent -and $oldCurrent.version -ne $catalog.version) { Write-SmaJson (Join-Path $root 'previous.json') $oldCurrent }
         $pointer = @{ schema = 1; version = $catalog.version; entry = $catalog.entry; catalog_sha256 = (Get-SmaHash (Read-SmaBytes $savedManifest 1048576)); installed_at = [DateTime]::UtcNow.ToString('o') }
         Write-SmaJson $currentPath $pointer
+        if ($profile) { Write-SmaJson $profileSettings @{ schema = 1; profile = $profile } }
         $disabled = Join-Path $root '.updates-disabled'
         if (Test-Path -LiteralPath $disabled -PathType Leaf) { Assert-SmaNoLink $disabled;Remove-Item -LiteralPath $disabled -Force }
         $executable = Join-SmaChild $versionPath $catalog.entry
         if (!$NoShortcuts) { New-SmaShortcut $root $executable ([Environment]::GetFolderPath('Desktop')) }
+        if ($CockpitAtLogon) { & (Join-Path $root 'Launch.ps1') -InstallRoot $root -EnableCockpitStartup | Out-Null }
         if (!$NoRegistry) {
             $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SuperMonoAgent'
             if (Test-Path $key) {

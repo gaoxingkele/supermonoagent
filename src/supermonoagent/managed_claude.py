@@ -7,9 +7,19 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from dataclasses import dataclass, field
 import json
+import os
+import re
+import subprocess
+import tempfile
+from typing import NamedTuple
 import uuid
 
+from .assistant_provider import AnalysisError
+from .coordinator_config import read_provider_file
+from .coordinator_http import API_KEY_PATTERN
+from .conversation_store import MANAGED_DEEPSEEK_PROFILE, MANAGED_GLM_CODING_PROFILE
 from .managed_process import (
     JsonLineProcess, ManagedProcessError, inherited_environment,
     resolve_native_binary, sanitize_render_text, verify_version,
@@ -19,6 +29,65 @@ from .managed_process import (
 VERSION = "2.1.310"
 PERMISSION_SECONDS = 300
 _PERMISSION_MODES = {"default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"}
+_PROFILE_ENV_KEYS = frozenset({'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC',
+                               'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS'})
+
+
+class _ApiRoute(NamedTuple):
+    endpoint: str
+    model: str
+    credential: str
+    policy_source: str
+    key_pattern: re.Pattern
+
+
+_API_PROFILES = {
+    MANAGED_DEEPSEEK_PROFILE: _ApiRoute('https://api.deepseek.com/anthropic', 'deepseek-flash', 'ANTHROPIC_API_KEY',
+                                      'isolated_deepseek_profile', API_KEY_PATTERN),
+    MANAGED_GLM_CODING_PROFILE: _ApiRoute('https://open.bigmodel.cn/api/anthropic', 'glm-5.3-flash', 'ANTHROPIC_AUTH_TOKEN',
+                                        'isolated_glm_coding_profile', re.compile(r'[A-Za-z0-9_.-]{1,8192}')),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaudeApiProfile:
+    name: str
+    api_key: str = field(repr=False)
+
+    @property
+    def model(self):
+        return _API_PROFILES[self.name].model
+
+
+def _load_api_profile(path, name, credential):
+    try:
+        key = read_provider_file(path).get(credential, {}).get('key')
+    except (AnalysisError, OSError, TypeError, ValueError):
+        return None
+    pattern = _API_PROFILES[name].key_pattern
+    return _ClaudeApiProfile(name, key) if isinstance(key, str) and pattern.fullmatch(key) else None
+
+
+def load_deepseek_profile(path):
+    return _load_api_profile(path, MANAGED_DEEPSEEK_PROFILE, 'deepseek')
+
+
+def load_glm_coding_profile(path):
+    return _load_api_profile(path, MANAGED_GLM_CODING_PROFILE, 'glm_coding_plan')
+
+
+def _profile_environment(home, profile=None):
+    env = {name: value for name, value in os.environ.items() if name.upper() in _PROFILE_ENV_KEYS}
+    env.update(HOME=home, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home, CLAUDE_CONFIG_DIR=home,
+               XDG_CONFIG_HOME=home, XDG_DATA_HOME=home, TEMP=home, TMP=home,
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', DISABLE_AUTOUPDATER='1')
+    if profile is not None:
+        route = _API_PROFILES[profile.name]
+        env[route.credential] = profile.api_key
+        env.update(ANTHROPIC_BASE_URL=route.endpoint, ANTHROPIC_MODEL=route.model,
+                   ANTHROPIC_DEFAULT_HAIKU_MODEL=route.model, ANTHROPIC_DEFAULT_SONNET_MODEL=route.model,
+                   ANTHROPIC_DEFAULT_OPUS_MODEL=route.model, CLAUDE_CODE_DISABLE_ATTACHMENTS='1')
+    return env
 
 
 def _uuid(value):
@@ -27,10 +96,15 @@ def _uuid(value):
 
 
 class ClaudeManagedDriver:
-    def __init__(self, cwd, binding, emit, can_send, *, binary=None, process_factory=None):
+    def __init__(self, cwd, binding, emit, can_send, *, binary=None, process_factory=None, profile_config=None):
+        if profile_config is not None and (not isinstance(profile_config, _ClaudeApiProfile)
+                or profile_config.name not in _API_PROFILES or not isinstance(profile_config.api_key, str)
+                or not _API_PROFILES[profile_config.name].key_pattern.fullmatch(profile_config.api_key)):
+            raise ManagedProcessError('managed_profile_invalid')
         self.cwd, self.binding = str(cwd), dict(binding)
         self._emit_callback, self._external_can_send = emit, can_send
         self.binary, self.process_factory = binary, process_factory
+        self._profile_config, self._profile_directory = profile_config, None
         self._process = None
         self._state = "starting"
         self._requested_root = str(uuid.uuid4())
@@ -38,6 +112,8 @@ class ClaudeManagedDriver:
         self._epoch = self._requested_root
         self._version = None
         self._policy = {"permission_mode": "unknown", "source": "inherited_cli_settings", "host_prompts": True}
+        if profile_config is not None:
+            self._policy.update(source=_API_PROFILES[profile_config.name].policy_source, host_prompts=False)
         self._capabilities = set()
         self._active = None
         self._permissions = {}
@@ -73,18 +149,39 @@ class ClaudeManagedDriver:
             raise ManagedProcessError("managed_event_persistence_failed") from None
 
     async def start(self):
-        if self._process is not None: raise ManagedProcessError("managed_already_started")
+        if self._process is not None or self._profile_directory is not None:
+            raise ManagedProcessError("managed_already_started")
         if self.binding.get("worker_sandbox") is not None:
             # Its host-mode ready event does not attest worktree confinement.
             raise ManagedProcessError("worker_policy_unsupported")
         binary = resolve_native_binary("claude", self.binary)
-        self._version = await verify_version(binary, VERSION, process_factory=self.process_factory)
         argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                "--permission-prompt-tool=stdio", "--permission-prompts", "host", "--replay-user-messages",
-                "--session-id", self._requested_root]
-        self._process = JsonLineProcess(argv, self.cwd, on_frame=self._on_frame, on_exit=self._on_exit,
-            can_send=self._can_send, process_factory=self.process_factory, env=inherited_environment())
+                "--permission-prompt-tool=stdio", "--permission-prompts", "host", "--replay-user-messages"]
+        cwd, version_factory = self.cwd, self.process_factory
+        profile = self._profile_config
+        if profile is not None:
+            try:
+                self._profile_directory = tempfile.TemporaryDirectory(prefix='sma-claude-profile-',
+                                                                     ignore_cleanup_errors=True)
+            except OSError:
+                raise ManagedProcessError('managed_profile_unavailable') from None
+            cwd = self._profile_directory.name
+            argv.extend(['--bare', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+                         '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence',
+                         '--model', profile.model])
+
+            def version_factory(command, **options):
+                return (self.process_factory or subprocess.Popen)(command, **{
+                    **options, 'cwd': cwd, 'env': _profile_environment(cwd)})
+
+        argv.extend(['--session-id', self._requested_root])
         try:
+            self._version = await verify_version(binary, VERSION, process_factory=version_factory)
+            if profile is not None and self._closing:
+                raise ManagedProcessError("managed_process_closed")
+            env = _profile_environment(cwd, profile) if profile is not None else inherited_environment()
+            self._process = JsonLineProcess(argv, cwd, on_frame=self._on_frame, on_exit=self._on_exit,
+                can_send=self._can_send, process_factory=self.process_factory, env=env)
             await self._process.start()
             if not await self._control({"subtype": "initialize"}, {"operation": "initialize"}):
                 raise ManagedProcessError("managed_dispatch_rejected")
@@ -97,9 +194,18 @@ class ClaudeManagedDriver:
             await self._emit_ready()
             return self.snapshot()
         except BaseException:
-            self._closing = True
-            await self._process.close()
+            try:
+                if self._process is not None:
+                    self._closing = True
+                    await self._process.close()
+            finally:
+                self._release_profile_directory()
             raise
+
+    def _release_profile_directory(self):
+        if self._profile_directory is not None:
+            directory, self._profile_directory = self._profile_directory, None
+            directory.cleanup()
 
     async def _emit_ready(self):
         await self._emit({"kind": "ready", "provider": "claude", "provider_version": self._version,
@@ -331,6 +437,9 @@ class ClaudeManagedDriver:
             await self._settle("ambiguous", "managed_final_proof_missing")
 
     async def _permission(self, frame):
+        if self._profile_config is not None:
+            await self._fatal('managed_profile_tool_request')
+            return
         request_id, request = frame.get("request_id"), frame.get("request")
         if not isinstance(request_id, str) or not request_id or len(request_id) > 256 or not isinstance(request, dict):
             await self._fatal("managed_invalid_control")
@@ -432,6 +541,7 @@ class ClaudeManagedDriver:
         if self._process and self._fatal_task is None: self._fatal_task = asyncio.create_task(self._process.close())
 
     async def _on_exit(self, exit_code, reason):
+        self._release_profile_directory()
         self._initialize_error = self._initialize_error or "managed_process_closed"
         self._initialized.set()
         if self._active:
@@ -455,6 +565,9 @@ class ClaudeManagedDriver:
         self._close_reason = reason
         self._closing = True
         if not self._failed: self._state = "closing"
-        await self._withdraw_all()
-        if self._process: return await self._process.close()
-        self._state = "ended"
+        try:
+            await self._withdraw_all()
+            if self._process: return await self._process.close()
+            self._state = "ended"
+        finally:
+            self._release_profile_directory()

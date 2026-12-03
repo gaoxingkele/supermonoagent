@@ -247,6 +247,7 @@
     if(active)drafts.set(sessionKey(),$('draft').value);
     const previous=selected();stopDirectAttempt(previous);sendHost(previous,16,{sessions:[]});previous.subscription='';
     disposeTerminal();active='';hostId=id;loadSelected();$('draft').value='';$('quick-draft').value='';notice('');
+    window.SmaCoordinator?.sync();
     if(inventory.length)activate(inventory[0].id);renderHosts();renderList();
   }
   function endpoint(h){
@@ -295,28 +296,34 @@
     entry?.finish(value.ok===true?null:journalError(entry.bot?(value.error||'unavailable'):'request_refused'),value.result);
   }
   function botAvailable(c){return c.connected&&!paused&&c.cockpitInstallationId&&c.capabilities?.bots===1&&c.capabilities?.workers===1;}
-  async function openBots(){
-    const c=selected();if(!botAvailable(c)||!window.SmaBots)return;
+  function coordinatorAvailable(c){
+    return c.connected&&!paused&&window.SmaCoordinator?.available(c.capabilities,c.cockpitInstallationId);
+  }
+  function cockpitConnection(c,available,feature){
     const t=journalTarget(),socket=c.socket,installation=c.cockpitInstallationId;
-    const identity=JSON.stringify([installation,t.endpoint,t.room,t.token]);
     const current=()=>selected()===c&&connections.get(c.host.id)===c&&c.socket===socket&&
       c.generation===t.generation&&c.cockpitInstallationId===installation&&safeEndpoint(c.host)===t.endpoint&&
-      (c.host.code||'')===t.room&&(hostTokens.get(c.host.id)||'')===t.token&&botAvailable(c);
-    const key=await crypto.subtle.digest('SHA-256',encoder.encode(identity));
-    if(!current())return;
-    const retryScope=Array.from(new Uint8Array(key),byte=>byte.toString(16).padStart(2,'0')).join('');
+      (c.host.code||'')===t.room&&(hostTokens.get(c.host.id)||'')===t.token&&available(c);
     const request=(action,params)=>new Promise((resolve,reject)=>{
       if(!current()){reject(journalError('disconnected'));return;}
-      const request_id='mobile-bot-'+(++journalRequestSequence),pending=c.journalPending||(c.journalPending=new Map());
+      const request_id='mobile-'+feature+'-'+(++journalRequestSequence),pending=c.journalPending||(c.journalPending=new Map());
       const finish=(error,result)=>{
         const entry=pending.get(request_id);if(!entry)return;
         clearTimeout(entry.timer);pending.delete(request_id);
         if(error||!current())reject(error||journalError('disconnected'));else resolve(result);
       };
       pending.set(request_id,{timer:setTimeout(()=>finish(journalError('timeout')),30000),finish,bot:true});
-      try{if(!sendHost(c,24,{request_id,action:'bot_'+action,params}))finish(journalError('disconnected'));}
+      try{if(!sendHost(c,24,{request_id,action:feature+'_'+action,params}))finish(journalError('disconnected'));}
       catch{finish(journalError('disconnected'));}
     });
+    return {current,request,identity:()=>JSON.stringify([installation,t.endpoint,t.room,t.token])};
+  }
+  async function openBots(){
+    const c=selected();if(!botAvailable(c)||!window.SmaBots)return;
+    const {current,request,identity}=cockpitConnection(c,botAvailable,'bot');
+    const key=await crypto.subtle.digest('SHA-256',encoder.encode(identity()));
+    if(!current())return;
+    const retryScope=Array.from(new Uint8Array(key),byte=>byte.toString(16).padStart(2,'0')).join('');
     const openSession=async worker=>{
       for(let attempt=0;attempt<20&&current();attempt++){
         const session=c.inventory.find(s=>s.id===worker.session_id&&s.process_generation===worker.process_generation&&
@@ -328,6 +335,21 @@
       return false;
     };
     window.SmaBots.open({request,current,openSession,retryScope});
+  }
+  function openCoordinator(){
+    const c=selected();if(!coordinatorAvailable(c))return;
+    const {current,request}=cockpitConnection(c,coordinatorAvailable,'coordinator');
+    const find=evidence=>c.inventory.find(session=>session.id===evidence.session_id&&session.window===evidence.window_id);
+    window.SmaCoordinator.open({current,request,readOnly:true,source:c,
+      targets:()=>c.inventory.map(session=>
+        [session.id,session.window,session.process_generation,session.journal_id,session.group,session.cwd]),
+      sessionLabel:evidence=>find(evidence)?.title,
+      openSession:evidence=>{
+        if(!current()||!find(evidence))return false;
+        activate(evidence.session_id);return true;
+      },
+      openBots:botAvailable(c)&&window.SmaBots?
+        ()=>void openBots().catch(()=>notice('暂时无法打开本地 Bot 与 Worker。')):null});
   }
   function journalArchiveURL(t){
     if(!t.room||!t.token)throw journalError('unsupported');
@@ -793,6 +815,7 @@
     for(const entry of c.journalPending?.values()||[])entry.finish(journalError('disconnected'));if(!preserveArchive){closeJournalArchive(c);if(c===selected())resetJournalContext();}
     c.generation++;c.historyContexts.clear();clearTimeout(c.retryTimer);clearInterval(c.pingTimer);c.retryTimer=c.pingTimer=null;
     if(c.socket){c.socket.onclose=null;c.socket.close();c.socket=null;}c.connected=false;c.subscription='';
+    window.SmaCoordinator?.sync();
     if(c===selected()){composerSubmit.cancel('disconnected');connected=false;ready=false;pendingKeys=[];composing=false;setCtrl(false);clearTimeout(controlAction?.timer);controlAction=null;updateControlButton();if(term)term.options.disableStdin=true;if($('composer').open)updateAttachments();}
     if(c===selected()&&isManagedSession()){renderManagedState();updateComposer();}
     renderDirectSettings(c);
@@ -937,7 +960,7 @@
     updateCheckPending=true;Promise.resolve(window.NativeUpdates.check()).catch(()=>{}).finally(()=>{updateCheckPending=false;});
   }
   function helloOptions(){return {multiplex:true,reliable:true,history_context:1,history_resume:1,
-    history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1};}
+    history_chunks:1,conversation_journal:1,managed_conversation:1,managed_events:1,bots:1,workers:1,coordinator:1};}
   function connect(c=selected(),{direct=null,directRtt=null,preserveView=false,validateCatalog=null,fallbackNotice='',transportHandoff=null}={}){
     if(paused){direct?.close();return;}
     preserveView=preserveView||c.directActive||!!c.fallbackNotice;
@@ -974,6 +997,7 @@
         else if(op===26){
           if(c===selected()&&wantsManagedEvents(c)&&payload.length<=16384){
             let value;try{value=JSON.parse(decoder.decode(payload));}catch{return;}
+            window.SmaCoordinator?.sourceChanged(c,value);
             managedRuntimeEvent(c,value);
           }
         }
@@ -1136,6 +1160,7 @@
     if(connectedNow){c.connected=true;c.retry=0;c.status=c.directActive?'直连':'已连接';recordTransportSwitch(c);c.directoryAuthRetry=c.host.code&&!c.host.autoDirectory?'eligible':null;c.pingTimer=setInterval(()=>{if(c.lastPing&&performance.now()-c.lastPing>30000){M.closeForRecovery(c.socket,'连接探测超时');return;}if(!c.lastPing)c.lastPing=performance.now();sendHost(c,10,encoder.encode('mobile'));},15000);}
     if(info.error)c.status=String(info.error);c.capabilities=info.capabilities||c.capabilities;
     if(info.windows||Object.hasOwn(info,'host_installation_id'))c.cockpitInstallationId=typeof info.host_installation_id==='string'?info.host_installation_id:'';
+    window.SmaCoordinator?.sync();
     c.directEpoch=info.capabilities.direct_webrtc===1&&managedID(info.direct_runtime_epoch)?info.direct_runtime_epoch:'';
     c.directIceServers=c.directEpoch&&Array.isArray(info.direct_ice_servers)&&info.direct_ice_servers.length<=4&&
       info.direct_ice_servers.every(server=>typeof server==='string'&&server.length<=256&&server.startsWith('stun:'))?info.direct_ice_servers:[];
@@ -1146,6 +1171,7 @@
     if(info.groups)c.groups=info.groups;
     if(typeof info.selected==='string')c.serverWindow=info.selected;if(typeof info.session==='string')c.serverSession=info.session;
     if(info.windows){const receivedAt=performance.now();c.inventory=mergeManagedCatalog(c,info.windows.flatMap(w=>(w.sessions||[]).map(s=>({...s,reportedOutputAt:Number.isSafeInteger(s.output_age_ms)&&s.output_age_ms>=0?receivedAt-s.output_age_ms:undefined,learnedAgent:c.agents.get(s.id)||'',title:w.title,window:w.id,windowFocused:w.focused,group:w.group}))));}
+    if(info.windows)window.SmaCoordinator?.sourceChanged(c);
     observeTerminalAction(c,info);
     if(c===selected())mobileFeedbackQa?.checkBinding();
     if(info.windows){const ids=new Set(c.inventory.map(s=>s.id));for(const cache of [c.activity,c.agents])for(const sid of cache.keys())if(!ids.has(sid))cache.delete(sid);for(const [key,draft] of attachmentDrafts)if(draft.target.host===c&&!ids.has(draft.target.session)){if(uploadJob?.target.key===key)cancelAttachmentUpload();attachmentDrafts.delete(key);}}
@@ -2063,6 +2089,11 @@
   botButton.id='mobile-bots';botButton.type='button';botButton.textContent='本地 Bot 与 Worker';botButton.hidden=true;
   botButton.onclick=()=>{$('settings-dialog').close();void openBots().catch(()=>notice('暂时无法打开本地 Bot 与 Worker。'));};
   $('settings-dialog').insertBefore(botButton,$('settings-close'));
+  const coordinatorButton=document.createElement('button');
+  coordinatorButton.id='mobile-coordinator';coordinatorButton.type='button';
+  coordinatorButton.textContent='中心分析';coordinatorButton.hidden=true;
+  coordinatorButton.onclick=()=>{$('settings-dialog').close();openCoordinator();};
+  $('settings-dialog').insertBefore(coordinatorButton,$('settings-close'));
   const directStatus=document.createElement('p'),directButton=document.createElement('button'),keepRelay=document.createElement('button');
   directStatus.id='mobile-direct-status';directStatus.setAttribute('role','status');
   directButton.id='mobile-direct-primary';directButton.type='button';
@@ -2090,7 +2121,12 @@
     else void prepareDirect(c);
   };
   keepRelay.onclick=()=>stopDirectAttempt(selected(),true,true);
-  $('options').onclick=()=>{botButton.hidden=!botAvailable(selected())||!window.SmaBots;renderDirectSettings();$('settings-dialog').showModal();};
+  $('options').onclick=()=>{
+    const c=selected();
+    botButton.hidden=!botAvailable(c)||!window.SmaBots;
+    coordinatorButton.hidden=!coordinatorAvailable(c);
+    renderDirectSettings();$('settings-dialog').showModal();
+  };
   $('settings-close').onclick=()=>$('settings-dialog').close();
   for(const link of document.querySelectorAll('#settings-dialog a'))link.onclick=e=>{e.preventDefault();location.assign(link.getAttribute('href'));};
   $('font').oninput=()=>{localStorage.setItem('sma.mobile.font',$('font').value);rendererGridGeometry=null;if(term)term.options.fontSize=Number($('font').value);if(historyRenderer){historyRenderer.options.fontSize=Number($('font').value);sizeHistoryRenderer();}scheduleFit();};

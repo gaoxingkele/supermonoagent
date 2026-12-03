@@ -145,7 +145,7 @@ def files_for_platform(root,platform,feed):
         files['workspace.js']=run([sys.executable,'-c','from supermonoagent.workspace import javascript; import sys; sys.stdout.buffer.write(javascript().encode("utf-8"))'],env=environment)
     else:
         files={'mobile/'+name:(root/'android/assets/mobile'/name).read_bytes() for name in MOBILE}
-        for name in ('bots.js','direct-transport.js','direct-switch.js'):
+        for name in ('bots.js','coordinator.js','direct-transport.js','direct-switch.js'):
             extra=static/name
             if extra.is_file():
                 files['mobile/app.js']+=b'\n;\n'+extra.read_bytes()
@@ -159,7 +159,7 @@ def source_fingerprint(root,*,include_android=True):
     paths=[root/'src/supermonoagent/workspace.py',root/'src/supermonoagent/defaults.py']
     paths += [root/'src/supermonoagent/static'/name for name in DESKTOP if name!='workspace.html']
     paths += [root/'src/supermonoagent/static'/name for name in ('file-client.js','file-workspace-ui.js','file-upload.js','clipboard-files.js','terminal-composer.js','terminal-questions.js','clipboard-context-menu.js','mylib-assistant.js','assistant-chat.js','cockpit-feedback.js')]
-    paths += [extra for name in ('bots.js','direct-transport.js','direct-switch.js')
+    paths += [extra for name in ('bots.js','coordinator.js','direct-transport.js','direct-switch.js','cockpit-feed.js')
               if (extra:=root/'src/supermonoagent/static'/name).is_file()]
     if include_android:
         paths += [root/'android/assets/mobile'/name for name in MOBILE]

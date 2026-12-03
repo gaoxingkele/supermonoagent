@@ -231,7 +231,13 @@
     const context=/\bcontext[ \t]*:[ \t]*\d+(?:\.\d+)?%[ \t]*\([^)\n]*\)/i.test(text);
     const hermes=/^[ \t]*☤[ \t]+Hermes\b/m.test(text)&&/^[ \t]*❯[ \t]+\S/m.test(text);
     if(hermes)return 'hermes';
-    return (finished&&(followUp||auto))||(thinking&&context)?'cursor-cli':'';
+    if((finished&&(followUp||auto))||(thinking&&context))return 'cursor-cli';
+    const claudeBanner=/\bClaude Code[ \t]+v\d+\.\d+|╭───[ \t]+Claude Code\b|▐▛███▜▌/.test(text);
+    const claudeFooter=/\?[ \t]+for shortcuts|\b(?:esc to interrupt|shift\+tab to cycle|bypass permissions|accept edits|plan mode)\b/i.test(text);
+    const claudeTree=/^[ \t]*⎿[ \t]+\S/m.test(text)&&(/^[ \t]*[⏺●❯✻✽✶✢][ \t]+\S/m.test(text)||claudeFooter);
+    const claudePrompt=/^[ \t]*─{10,}[ \t]*$/m.test(text)&&/^[ \t]*[❯>](?:[ \t]|$)/m.test(text)&&claudeFooter;
+    const claudeSpinner=/^[ \t]*[✻✽✶✢][ \t]+(?:Churned|Cooked|Worked|Baked|Brewed|Cogitated|Sauteed|Mulling|Pondering|Thinking)\b/m.test(text)&&(/^[ \t]*[⏺●⎿❯]/m.test(text)||claudeFooter);
+    return claudeBanner||claudeTree||claudePrompt||claudeSpinner?'claude-code':'';
   }
   function createAgentDetector(term,{isUnknown,onDetected,delay=750,schedule=root.setTimeout,cancel=root.clearTimeout}={}){
     if(typeof isUnknown!=='function'||typeof onDetected!=='function')throw new Error('Invalid agent detector');
@@ -242,39 +248,74 @@
     }
     return {request(){if(!dead&&timer===null&&isUnknown())timer=schedule(scan,delay);},dispose(){dead=true;if(timer!==null)cancel(timer);timer=null;}};
   }
-  function highlightSpans(line,cols,profile=commonAgentProfile,{presentationStyle='native'}={}){
+  function highlightSpans(line,cols,profile=commonAgentProfile,{presentationStyle='native',continuationBlue=false}={}){
     profile=validateAgentProfile(profile);
     cols=Math.min(500,Math.max(0,Math.floor(cols)||0));
-    let text='';const columns=[],plain=[];
+    let text='',hasPromptBox=false;const columns=[],plain=[],promptCells=[];
     for(let x=0;x<cols;x++){
       const cell=line.getCell(x);if(!cell||!cell.getWidth())continue;
       const chars=cell.getChars()||' ',width=cell.getWidth();
       if(text.length+chars.length>4096)return [];
       for(let i=0;i<chars.length;i++)columns[text.length+i]=x;
       text+=chars;columns[text.length]=x+width;
-      let neutral=false;
+      let neutral=false,promptBg=false;
       if(presentationStyle==='codex'){
-        if(cell.isFgPalette?.())neutral=[7,8,15].includes(cell.getFgColor());
+        if(cell.isFgPalette?.()){const fg=cell.getFgColor();neutral=[7,8,15,231].includes(fg)||(fg>=244&&fg<=255);}
         else if(cell.isFgRGB?.()){
           const value=cell.getFgColor(),channels=[value>>>16&255,value>>>8&255,value&255];
-          neutral=channels[0]===channels[1]&&channels[1]===channels[2]||neutralPresentationRGB.has(value);
+          const max=Math.max(...channels),min=Math.min(...channels);
+          neutral=max===min||neutralPresentationRGB.has(value)||(min>=140&&max-min<=10);
+        }
+        if(profile.id==='claude-code'){
+          if(cell.isBgPalette?.()){const bg=cell.getBgColor?.();promptBg=bg>=233&&bg<=239;}
+          else if(cell.isBgRGB?.()){
+            const bg=cell.getBgColor?.(),bc=[bg>>>16&255,bg>>>8&255,bg&255],bmax=Math.max(...bc),bmin=Math.min(...bc);
+            promptBg=bmax>=22&&bmax<=78&&bmax-bmin<=8;
+          }
         }
       }
-      const eligible=(cell.isFgDefault()||neutral)&&cell.isBgDefault()&&!cell.isInverse()&&!cell.isInvisible()&&!cell.isDim();
-      for(let i=0;i<width;i++)plain[x+i]=eligible;
+      const eligible=(cell.isFgDefault()||neutral)&&(cell.isBgDefault()||promptBg)&&!cell.isInverse()&&!cell.isInvisible()&&!cell.isDim();
+      if(promptBg&&eligible&&chars.trim())hasPromptBox=true;
+      for(let i=0;i<width;i++){plain[x+i]=eligible;promptCells[x+i]=promptBg&&eligible;}
     }
     const spans=[];
     const occupied=[];
+    function addRun(start,end,color,filter=null){
+      let run=start;
+      while(run<end){
+        while(run<end&&(!plain[run]||occupied[run]||(filter&&!filter[run])))run++;
+        let stop=run;
+        while(stop<end&&plain[stop]&&!occupied[stop]&&(!filter||filter[stop]))stop++;
+        if(stop>run){spans.push({x:run,width:stop-run,foregroundColor:color});for(let x=run;x<stop;x++)occupied[x]=true;}
+        run=stop;
+      }
+    }
+    if(continuationBlue){
+      const trimmed=text.trimEnd();
+      if(trimmed)addRun(0,columns[trimmed.length]??cols,'#82cfff');
+    }else if(hasPromptBox){
+      addRun(0,cols,'#82cfff',promptCells);
+    }
     for(const {expression,color} of compiledProfiles.get(profile)){
       // Generic words such as "return" are code only with code-shaped context.
       if(expression.source===codeKeywordPattern&&!/[=;{}()]|^\s*(?:import\s+[\w.*]+|from\s+[\w.]+\s+import|(?:def|class)\s+\w+.*:)/.test(text))continue;
+      const promptRule=expression.source.startsWith('^[ \\t]*[❯>]');
       for(const match of text.matchAll(expression)){
-      const start=columns[match.index],end=columns[match.index+match[0].length];
+      const matched=match[0].replace(/[ \t]+$/,'');
+      if(!matched)continue;
+      const start=columns[match.index],end=columns[match.index+matched.length];
+      if(promptRule){
+        const prefix=/^[ \t]*[❯>][ \t]+/.exec(matched);
+        if(!prefix||prefix[0].length>=matched.length)continue;
+        let hasPlainBody=false;
+        for(let i=prefix[0].length;i<matched.length;i++){
+          if(matched[i].trim()&&plain[columns[match.index+i]]){hasPlainBody=true;break;}
+        }
+        if(!hasPlainBody)continue;
+      }
       // Faint text is application styling too (for example CLI suggestions).
       // Split around it and explicit colors instead of replacing either.
-      let run=start;
-      while(run<end){while(run<end&&(!plain[run]||occupied[run]))run++;let stop=run;while(stop<end&&plain[stop]&&!occupied[stop])stop++;
-        if(stop>run){spans.push({x:run,width:stop-run,foregroundColor:color});for(let x=run;x<stop;x++)occupied[x]=true;}run=stop;}
+      addRun(start,end,color);
       }
     }
     return spans;
@@ -284,6 +325,7 @@
     let entries=[],buffer=null,frame=null,dead=false;
     const remove=entry=>{for(const decoration of entry.decorations)decoration.dispose();entry.marker.dispose();};
     function clear(){for(const entry of entries)remove(entry);entries=[];}
+    const isPromptHead=(line,spans)=>profile.id==='claude-code'&&spans.some(s=>s.foregroundColor==='#82cfff')&&/^[ \t]*[❯>][ \t]+\S/.test(line.translateToString?.(true)||'');
     function refresh(){
       frame=null;if(dead)return;
       const active=term.buffer.active;if(buffer!==active){clear();buffer=active;}
@@ -307,9 +349,20 @@
         while(inputStart>lower){const line=lineAt(inputStart);if(line&&!line.isWrapped)break;inputStart--;}
         while(inputEnd+1<upper){const line=lineAt(inputEnd+1);if(line&&!line.isWrapped)break;inputEnd++;}
       }
+      let wrappedPrompt=false;
+      if(profile.id==='claude-code'&&!(visibleStart>=inputStart&&visibleStart<=inputEnd)&&lineAt(visibleStart)?.isWrapped){
+        for(let r=visibleStart-1;r>=lower;r--){
+          if(r>=inputStart&&r<=inputEnd)break;
+          const ctx=lineAt(r);if(!ctx)break;
+          if(!ctx.isWrapped){wrappedPrompt=isPromptHead(ctx,highlightSpans(ctx,term.cols,profile,{presentationStyle}));break;}
+        }
+      }
       for(let row=visibleStart;row<visibleEnd;row++){
         const line=lineAt(row);if(!line)continue;
-        const spans=row>=inputStart&&row<=inputEnd?[]:highlightSpans(line,term.cols,profile,{presentationStyle}),signature=JSON.stringify(spans),old=previous.get(row);previous.delete(row);
+        const inInput=row>=inputStart&&row<=inputEnd;
+        if(inInput||!line.isWrapped)wrappedPrompt=false;
+        const spans=inInput?[]:highlightSpans(line,term.cols,profile,{presentationStyle,continuationBlue:wrappedPrompt}),signature=JSON.stringify(spans),old=previous.get(row);previous.delete(row);
+        if(!inInput&&!line.isWrapped)wrappedPrompt=isPromptHead(line,spans);
         if(old&&old.signature===signature){entries.push(old);continue;}
         if(old){remove(old);changed=true;}if(!spans.length)continue;
         const marker=term.registerMarker(row-active.baseY-active.cursorY);if(!marker)continue;
@@ -585,7 +638,8 @@
       notice.setAttribute('role','status');notice.setAttribute('aria-live','polite');
       const mode=button('模式：历史',()=>{layout=layout==='history'?'dialog':'history';render();});
       const codes=button('显示代码',()=>setCodeVisible(!codeVisible));codes.setAttribute('aria-pressed','false');
-      toolbar.append(title,mode,codes,selectionButton('复制选中',false),selectionButton('引用选中',true),button('原始终端',()=>context.onOriginalTerminal?.()));
+      toolbar.append(title,mode,codes,selectionButton('复制选中',false));
+      if(!context.readOnly)toolbar.append(selectionButton('引用选中',true),button('原始终端',()=>context.onOriginalTerminal?.()));
       if(!context.inline)toolbar.append(button('关闭',()=>close()));
       const more=button('加载更多记录',()=>loadPage()),previous=button('加载更早记录',()=>loadPage(pageIndex-1)),newer=button('有新记录，加载更新',()=>cursor?loadPage():refresh(true)),navigation=node('div');navigation.append(previous,more,newer);newer.hidden=true;
       host.append(toolbar,badges,picker,notice,cards,navigation);
@@ -735,6 +789,7 @@
         else ui.cards.scrollTop=scroll;
         message(projection==='conversation'?'仅显示已接受输入与已确认回复；候选或来源未确认内容请查看历史记录'+(pendingCount?'（存在未确认记录）':''):
           events.length?'完整正文按需读取；终端控制字符仅显示为衍生文本':'尚无记录；请检查绑定、采集状态与覆盖范围');
+        return true;
       }catch{if(!stale(version))message('无法读取记录；请检查连接、权限、来源绑定或升级主机');}
       finally{if(!stale(version)){loading=false;navigation();}}
     }
@@ -808,10 +863,10 @@
         if(!status?.journal_id||(journalId&&status.journal_id!==journalId)
           ||(value.sessionId&&status.session_id!==value.sessionId))throw new Error('Invalid status');
         journalId=status.journal_id;journal=status;codeVisible=preferences.get(journalId)||false;renderBadges();
-        await loadPage();
+        return await loadPage();
       }catch{if(!stale(version))message('无法读取记录；当前来源可能未绑定、离线、不支持或无权限');}
     }
-    function close(){clear();if(host){host.hidden=true;if(!context.inline&&host.close)host.close();host.style.display='none';}}
+    function close(){clear();if(host){host.hidden=true;if(!context.inline&&host.close)host.close();host.style.display='none';}context.onClose?.();}
     function setCodeVisible(value){codeVisible=!!value;if(journalId)preferences.set(journalId,codeVisible);render();}
     return {open,close,refresh:()=>refresh(),setCodeVisible,setContext(value){clear();context={...context,...value};preferences.clear();},dispose(){if(disposed)return;clear();disposed=true;preferences.clear();host?.remove();host=null;ui=null;}};
   }

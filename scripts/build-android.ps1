@@ -101,7 +101,7 @@ foreach ($name in @('index.html', 'app.js', 'app.css', 'mobile-core.js')) {
     Copy-Item -LiteralPath "$repoRoot/android/assets/mobile/$name" -Destination $mobileAssets
 }
 $mobileApp = Join-Path $mobileAssets 'app.js'
-foreach ($name in @('bots.js', 'direct-transport.js', 'direct-switch.js')) {
+foreach ($name in @('bots.js', 'coordinator.js', 'direct-transport.js', 'direct-switch.js')) {
     $source = Join-Path $repoRoot "src/supermonoagent/static/$name"
     [IO.File]::AppendAllText($mobileApp, ([Environment]::NewLine + ';' + [Environment]::NewLine + [IO.File]::ReadAllText($source)), [Text.UTF8Encoding]::new($false))
 }

@@ -1,4 +1,4 @@
-"""Exact 0.167 protocol fixtures; no provider requests or authentication."""
+"""Verified Codex protocol fixtures; no provider requests or authentication."""
 import asyncio
 import copy
 
@@ -13,6 +13,7 @@ BINDING = dict(binding_id="app-binding", journal_id="journal", session_id="app-s
 
 class Transport:
     worker_reply = None
+    protocol_version = "0.167.0"
 
     def __init__(self, argv, cwd, **kwargs):
         self.argv, self.cwd, self.kw = argv, cwd, kwargs
@@ -35,7 +36,8 @@ class Transport:
         self.sent.append(copy.deepcopy(frame))
         method = frame.get("method")
         if method == "initialize":
-            await self.frame({"id": frame["id"], "result": {"userAgent": "supermono-managed-conversation/0.167.0 (Windows)"}})
+            await self.frame({"id": frame["id"],
+                "result": {"userAgent": f"supermono-managed-conversation/{self.protocol_version} (Windows)"}})
         elif method == "config/read":
             await self.frame({"id": frame["id"], "result": {"config": {"mcp_servers": {"inherited": {"enabled": True}}}}})
         elif method == "thread/start":
@@ -84,13 +86,20 @@ def completed(status="completed", error=None, items=None):
         "id": "turn", "status": status, "error": error, "items": items or []}}}
 
 
-async def setup(monkeypatch, fence=lambda c: True, binding=BINDING):
+async def setup(monkeypatch, fence=lambda c: True, binding=BINDING, *, runtime="0.167.0", reported=None):
     async def version(binary, expected, **kwargs):
-        assert binary == "verified-codex.exe" and expected == "0.167.0"
-        return expected
+        allowed = "0.167.0" if binding.get("worker_sandbox") else frozenset({"0.166.0", "0.167.0", "0.170.0", "0.172.0"})
+        assert binary == "verified-codex.exe" and expected == allowed
+        if runtime not in ((expected,) if isinstance(expected, str) else expected):
+            raise engine.ManagedError("managed_version_unsupported")
+        return runtime
+
+    class VersionedTransport(Transport):
+        protocol_version = reported or runtime
+
     monkeypatch.setattr(engine, "verify_version", version)
     monkeypatch.setattr(engine, "resolve_native_binary", lambda *a, **k: "verified-codex.exe")
-    monkeypatch.setattr(engine, "JsonLineProcess", Transport)
+    monkeypatch.setattr(engine, "JsonLineProcess", VersionedTransport)
     events = []
     async def emit(event):
         events.append(event)
@@ -105,6 +114,26 @@ async def submit(driver):
 
 def outcomes(events):
     return [e for e in events if e["kind"] == "settled"]
+
+
+@pytest.mark.parametrize("version", ["0.166.0", "0.170.0", "0.172.0"])
+def test_desktop_codex_compatible_versions_retain_exact_handshake_and_worker_pin(monkeypatch, version):
+    async def run():
+        driver, events, connection = await setup(monkeypatch, runtime=version)
+        try:
+            assert events[0]["provider_version"] == version
+            await submit(driver)
+            await connection.frame(user())
+            await connection.frame(final())
+            await connection.frame(completed())
+            assert outcomes(events)[0]["finals"][0]["text"] == "Answer"
+        finally:
+            await driver.close()
+        with pytest.raises(engine.ManagedError, match="unsupported_version"):
+            await setup(monkeypatch, runtime=version, reported="0.167.0")
+        with pytest.raises(engine.ManagedError, match="managed_version_unsupported"):
+            await setup(monkeypatch, binding=dict(BINDING, worker_sandbox="workspace-write"), runtime=version)
+    asyncio.run(run())
 
 
 def test_launch_preserves_native_settings_and_exact_ids(monkeypatch):

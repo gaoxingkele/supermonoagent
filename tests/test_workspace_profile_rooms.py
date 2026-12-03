@@ -1,6 +1,7 @@
 """Address/token profiles and captured room actions, using test-owned PTYs only."""
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ async def eventually(predicate):
 
 
 @asynccontextmanager
-async def fixture(playwright, *, per_host_state=False):
+async def fixture(playwright, *, per_host_state=False, single_directory=False):
     with tempfile.TemporaryDirectory(prefix='sma-profile-rooms-') as tmp, patch(
         'supermonoagent.daemon.STATE', Path(tmp)
     ), patch.dict(os.environ, {'SUPERMONO_STATE_DIR': tmp}):
@@ -53,6 +54,19 @@ async def fixture(playwright, *, per_host_state=False):
                 daemon._op = observe
                 windows.append(owned_windows); sessions.append(owned_sessions)
             relay = Relay(development=True)
+            if single_directory:
+                watch = relay._watch
+                requests = 0
+
+                async def watch_once(socket, hello):
+                    nonlocal requests
+                    requests += 1
+                    if requests > 1:
+                        await socket.close(code=4000, reason='Second directory connection rejected')
+                        return
+                    await watch(socket, hello)
+
+                relay._watch = watch_once
             wrong_endpoint_messages = []
             async def wrong_endpoint(ws):
                 try:
@@ -144,6 +158,214 @@ def run(check):
 
 def test_profiles_discover_multiple_tokens_deduplicate_and_remove_only_own_rooms():
     run(_check_profiles)
+
+
+def test_confirmed_rooms_survive_relay_rejecting_a_second_directory_connection():
+    async def check(playwright):
+        async with fixture(playwright, single_directory=True) as (browser, url, endpoint, _, _, daemons, *_):
+            page = await browser.new_page()
+            await page.goto(url)
+            await add_profile(page, endpoint, daemons[1].token)
+            await wait_room(page, 1)
+            assert '1 个房间' in await page.locator('.relay-profile-row').inner_text()
+            await page.locator('#relay-profiles-close').click()
+            assert await page.locator('.computer-tree .workspace-host-name').filter(
+                has_text='Profile computer 1').count() == 1
+    run(check)
+
+
+def test_connected_relay_room_requires_explicit_current_scope_for_cockpit_enrollment():
+    async def check(playwright):
+        async with fixture(playwright, per_host_state=True) as (browser, url, relay, _, _, daemons, _, _, sessions):
+            page = await browser.new_page()
+            secure = relay.replace('ws:', 'wss:', 1)
+            room = 'profile-room-1'
+            token = daemons[1].token
+            context = json.dumps(dict(relay=relay, secure=secure, room=room, token=token))
+            await page.add_init_script('''(() => {
+              const fixture = ''' + context + ''';
+              const Socket = window.WebSocket;
+              window.WebSocket = class extends Socket {
+                constructor(url, ...args) { super(url===fixture.secure?fixture.relay:url, ...args); }
+              };
+              const [id, name] = ['fixture-relay', 'Enrollment fixture'];
+              localStorage.setItem('sma.workspace.hosts', JSON.stringify([{id,name,relay:fixture.secure,code:fixture.room,authMode:'manual'}]));
+              sessionStorage.setItem('sma.workspace.host-token.'+id,fixture.token);
+              sessionStorage.setItem('sma.workspace.host-token.'+id+'.target',JSON.stringify([fixture.secure,fixture.room]));
+              window.enrollmentFixture = {calls:[], confirmations:[], enabled:false, confirm:false};
+              window.confirm = prompt => {
+                enrollmentFixture.confirmations.push(prompt);
+                return enrollmentFixture.confirm;
+              };
+              window.pywebview = {api:{
+                cockpit_feed_snapshot: async () => ({enabled:true,source_enrollment:1,messages:[],sources:[],
+                  enrolled_sources:enrollmentFixture.enabled?[{source_id:'fixture-registered', endpoint:fixture.secure,
+                    room:fixture.room, machine:'Enrollment fixture',status:'connected'}]:[]}),
+                cockpit_feed_read:async () => ({ok:true}),
+                cockpit_feed_enroll_source:async params => {
+                  enrollmentFixture.calls.push(['enroll',params]);
+                  enrollmentFixture.enabled=true;
+                  return {ok:true};
+                },
+                cockpit_feed_remove_source:async params => {
+                  enrollmentFixture.calls.push(['remove',params]);
+                  enrollmentFixture.enabled=false;
+                  return {ok:true};
+                },
+              }};
+            })();''')
+            await page.goto(url)
+            await wait_room(page, 1)
+            await page.wait_for_function(
+                "fixture=>window.SmaCockpitFeed?.sourceEnrollment(fixture.secure,fixture.room)?.kind==='available'",
+                arg=dict(secure=secure, room=room))
+            await room_menu(page, 1)
+            join = page.get_by_role('menuitem', name='加入终端群聊')
+            await join.click()
+            assert await page.evaluate('enrollmentFixture.calls.length') == 0
+            await page.evaluate("""() => {
+              window.confirm = () => {
+                smaWorkspace.connections.get('fixture-relay').config.token='different-credential';
+                return true;
+              };
+            }""")
+            await room_menu(page, 1)
+            await join.click()
+            assert await page.evaluate('enrollmentFixture.calls.length') == 0
+            await page.evaluate("""token => {
+              smaWorkspace.connections.get('fixture-relay').config.token=token;
+              window.confirm=() => true;
+            }""", token)
+            await room_menu(page, 1)
+            await join.click()
+            await page.get_by_text('已加入终端群聊。', exact=True).wait_for()
+            calls = await page.evaluate('enrollmentFixture.calls')
+            assert calls == [['enroll', dict(endpoint=secure, room=room, token=token,
+                installation=daemons[1].journals.store.host_installation_id)]]
+            await page.wait_for_function(
+                "fixture=>window.SmaCockpitFeed?.sourceEnrollment(fixture.secure,fixture.room)?.kind==='enrolled'",
+                arg=dict(secure=secure, room=room))
+            await room_menu(page, 1)
+            await page.get_by_role('menuitem', name='停止群聊监听').click()
+            await page.get_by_text('已停止群聊监听。', exact=True).wait_for()
+            assert (await page.evaluate('enrollmentFixture.calls'))[-1] == ['remove', dict(source_id='fixture-registered')]
+            assert all(not terminal.pty.written for group in sessions for terminal in group)
+    run(check)
+
+
+def test_native_saved_connections_restore_across_origins_without_copying_transient_tokens():
+    async def check(playwright):
+        async with fixture(playwright, per_host_state=True) as (browser, url, relay, _, _, daemons, *_):
+            room = 'profile-room-1'
+            token = daemons[1].token
+            owned = daemons[0].token
+            native = {'initialized': False, 'workspaces': [], 'profiles': []}
+            updates = []
+
+            def load():
+                return {'ok': True, **deepcopy(native)}
+
+            def update(change):
+                updates.append(change)
+                if 'seed' in change:
+                    assert not native['initialized']
+                    native.update(deepcopy(change['seed']), initialized=True)
+                else:
+                    key = 'workspaces' if change['kind'] == 'workspace' else 'profiles'
+                    if 'remove' in change:
+                        native[key] = [item for item in native[key] if item['id'] != change['remove']]
+                    else:
+                        entry = change['entry']
+                        native[key] = [item for item in native[key] if item['id'] != entry['id']] + [entry]
+                return {'ok': True}
+
+            initial = json.dumps(dict(relay=relay, room=room, token=token, owned=owned))
+            page = await browser.new_page(viewport={'width': 1200, 'height': 800})
+            await page.expose_function('loadNativeConnectionsFixture', load)
+            await page.expose_function('updateNativeConnectionsFixture', update)
+            await page.add_init_script('''(() => {
+              window.pywebview={api:{
+                workspace_connections_load:()=>loadNativeConnectionsFixture(),
+                workspace_connections_update:change=>updateNativeConnectionsFixture(change)
+              }};
+              if(new URLSearchParams(location.search).get('legacy')!=='1')return;
+              const fixture=''' + initial + ''';
+              const entries=[
+                ['retained','Remembered legacy',fixture.room],
+                ['transient','This page only','transient-room'],
+                ['primary-copy','Default token legacy','unused-room'],
+                ['unbound','Wrong route legacy','different-room'],
+                ['account','Account legacy','account-room']
+              ].map(([id,name,code])=>({id,name,code,relay:fixture.relay,authMode:id==='account'?'account':'manual'}));
+              localStorage.setItem('sma.workspace.hosts',JSON.stringify(entries));
+              for(const entry of entries){
+                const store=entry.id==='transient'?sessionStorage:localStorage,key='sma.workspace.host-token.'+entry.id;
+                store.setItem(key,entry.id==='primary-copy'?fixture.owned:fixture.token);
+                store.setItem(key+'.target',JSON.stringify([fixture.relay,entry.id==='unbound'?'previous-room':entry.code]));
+              }
+              const profile={id:'legacy-profile',endpoint:fixture.relay,code:fixture.room,excludedRooms:[]};
+              const key='sma.workspace.profile-token.'+profile.id;
+              localStorage.setItem('sma.workspace.relay-profiles',JSON.stringify([profile]));
+              localStorage.setItem(key,fixture.token);
+              localStorage.setItem(key+'.target',JSON.stringify([fixture.relay,fixture.room]));
+            })();''')
+            base = url.replace('#token=', '&native_window=fixture&shell=desktop#token=')
+            await page.goto(base.replace('#token=', '&legacy=1#token='))
+            await wait_room(page, 1)
+            assert len(updates) == 1
+            seeded = {entry['id']: entry for entry in updates[0]['seed']['workspaces']}
+            assert seeded['retained']['remembered_token'] == token
+            assert 'remembered_token' not in seeded['transient']
+            assert 'remembered_token' not in seeded['primary-copy']
+            assert 'remembered_token' not in seeded['unbound']
+            assert 'remembered_token' not in seeded['account']
+            assert native['profiles'][0]['remembered_token'] == token
+            await page.locator('#new-project').click()
+            await page.locator('#relay-profiles-dialog summary').click()
+            await page.locator('#relay-profiles-advanced').click()
+            await page.locator('#workspace-name').fill('New native computer')
+            await page.locator('#workspace-relay').fill(relay.replace('ws:', 'http:', 1))
+            await page.locator('#workspace-code').fill(room)
+            await page.locator('#workspace-token').fill(token)
+            await page.locator('#workspace-remember').check()
+            await page.locator('#workspace-form button[type=submit]').click()
+            await page.locator('#workspace-dialog').wait_for(state='hidden')
+            saved = next(entry for entry in native['workspaces'] if entry['name'] == 'New native computer')
+            assert saved['remembered_token'] == token and saved['relay'] == relay
+            assert await page.evaluate("id=>localStorage.getItem('sma.workspace.host-token.'+id)", saved['id']) is None
+            await add_profile(page, relay, token, remember=False)
+            await page.locator('.relay-profile-row').nth(1).wait_for()
+            transient_profile = next(item for item in native['profiles'] if item['id'] != 'legacy-profile')
+            assert 'remembered_token' not in transient_profile
+
+            async with serve(daemons[0].handle_socket, '127.0.0.1', 0, process_request=daemons[0].serve_http) as fresh:
+                old_origin = 'http://127.0.0.1:' + str(urlsplit(url).port)
+                fresh_origin = 'http://127.0.0.1:' + str(fresh.sockets[0].getsockname()[1])
+                await page.goto(base.replace(old_origin, fresh_origin, 1))
+                await page.wait_for_function('id => smaWorkspace.connections.get(id)?.connected', arg=saved['id'])
+                assert await page.evaluate("()=>smaWorkspace.connections.get('transient').config.token") == ''
+                assert await page.evaluate("()=>smaWorkspace.connections.get('primary-copy').config.token") == ''
+                await open_profiles(page)
+                assert '需要填写 Token' in await page.locator('.relay-profile-row').nth(1).inner_text()
+                await page.locator('.relay-profile-row').get_by_role('button', name='移除连接 1').click()
+                await page.locator('.relay-profile-row').nth(1).wait_for(state='detached')
+                assert native['profiles']==[transient_profile] and updates[-1] == {'kind': 'profile', 'remove': 'legacy-profile'}
+                await page.locator('.relay-profile-row').get_by_role('button', name='移除连接 1').click()
+                await page.locator('.relay-profile-row').wait_for(state='detached')
+                assert not native['profiles'] and updates[-1] == {'kind': 'profile', 'remove': transient_profile['id']}
+                await page.locator('#relay-profiles-close').click()
+                await page.locator('.workspace-host[data-host="' + saved['id'] + '"] .workspace-host-edit').click()
+                await page.get_by_role('menuitem', name='编辑工作区 New native computer').click()
+                await page.locator('#workspace-remove').click()
+                await page.locator('#workspace-dialog').wait_for(state='hidden')
+                assert updates[-1] == {'kind': 'workspace', 'remove': saved['id']}
+            # An initialized empty native store takes precedence over the original origin cache.
+            native.update(workspaces=[], profiles=[])
+            await page.goto(base)
+            await page.wait_for_function("() => smaWorkspace.connections.get('local')?.connected")
+            assert await page.evaluate("()=>[...smaWorkspace.connections.keys()]") == ['local']
+            assert sum('seed' in item for item in updates) == 1
+    run(check)
 
 
 async def _check_profiles(playwright):

@@ -21,7 +21,9 @@ test('update hints validate public metadata without trusting a download', () => 
   for(const path of ['../src/supermonoagent/static/workspace.js','../android/assets/mobile/app.js']){
     const source=fs.readFileSync(require.resolve(path),'utf8');
     assert.match(source,/(?:message|m)\.op==='ui_update'\)/);
-    assert.match(source,/Promise\.resolve\(window\.NativeUpdates\.check\(\)\)/);
+    assert.match(source,path.includes('workspace.js')?
+      /Promise\.resolve\(window\.NativeUpdates\.checkHint\(\)\)/:
+      /Promise\.resolve\(window\.NativeUpdates\.check\(\)\)/);
   }
 });
 test('targeted input preserves session identity and UTF8 bytes', () => {

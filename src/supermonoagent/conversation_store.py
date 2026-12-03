@@ -6,8 +6,10 @@ are SQLite blobs, never interpolated into filenames, diagnostics or credentials.
 from __future__ import annotations
 
 import base64
+from bisect import insort
 from contextlib import contextmanager
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -22,7 +24,7 @@ import uuid
 from .conversation_contract import (CONTENT_CHUNK, EVENT_KINDS, MAX_ENVELOPE,
     MIRROR_BATCH_EVENTS, PAGE_DEFAULT, PAGE_MAX, PREVIEW_CHARS, SCHEMA_VERSION,
     JournalError, batch_digest, canonical_json, checked_id, checked_integer,
-    checked_label, normalize_destination, validate_receipt)
+    checked_label, cockpit_outcome_state, normalize_destination, validate_receipt)
 from .file_transfer import _plain_directory
 from .file_companion_manager import (_secure as _secure_storage,
     _private as _check_private_storage)
@@ -35,6 +37,69 @@ _PRIVATE_KEYS = frozenset({'token', 'authorization', 'password', 'enrollment_key
     'secret', 'access_token', 'refresh_token', 'cookie', 'credentials', 'auth',
     'host_secret', 'host_proof', 'enrollment_proof', 'api_key', 'client_secret',
     'auth_token', 'token_digest'})
+_INPUT_PROOFS = ('app_submission', 'provider_user_item', 'provider_human_input', 'user_attestation')
+_FINAL_PROOFS = ('provider_final_phase', 'provider_terminal_result', 'user_attestation')
+MANAGED_DEEPSEEK_PROFILE = 'claude_deepseek'
+MANAGED_GLM_CODING_PROFILE = 'claude_glm_coding'
+MANAGED_CLAUDE_PROFILES = frozenset({MANAGED_DEEPSEEK_PROFILE, MANAGED_GLM_CODING_PROFILE})
+
+# Old SQLite files store canonical UTF-8 JSON in a BLOB. Casting keeps this
+# expression stable across SQLite versions with different JSON BLOB handling.
+_DESCRIPTOR = 'CAST(descriptor AS TEXT)'
+_PROOF = f'''(CASE json_type({_DESCRIPTOR}, '$.proof')
+    WHEN 'object' THEN json_extract({_DESCRIPTOR}, '$.proof.kind')
+    WHEN 'text' THEN json_extract({_DESCRIPTOR}, '$.proof') END)'''
+_CONVERSATION_FILTER = f'''(
+    (json_extract({_DESCRIPTOR}, '$.kind') = 'user_input'
+     AND json_extract({_DESCRIPTOR}, '$.state') = 'accepted'
+     AND json_extract({_DESCRIPTOR}, '$.actor') IN ('human', 'user')
+     AND {_PROOF} IN {_INPUT_PROOFS})
+    OR (json_extract({_DESCRIPTOR}, '$.kind') = 'assistant_final'
+        AND json_extract({_DESCRIPTOR}, '$.state') IN ('confirmed', 'completed')
+        AND {_PROOF} IN {_FINAL_PROOFS}))'''
+_CONVERSATION_INDEX = 'events_conversation_v1'
+_CONVERSATION_QUERY = f'''SELECT descriptor FROM events INDEXED BY {_CONVERSATION_INDEX}
+    WHERE seq>? AND {_CONVERSATION_FILTER} ORDER BY seq'''
+_COCKPIT_FILTER = f'''({_CONVERSATION_FILTER} OR (
+    json_extract({_DESCRIPTOR}, '$.kind') = 'turn_outcome'
+    AND json_extract({_DESCRIPTOR}, '$.actor') = 'system'
+    AND json_type({_DESCRIPTOR}, '$.binding_id') = 'text'
+    AND ((json_extract({_DESCRIPTOR}, '$.origin') = 'native_cli'
+          AND json_extract({_DESCRIPTOR}, '$.state') IN ('failed', 'interrupted')
+          AND json_type({_DESCRIPTOR}, '$.provider_thread_id') = 'text'
+          AND json_type({_DESCRIPTOR}, '$.provider_turn_id') = 'text'
+          AND {_PROOF} = 'provider_terminal_result')
+         OR (json_extract({_DESCRIPTOR}, '$.origin') = 'managed'
+             AND json_extract({_DESCRIPTOR}, '$.state') IN ('failed', 'interrupted', 'blocked')
+             AND json_extract({_DESCRIPTOR}, '$.metadata.outcome') = json_extract({_DESCRIPTOR}, '$.state')
+             AND json_extract({_DESCRIPTOR}, '$.source_record_id') =
+                 'managed-outcome:' || json_extract({_DESCRIPTOR}, '$.metadata.submission_id')))))'''
+_COCKPIT_INDEX = 'events_cockpit_conversation_v1'
+_COCKPIT_QUERY = f'''SELECT descriptor FROM events INDEXED BY {_COCKPIT_INDEX}
+    WHERE seq>? AND {_COCKPIT_FILTER} ORDER BY seq'''
+_COCKPIT_SCAN_QUERY = f'''SELECT seq, CASE WHEN {_COCKPIT_FILTER} THEN descriptor END
+    FROM events WHERE seq>? ORDER BY seq LIMIT ?'''
+_COCKPIT_SCAN_ROWS = 16384
+_COCKPIT_INLINE_INDEX_MAX = 65536
+_HISTORY_QUERY = 'SELECT descriptor FROM events WHERE seq>? ORDER BY seq LIMIT ?'
+
+
+def _journal_cursor(journal, projection, through):
+    return base64.urlsafe_b64encode(canonical_json([journal, projection, through])).decode('ascii').rstrip('=')
+
+
+def _read_journal_cursor(cursor, journal, projection):
+    if cursor is None:
+        return 0
+    if not isinstance(cursor, str) or len(cursor) > 512:
+        raise JournalError('invalid_cursor')
+    try:
+        value = json.loads(base64.b64decode(cursor + '=' * (-len(cursor) % 4), altchars=b'-_', validate=True))
+        if not isinstance(value, list) or len(value) != 3 or value[:2] != [journal, projection]:
+            raise JournalError('invalid_cursor')
+        return checked_integer(value[2])
+    except (ValueError, TypeError, UnicodeError):
+        raise JournalError('invalid_cursor') from None
 
 
 def _no_credentials(value):
@@ -61,10 +126,9 @@ def _eligible(event):
     if not isinstance(proof, str):
         return False
     return (event.get('kind') == 'user_input' and event.get('state') == 'accepted'
-        and event.get('actor') in {'human', 'user'} and proof in {'app_submission',
-            'provider_user_item', 'provider_human_input', 'user_attestation'} or
+        and event.get('actor') in {'human', 'user'} and proof in _INPUT_PROOFS or
         event.get('kind') == 'assistant_final' and event.get('state') in {'confirmed', 'completed'}
-        and proof in {'provider_final_phase', 'provider_terminal_result', 'user_attestation'})
+        and proof in _FINAL_PROOFS)
 
 
 def managed_creation_ids(host_installation_id, owner_scope, nonce):
@@ -88,6 +152,8 @@ class JournalStore:
         self._guard_depth = threading.local()
         self._dbs = {}
         self._db_paths = {}
+        self._catalog = {}
+        self._indexed_conversations = set()
         self._closed = False
         self._clock = clock or time.time
         self._lease = None
@@ -136,6 +202,7 @@ class JournalStore:
                 journal = path.name.removesuffix('.history.sqlite')
                 db = self._open(journal)
                 manifest = self._manifest(db)
+                self._catalog.setdefault(manifest['owner_scope'], []).append(self._catalog_entry(manifest))
                 creation = self._control(db, 'managed_creation')
                 # A reopened recorder has no evidence that its original PTY died.
                 if (manifest['terminal_state'] == 'running' or creation is not None
@@ -154,6 +221,8 @@ class JournalStore:
                                 self._invalidate_managed_permissions(db, active, 'stale')
                         self._save_manifest(db, manifest)
                         self._append_status(db, manifest)
+            for entries in self._catalog.values():
+                entries.sort()
         except JournalError:
             self.close()
             raise
@@ -274,6 +343,11 @@ class JournalStore:
             raise JournalError('not_found')
         return json.loads(row[0])
 
+    @staticmethod
+    def _catalog_entry(manifest):
+        # Owner, room, creation time and canonical journal ID never change.
+        return manifest['created_at'], manifest['journal_id'], manifest['room']
+
     def _save_manifest(self, db, manifest):
         db.execute('INSERT OR REPLACE INTO manifest VALUES(1,?)', (canonical_json(manifest),))
 
@@ -306,20 +380,10 @@ class JournalStore:
         return manifest
 
     def _cursor(self, journal, projection, through):
-        return base64.urlsafe_b64encode(canonical_json([journal, projection, through])).decode('ascii').rstrip('=')
+        return _journal_cursor(journal, projection, through)
 
     def _read_cursor(self, cursor, journal, projection):
-        if cursor is None:
-            return 0
-        if not isinstance(cursor, str) or len(cursor) > 512:
-            raise JournalError('invalid_cursor')
-        try:
-            value = json.loads(base64.b64decode(cursor + '=' * (-len(cursor) % 4), altchars=b'-_', validate=True))
-            if not isinstance(value, list) or len(value) != 3 or value[:2] != [journal, projection]:
-                raise JournalError('invalid_cursor')
-            return checked_integer(value[2])
-        except (ValueError, TypeError, UnicodeError):
-            raise JournalError('invalid_cursor') from None
+        return _read_journal_cursor(cursor, journal, projection)
 
     def create(self, owner_scope, *, room, window_id, session_id, source_epoch,
                process_generation, title='', agent='', coverage='full', journal_id=None,
@@ -339,9 +403,12 @@ class JournalStore:
                 raise JournalError('creation_conflict')
             ids = managed_creation_ids(host, owner_scope, managed_creation['nonce'])
             request = json.loads(canonical_json(managed_creation['request']))
-            if (not isinstance(request, dict) or set(request) != {'anchor_window_id', 'anchor_session_id',
+            if (not isinstance(request, dict) or set(request) - {'profile'} != {'anchor_window_id', 'anchor_session_id',
                     'anchor_process_generation', 'provider', 'cwd', 'room'}
-                    or request.get('provider') not in {'claude', 'codex'} or request.get('room') != room):
+                    or request.get('provider') not in ('claude', 'codex') or request.get('room') != room
+                    or ('profile' in request and (not isinstance(request['profile'], str)
+                                                 or request['profile'] not in MANAGED_CLAUDE_PROFILES
+                                                 or request['provider'] != 'claude'))):
                 raise JournalError('creation_conflict')
             for key in ['anchor_window_id', 'anchor_session_id', 'anchor_process_generation']:
                 checked_id(request[key])
@@ -392,6 +459,7 @@ class JournalStore:
                     self._set_control(db, 'managed_active', None)
                 self._save_manifest(db, manifest)
                 self._append_status(db, manifest)
+            insort(self._catalog.setdefault(owner_scope, []), self._catalog_entry(manifest))
             return manifest
 
     def _managed_context(self, db, owner_scope, journal_id, target, rooms):
@@ -1023,44 +1091,139 @@ class JournalStore:
 
     def list_journals(self, owner_scope, *, rooms=None, cursor=None, limit=PAGE_DEFAULT):
         checked_integer(limit, 1, PAGE_MAX)
-        offset = self._read_cursor(cursor, owner_scope, 'list:' + hashlib.sha256(canonical_json(sorted(rooms) if rooms is not None else None)).hexdigest())
+        scope = 'list:' + hashlib.sha256(canonical_json(sorted(rooms) if rooms is not None else None)).hexdigest()
+        offset = self._read_cursor(cursor, owner_scope, scope)
         with self._guard():
-            manifests = []
-            for path in self.root.glob('*.history.sqlite'):
-                manifest = self._manifest(self._open(path.name.removesuffix('.history.sqlite')))
-                if manifest['owner_scope'] == owner_scope and (rooms is None or manifest['room'] in rooms):
-                    manifests.append(manifest)
-            manifests.sort(key=lambda item: (item['created_at'], item['journal_id']), reverse=True)
+            # Consult the local catalog in memory; authenticate and read fresh
+            # manifests just for the selected page, not for unrelated rooms.
+            candidates = (journal_id for _, journal_id, room in reversed(self._catalog.get(owner_scope, ()))
+                          if rooms is None or room in rooms)
+            page = list(islice(candidates, offset, offset + limit + 1))
             selected = []
-            for manifest in manifests[offset:offset + limit]:
-                if len(canonical_json(dict(journals=selected + [manifest], next_cursor='x' * 512))) > MAX_ENVELOPE - 2048:
+            size = len(canonical_json(dict(journals=[], next_cursor='x' * 512)))
+            for journal_id in page[:limit]:
+                manifest = self._authorize(self._open(journal_id), owner_scope, rooms)
+                size += len(canonical_json(manifest)) + bool(selected)
+                if size > MAX_ENVELOPE - 2048:
                     break
                 selected.append(manifest)
-            end = offset + len(selected)
-            return dict(journals=selected, next_cursor=self._cursor(owner_scope,
-                'list:' + hashlib.sha256(canonical_json(sorted(rooms) if rooms is not None else None)).hexdigest(), end)
-                if end < len(manifests) else None)
+            return dict(journals=selected, next_cursor=self._cursor(owner_scope, scope, offset + len(selected))
+                        if len(selected) < len(page) else None)
 
-    def read_page(self, owner_scope, journal_id, *, rooms=None, cursor=None, limit=PAGE_DEFAULT, projection='history'):
+    def _cockpit_outcome(self, db, event):
+        state = cockpit_outcome_state(event)
+        if state is None:
+            return None
+        try:
+            checked_integer(event.get('seq'), 1)
+            checked_id(event.get('event_id'))
+        except JournalError:
+            return None
+        observed = event.get('observed_at')
+        if type(observed) not in (int, float) or not 0 < observed <= 253402300799 or not math.isfinite(observed):
+            return None
+        item = {field: event.get(field) for field in ('seq', 'event_id', 'kind', 'actor', 'state', 'origin',
+            'binding_id', 'provider_thread_id', 'provider_turn_id', 'source_record_id', 'observed_at')}
+        if event['origin'] == 'native_cli':
+            item['proof'] = 'provider_terminal_result'
+        else:
+            creation = self._control(db, 'managed_creation')
+            if not isinstance(creation, dict) or creation.get('binding_id') != event['binding_id']:
+                return None
+            submission_id = event['metadata']['submission_id']
+            try:
+                settlement = self._managed_submission(db, submission_id).get('settlement')
+            except JournalError:
+                return None
+            if not isinstance(settlement, dict) or (settlement.get('outcome_event_id'), settlement.get('seq'),
+                    settlement.get('outcome')) != (event['event_id'], event['seq'], state):
+                return None
+            item['metadata'] = {'submission_id': submission_id, 'outcome': state}
+        return item
+
+    def _bounded_cockpit_page(self, db, manifest, through, limit):
+        events = []
+        frontier = through
+        more = False
+        size = len(canonical_json(dict(journal=manifest, events=[], next_cursor='x' * 512)))
+        rows = db.execute(_COCKPIT_SCAN_QUERY, (through, _COCKPIT_SCAN_ROWS + 1))
+        for index, (seq, raw) in enumerate(rows):
+            if index == _COCKPIT_SCAN_ROWS:
+                more = True
+                break
+            if raw is not None:
+                event = json.loads(raw)
+                if not _eligible(event):
+                    event = self._cockpit_outcome(db, event)
+                if event is not None:
+                    size += len(canonical_json(event)) + bool(events)
+                    if len(events) == limit or size > MAX_ENVELOPE - 2048:
+                        more = True
+                        break
+                    events.append(event)
+            frontier = seq
+        end = frontier if more else max(frontier, manifest['last_seq'])
+        resume = self._cursor(manifest['journal_id'], 'conversation', end)
+        return dict(journal=manifest, events=events, next_cursor=resume if more else None,
+                    resume_cursor=resume)
+
+    def read_page(self, owner_scope, journal_id, *, rooms=None, cursor=None, limit=PAGE_DEFAULT, projection='history',
+                  include_outcomes=False, bounded_scan=False):
         checked_integer(limit, 1, PAGE_MAX)
-        if projection not in {'history', 'conversation'}:
+        if (projection not in {'history', 'conversation'} or type(include_outcomes) is not bool
+                or type(bounded_scan) is not bool or bounded_scan and not include_outcomes
+                or include_outcomes and projection != 'conversation'):
             raise JournalError()
         through = self._read_cursor(cursor, journal_id, projection)
         with self._guard():
             db = self._open(journal_id)
             manifest = self._authorize(db, owner_scope, rooms)
+            conversation = projection == 'conversation'
+            if conversation:
+                index, predicate, query = ((_COCKPIT_INDEX, _COCKPIT_FILTER, _COCKPIT_QUERY) if include_outcomes else
+                                           (_CONVERSATION_INDEX, _CONVERSATION_FILTER, _CONVERSATION_QUERY))
+                indexed = journal_id, index
+                if indexed not in self._indexed_conversations:
+                    if bounded_scan and manifest['last_seq'] > _COCKPIT_INLINE_INDEX_MAX:
+                        # A retained legacy journal can have millions of rows.
+                        # Avoid building a partial index under the writer lock.
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index,)).fetchone():
+                            return self._bounded_cockpit_page(db, manifest, through, limit)
+                    else:
+                        # Small first reads can build the index in place.
+                        db.execute(f'CREATE INDEX IF NOT EXISTS {index} ON events(seq) WHERE {predicate}')
+                    if not db.in_transaction:
+                        self._indexed_conversations.add(indexed)
+                rows = db.execute(query, (through,))
+            else:
+                rows = db.execute(_HISTORY_QUERY, (through, limit + 1))
             events = []
             more = False
-            for (raw,) in db.execute('SELECT descriptor FROM events WHERE seq>? ORDER BY seq', (through,)):
+            size = len(canonical_json(dict(journal=manifest, events=[], next_cursor='x' * 512)))
+            for (raw,) in rows:
                 event = json.loads(raw)
-                if projection == 'conversation' and not _eligible(event):
-                    continue
-                if len(events) >= limit or len(canonical_json(dict(journal=manifest, events=events + [event], next_cursor='x' * 512))) > MAX_ENVELOPE - 2048:
+                # Preserve the original exact proof check. SQLite's JSON path
+                # lookup can match object keys containing an embedded NUL.
+                if conversation and not _eligible(event):
+                    event = self._cockpit_outcome(db, event) if include_outcomes else None
+                    if event is None:
+                        continue
+                if len(events) == limit:
+                    more = True
+                    break
+                size += len(canonical_json(event)) + bool(events)
+                if size > MAX_ENVELOPE - 2048:
                     more = True
                     break
                 events.append(event)
-            return dict(journal=manifest, events=events,
+            page = dict(journal=manifest, events=events,
                 next_cursor=self._cursor(journal_id, projection, events[-1]['seq']) if more and events else None)
+            if conversation:
+                # At EOF every event through the manifest's committed head is
+                # resolved by the index, including filtered raw output.
+                end = (events[-1]['seq'] if events else through) if more else max(through, manifest['last_seq'])
+                page['resume_cursor'] = self._cursor(journal_id, projection, end)
+            return page
 
     def read_content(self, owner_scope, journal_id, content_id, *, rooms=None, offset=0, limit=CONTENT_CHUNK):
         checked_integer(offset)
@@ -1306,6 +1469,8 @@ class JournalStore:
                 db.close()
             self._dbs.clear()
             self._db_paths.clear()
+            self._catalog.clear()
+            self._indexed_conversations.clear()
             if self._lease is not None:
                 self._lease.close()
                 self._lease = None

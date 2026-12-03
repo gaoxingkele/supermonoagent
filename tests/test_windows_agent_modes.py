@@ -50,6 +50,23 @@ def browser_api():
     return module
 
 
+async def select_visible_agent_mode(page, value):
+    from playwright.async_api import expect
+
+    footer = page.locator('main > footer')
+    mode = footer.get_by_role('combobox', name='Agent 渲染模式')
+    tools = footer.get_by_role('button', name='终端工具', exact=True)
+    opened_tools = not await mode.is_visible()
+    if opened_tools:
+        await expect(tools).to_be_in_viewport(ratio=.99)
+        await tools.click()
+    await expect(mode).to_be_in_viewport(ratio=.99)
+    await mode.select_option(value)
+    if opened_tools:
+        await tools.click()
+        await expect(mode).to_be_hidden()
+
+
 @pytest.mark.parametrize('frontend',[False,True],ids=['source','revision-namespace'])
 def test_windows_seven_real_profiles_theme_highlight_ansi_and_persistence(tmp_path,frontend):
     asyncio.run(check_profiles(tmp_path,frontend,browser_api()))
@@ -80,7 +97,7 @@ async def check_profiles(tmp_path,frontend,playwright):
                 themes=[];decoration_sets=[]
                 for mode in MODES:
                     await page.evaluate('profileDecos=[]')
-                    await page.locator('#agent-mode').select_option(mode)
+                    await select_visible_agent_mode(page, mode)
                     await wait_ui(page,'mode=>smaWorkspace.activePane.agentProfile===mode',arg=mode)
                     await wait_ui(page,'profileDecos.length>0&&document.querySelectorAll(".xterm-decoration").length>0')
                     value=await page.evaluate("""() => {const p=smaWorkspace.activePane;return {theme:p.term.options.theme,cursorStyle:p.term.options.cursorStyle,screen:("""+SCREEN+""")(p),ansi:p.term.buffer.active.getLine(0).getCell(0).getFgColor(),decos:profileDecos,domColors:[...document.querySelectorAll('.xterm-decoration')].map(d=>getComputedStyle(d).color),nativeDOM:[...p.el.querySelectorAll('.xterm-rows span')].filter(el=>el.textContent.includes('NATIVE')).map(el=>getComputedStyle(el).color),background:getComputedStyle(p.el.querySelector('.xterm-viewport')).backgroundColor};}""")
@@ -113,7 +130,7 @@ async def check_profiles(tmp_path,frontend,playwright):
                 # Another window starts automatic, and its explicit selection remains independent.
                 await page.evaluate('id=>smaWorkspace.openSession(id,false)',sessions[1].id)
                 await wait_ui(page,"document.querySelector('#agent-mode').value==='auto'")
-                await page.locator('#agent-mode').select_option('kimi')
+                await select_visible_agent_mode(page, 'kimi')
                 await wait_ui(page,"smaWorkspace.activePane.agentProfile==='kimi'")
                 await page.evaluate('id=>smaWorkspace.openSession(id,false)',sessions[0].id)
                 last_mode = MODES[-1]
@@ -249,5 +266,47 @@ async def check_cursor_content_detection(tmp_path, playwright):
                 assert 'Cursor CLI' in await page.locator('.pane.active .pane-header').inner_text()
                 assert all(not session.pty.written for session in sessions)
                 assert not errors
+            finally:
+                await browser.close()
+
+
+def test_claude_code_tui_output_selects_profile_and_renders_blue_user_input_and_diffs(tmp_path):
+    asyncio.run(check_claude_code_content_detection(tmp_path, browser_api()))
+
+
+async def check_claude_code_content_detection(tmp_path, playwright):
+    async with surface(tmp_path, True) as (daemon, sessions, origin, _relay):
+        async with playwright.async_playwright() as runtime:
+            browser = await runtime.chromium.launch(executable_path=str(EDGE), headless=True)
+            try:
+                page = await browser.new_page(viewport={'width': 1100, 'height': 760})
+                errors = []
+                responses = []
+                page.on('pageerror', lambda error: errors.append(str(error)))
+                page.on('response', lambda response: responses.append(response.url) if '/agent-modes/' in response.url else None)
+                await page.goto(origin + '/workspace?direct=1&renderer=dom#token=' + daemon.token)
+                await wait_ui(page, 'window.smaWorkspace?.connected&&smaWorkspace.panes.size===2')
+                await page.evaluate('id=>smaWorkspace.openSession(id,false)', sessions[0].id)
+                await page.evaluate("""() => {window.claudeDecos=[];const t=smaWorkspace.terminal,register=t.registerDecoration.bind(t);t.registerDecoration=options=>{claudeDecos.push({x:options.x,width:options.width,color:options.foregroundColor,line:options.marker.line});return register(options);};}""")
+                sessions[0].pty.inbox.put((
+                    '❯ 用户输入的文字部分最好用蓝色，检查 ewan 的窗口高亮\r\n'
+                    '⏺ Update(src/app.py)\r\n'
+                    '  ⎿  Added 5 lines, removed 2 lines\r\n'
+                    '      12 -  const oldColor = "white";\r\n'
+                    '      13 +  const newColor = "blue";\r\n'
+                    '✻ Cooked for 6s\r\n'
+                    '────────────────────\r\n'
+                    '> \x1b[2mTry "edit <filepath>..."\x1b[0m'
+                ).encode('utf-8'))
+                await wait_ui(page, "smaWorkspace.activePane.agentProfile==='claude-code'")
+                await wait_ui(page, "claudeDecos.some(d=>d.color==='#82cfff')&&claudeDecos.some(d=>d.color==='#c678dd')&&claudeDecos.some(d=>d.color==='#98c379')&&claudeDecos.some(d=>d.color==='#e06c75')&&claudeDecos.some(d=>d.color==='#56b6c2')")
+                assert await page.locator('#agent-mode').input_value() == 'auto'
+                assert 'Claude Code' in await page.locator('.pane.active .pane-header').inner_text()
+                assert 'Claude Code' in await page.locator('#tree .session-row[data-current="true"]').inner_text()
+                assert any('/agent-modes/claude-code.json' in url for url in responses)
+                assert all(not session.pty.written for session in sessions)
+                assert not errors
+                ARTIFACTS.mkdir(parents=True, exist_ok=True)
+                await page.screenshot(path=str(ARTIFACTS / 'source-claude-code-auto.png'))
             finally:
                 await browser.close()

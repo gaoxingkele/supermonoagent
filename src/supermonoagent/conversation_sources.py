@@ -12,8 +12,9 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import queue
+import re
 import secrets
 import shutil
 import sqlite3
@@ -27,7 +28,7 @@ from .conversation_contract import JournalError, canonical_json, checked_id
 from .file_companion_manager import (_secure as _secure_storage,
     _private as _check_private_storage)
 
-SUPPORTED_CODEX = frozenset({'0.167.0'})
+SUPPORTED_CODEX = frozenset({'0.166.0', '0.167.0', '0.170.0', '0.172.0'})
 SUPPORTED_CLAUDE = frozenset({'2.1.310', '2.1.246'})
 COPY_LIMIT = 10 * 1024 * 1024
 RPC_ALLOWLIST = frozenset({'initialize', 'thread/read', 'thread/turns/list', 'thread/items/list'})
@@ -142,9 +143,31 @@ def _root_source(value):
     return value in ('cli', 'vscode', 'appServer') if isinstance(value, str) else False
 
 
+def checked_provider_session_id(value, *, claude=False):
+    try:
+        identity = checked_id(value)
+        if claude and ':' in identity:
+            raise JournalError()
+        return identity
+    except JournalError:
+        raise JournalError('invalid_provider_session_id') from None
+
+
+def _codex_comparison_path(path):
+    # Windows can resolve the same drive through two DOS spellings. Keep
+    # other namespaces and the original path used for file I/O intact.
+    if isinstance(path, PureWindowsPath) and path.root == '\\' and re.fullmatch(r'\\\\\?\\[A-Za-z]:', path.drive):
+        return PureWindowsPath(str(path)[4:])
+    return path
+
+
+def _within_codex_home(source, home):
+    return _codex_comparison_path(source.resolve()).is_relative_to(_codex_comparison_path(Path(home).resolve()))
+
+
 def _rollout_identity(path, home, thread_id):
     path = _plain_file(path)
-    if not path.resolve().is_relative_to(Path(home).resolve()):
+    if not _within_codex_home(path, home):
         raise JournalError('unsafe_source')
     with path.open('rb') as stream:
         line = stream.readline(65537)
@@ -363,9 +386,33 @@ class CodexPassiveReader:
         self._cancelled.set()
 
     def _binary(self, version):
+        if version not in SUPPORTED_CODEX:
+            raise JournalError('unsupported_provider_version')
         candidate = self.home / 'packages/app-server-daemon/releases' / (version + '-x86_64-pc-windows-msvc') / 'bin/codex.exe'
-        if not candidate.is_file(): raise JournalError('matching_runtime_unavailable')
-        return candidate
+        if candidate.is_file():
+            return candidate
+        configured = os.environ.get('SUPERMONO_CODEX_PASSIVE_RUNTIME_DIR')
+        if configured:
+            root = Path(configured)
+            if not root.is_absolute() or configured.startswith(('\\\\', '//')):
+                raise JournalError('matching_runtime_unavailable')
+            candidate = root / version / 'bin' / 'codex.exe'
+            try:
+                _plain_file(candidate)
+                if not _within_codex_home(candidate, root):
+                    raise JournalError('unsafe_source')
+                return candidate
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                raise JournalError('matching_runtime_unavailable') from None
+        from .managed_process import ManagedProcessError, resolve_native_binary
+        try:
+            # Installed native Codex may be the exact version recorded in a
+            # rollout even without a private copy. read() verifies it before use.
+            return Path(resolve_native_binary('codex'))
+        except ManagedProcessError:
+            raise JournalError('matching_runtime_unavailable') from None
 
     @staticmethod
     def _version(binary):
@@ -432,7 +479,7 @@ class CodexPassiveReader:
                     raise JournalError('source_identity_mismatch')
                 source = _rollout_identity(Path(row['rollout_path']),self.home,thread_id)
                 # Never let provider metadata cause arbitrary file import.
-                if not source.resolve().is_relative_to(self.home.resolve()) or source.stat().st_size > COPY_LIMIT:
+                if not _within_codex_home(source, self.home) or source.stat().st_size > COPY_LIMIT:
                     raise JournalError('unsafe_source')
                 payload = source.read_bytes()
                 before = hashlib.sha256(payload).digest()
@@ -535,26 +582,48 @@ class SourceRegistry:
     def _public(binding):
         return {key:binding[key] for key in ('binding_id','journal_id','provider','provider_version','provider_session_id','active')}
 
-    def list_sources(self, provider, *, project_root=None):
+    def list_sources(self, provider, *, project_root=None, provider_session_id=None, diagnostics=None, selection=None):
         """Trusted-local metadata catalog. Never returns paths or message bodies."""
         if self._closed: raise JournalError('registry_closed')
+        if provider_session_id is not None:
+            checked_provider_session_id(provider_session_id, claude=provider == 'claude-code')
         catalog = []
         try:
             if provider == 'codex':
+                counts = {'root_records': 0, 'unavailable': 0, 'unverified': 0}
                 with closing(_read_db(self.codex_home / 'state_5.sqlite')) as db:
-                    db.create_function('journal_project',1,_project_key)
-                    query = 'SELECT * FROM threads' + (' WHERE journal_project(cwd)=?' if project_root is not None else '') + ' LIMIT 257'
-                    rows = db.execute(query, (_project_key(project_root),) if project_root is not None else ()).fetchall()
-                    for row in rows[:256]:
+                    conditions, values = [], []
+                    if provider_session_id is not None:
+                        conditions.append('id=?')
+                        values.append(provider_session_id)
+                    if project_root is not None:
+                        db.create_function('journal_project',1,_project_key)
+                        conditions.append('journal_project(cwd)=?')
+                        values.append(_project_key(project_root))
+                    where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+                    for row in db.execute('SELECT * FROM threads'+where+' LIMIT 256', values):
                         source = dict(row)
                         if not _root_source(source.get('source')): continue
-                        try: _rollout_identity(source['rollout_path'],self.codex_home,source['id'])
-                        except JournalError: continue
+                        counts['root_records'] += 1
+                        try:
+                            checked_id(source['id'])
+                            _rollout_identity(source['rollout_path'], self.codex_home, source['id'])
+                        except OSError:
+                            # A missing or invalid record is local to this row.
+                            # Other roots in the same project remain selectable.
+                            counts['unavailable'] += 1
+                            continue
+                        except (TypeError, ValueError):
+                            counts['unverified'] += 1
+                            continue
                         source.update(provider=provider, provider_session_id=source['id'], provider_version=source.get('cli_version'), path=source.get('rollout_path'))
                         catalog.append(source)
+                if diagnostics is not None:
+                    diagnostics.update(counts)
             elif provider == 'claude-code':
                 count = 0
-                for path in (self.claude_home / 'projects').glob('*/*.jsonl'):
+                filename = provider_session_id + '.jsonl' if provider_session_id else '*.jsonl'
+                for path in (self.claude_home / 'projects').glob('*/' + filename):
                     if count >= 256: break
                     _plain_file(path)
                     with path.open('rb') as stream:
@@ -564,38 +633,47 @@ class SourceRegistry:
                             record = json.loads(line)
                             if not isinstance(record,dict): raise JournalError('invalid_provider_record')
                             if (record.get('sessionId') != path.stem or record.get('isSidechain')
-                                    or record.get('agentId') or not record.get('cwd')): continue
+                                    or record.get('agentId') or record.get('agent_id') or record.get('parent_tool_use_id')
+                                    or not record.get('cwd')): continue
                             if project_root is not None and _project_key(record['cwd']) != _project_key(project_root): continue
                             catalog.append(dict(provider=provider,provider_session_id=record['sessionId'],
                                 provider_version=record.get('version'), path=str(path), cwd=record['cwd']))
                             count += 1
                             break
+                    if provider_session_id is not None and count > 1:
+                        raise JournalError('source_identity_ambiguous')
             else: raise JournalError('unsupported_provider')
         except JournalError: raise
         except (OSError, sqlite3.Error, ValueError, KeyError):
             raise JournalError('source_catalog_unavailable') from None
         public = []
-        for source in catalog:
-            ref = uuid.uuid4().hex
-            self._catalog[ref] = {**source, 'expires':self.clock()+300}
-            public.append(dict(source_ref=ref, provider=provider, provider_session_id=source['provider_session_id'],
-                provider_version=source.get('provider_version'), supported=source.get('provider_version') in
-                (SUPPORTED_CODEX if provider == 'codex' else SUPPORTED_CLAUDE)))
-        self._catalog = {ref:value for ref,value in self._catalog.items() if value['expires']>=self.clock()}
+        with self._lock:
+            if self._closed: raise JournalError('registry_closed')
+            now = self.clock()
+            self._catalog = {ref:value for ref,value in self._catalog.items() if value['expires'] >= now}
+            for source in catalog:
+                ref = uuid.uuid4().hex
+                self._catalog[ref] = {**source, 'expires': now + 300, 'selection': selection}
+                public.append(dict(source_ref=ref, provider=provider, provider_session_id=source['provider_session_id'],
+                    provider_version=source.get('provider_version'), supported=source.get('provider_version') in
+                    (SUPPORTED_CODEX if provider == 'codex' else SUPPORTED_CLAUDE)))
         return public
 
-    def bind(self, owner_scope, journal_id, source_ref, *, terminal_generation, is_current=None):
+    def bind(self, owner_scope, journal_id, source_ref, *, terminal_generation, is_current=None, selection=None):
         with self._lock:
             if self._closed: raise JournalError('registry_closed')
             if is_current is not None and not is_current(): raise JournalError('terminal_generation_mismatch')
             manifest = self.store.status(owner_scope, journal_id)
             if manifest['process_generation'] != terminal_generation or manifest['terminal_state'] != 'running':
                 raise JournalError('terminal_generation_mismatch')
-            source = self._catalog.get(source_ref)
-            if source is None or source['expires'] < self.clock(): raise JournalError('source_selection_expired')
+            source = self._catalog.get(checked_id(source_ref))
+            if source is None or source['expires'] < self.clock() or source['selection'] != selection:
+                raise JournalError('source_selection_expired')
             # Revalidate metadata after selection, before storing the binding.
-            fresh = self.list_sources(source['provider'], project_root=source.get('cwd'))
-            if not any(row['provider_session_id'] == source['provider_session_id'] and row['provider_version'] == source['provider_version'] for row in fresh):
+            fresh = self.list_sources(source['provider'], project_root=source.get('cwd'),
+                                      provider_session_id=source['provider_session_id'])
+            current_source = self._catalog.pop(fresh[0]['source_ref'], None) if len(fresh) == 1 else None
+            if current_source is None or any(current_source[key] != source[key] for key in ('path','provider_version')):
                 raise JournalError('source_identity_mismatch')
             if is_current is not None and not is_current(): raise JournalError('terminal_generation_mismatch')
             for old in self._bindings.values():

@@ -22,7 +22,25 @@ from ui_update_release import openssl_tool
 
 BOOTSTRAP=('Install.cmd','Install.ps1','Launch.ps1','Uninstall.ps1','Update.ps1')
 TRUST_PATH=ROOT/'src/supermonoagent/static/update-trust.json'
-PRIVATE_NAMES={'token','token.txt','token-source.json','relay-code','relay.txt','relays.json','accounts.json','desktop.json','machine.json','secure-relay.json','relay-bindings.json','.env','id_rsa','id_ed25519'}
+PRIVATE_NAMES={'token','token.txt','token-source.json','relay-code','relay.txt','relays.json','accounts.json','desktop.json','machine.json','secure-relay.json','relay-bindings.json','.env','id_rsa','id_ed25519',
+               'owner-key','env.txt','cockpit-profile.json'}
+
+
+def _local_cockpit_configuration(path, data):
+    if path.suffix.lower() != '.json' or len(data) > 32 * 1024:
+        return False
+    try:
+        value = json.loads(data.decode('utf-8-sig'))
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(value, dict):
+        return {'workspace_routes_file', 'ui_update_dir', 'collector', 'targets'} <= value.keys()
+    if isinstance(value, list):
+        return any(isinstance(row, dict) and (
+            {'id', 'port', 'owner_token_file'} <= row.keys()
+            or {'source_id', 'endpoint', 'room', 'token_file'} <= row.keys()
+        ) for row in value)
+    return False
 
 
 def digest(data):return hashlib.sha256(data).hexdigest()
@@ -98,11 +116,15 @@ def build(runtime,output,*,templates=None,token_file=None,private_key=None,file_
         if path.is_symlink() or getattr(path,'is_junction',lambda:False)():raise ValueError('Installer runtime cannot contain links')
         if not path.is_file():continue
         name=path.relative_to(runtime).as_posix()
-        if (path.name.lower() in PRIVATE_NAMES or any(part.lower() in {'.omx','trial-state','logs','__pycache__','file-exchange'} for part in path.relative_to(runtime).parts)
-                or path.suffix.lower() in {'.key','.pfx','.keystore','.jks','.log','.lock'} or 'private' in path.name.lower()):
+        folded_name=path.name.lower()
+        if (folded_name in PRIVATE_NAMES or folded_name.startswith('.env.')
+                or any(part.lower() in {'.omx','trial-state','logs','__pycache__','file-exchange'} for part in path.relative_to(runtime).parts)
+                or path.suffix.lower() in {'.key','.pfx','.keystore','.jks','.log','.lock','.env'} or 'private' in folded_name):
             raise ValueError('Private configuration or runtime state cannot enter an installer')
         if name.casefold() in seen:raise ValueError('Installer contains case-colliding paths')
         seen.add(name.casefold());data=path.read_bytes()
+        if _local_cockpit_configuration(path, data):
+            raise ValueError('Private configuration or runtime state cannot enter an installer')
         files['payload/'+name]=data;catalog[name]={'size':len(data),'sha256':digest(data)}
     if len(catalog)>2048 or sum(value['size'] for value in catalog.values())>268435456:raise ValueError('Installer payload exceeds supported bounds')
     bootstrap={}

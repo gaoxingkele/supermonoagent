@@ -1,17 +1,21 @@
 import asyncio
 import json
 import os
+from pathlib import Path, PureWindowsPath
 import sqlite3
 import stat
 import subprocess
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from supermonoagent.conversation_contract import JournalError
+from supermonoagent.conversation_manager import ConversationManager
 from supermonoagent.conversation_store import JournalStore
 from supermonoagent.conversation_sources import (SourceRegistry, CodexPassiveReader,
-    normalize_codex_turn, normalize_claude_record, classify_claude_result)
+    normalize_codex_turn, normalize_claude_record, classify_claude_result,
+    _codex_comparison_path, _rollout_identity)
 
 
 def binding(provider='codex'):
@@ -58,24 +62,173 @@ def test_claude_tool_user_meta_sidechain_and_stop_are_not_human_or_final():
     assert not classify_claude_result(dict(type='result', subtype='success', is_error=False, num_turns=0))
 
 
-def make_source(home):
+def make_source(home, *, version='0.167.0'):
     home.mkdir()
     source = home / 'root.jsonl'
     source.write_text(json.dumps(dict(type='session_meta', payload=dict(id='root', source='cli')))+'\n', encoding='utf8')
     with sqlite3.connect(home / 'state_5.sqlite') as db:
         db.execute('CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, cli_version TEXT, source TEXT, created_at INTEGER)')
         db.executemany('INSERT INTO threads VALUES(?,?,?,?,?,?)', [
-            ('root', str(source), 'project', '0.167.0', '"cli"', 1),
-            ('child', str(source), 'project', '0.167.0', '{"subagent":{"parent_thread_id":"root"}}', 2)])
+            ('root', str(source), 'project', version, '"cli"', 1),
+            ('child', str(source), 'project', version, '{"subagent":{"parent_thread_id":"root"}}', 2)])
     with sqlite3.connect(home / 'thread_history_1.sqlite') as db:
         for table in ['thread_turns','thread_items','thread_history_projection_state','thread_realtime_items']:
             db.execute(f'CREATE TABLE {table}(thread_id TEXT, turn_id TEXT)')
     return source
 
 
-def test_registry_explicit_root_generation_and_exclusive_binding(tmp_path):
+def test_exact_codex_lookup_bypasses_project_catalog_limit_and_rechecks_same_root(tmp_path):
+    home = tmp_path / 'codex'
+    rollout = make_source(home)
+    project = str(tmp_path / 'Other project')
+    with sqlite3.connect(home / 'state_5.sqlite') as db:
+        root = db.execute("SELECT * FROM threads WHERE id='root'").fetchone()
+        db.execute('DELETE FROM threads')
+        db.executemany('INSERT INTO threads VALUES(?,?,?,?,?,?)', [
+            (f'other-{i}', str(home / 'absent.jsonl'), project, '0.167.0', '"cli"', i)
+            for i in range(260)])
+        db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)', (*root[:2], project, *root[3:]))
+
+    manager = ConversationManager(tmp_path / 'journals', default_token='root')
+    try:
+        manager.sources.codex_home = home
+        owner = manager.owner_scope('root')
+        terminal = SimpleNamespace(id='test-shell', window_id='w', shell='powershell',
+                                   cwd=str(tmp_path), process_generation='generation')
+        journal = manager.open_session(terminal, owner_scope=owner, room='room')
+        params = {'session_id': terminal.id, 'provider': 'codex'}
+        lookup = lambda values: manager.request(owner, 'list_sources', {**params, **values}, allow_bind=True)
+        assert lookup({})['sources'] == []
+        assert lookup({'project_root': project})['sources'] == []
+        with pytest.raises(JournalError, match='invalid_provider_session_id'):
+            lookup({'provider_session_id': '../invalid'})
+        with pytest.raises(JournalError, match='invalid_provider_session_id'):
+            lookup({'provider_session_id': 'root', 'project_root': project})
+        [row] = lookup({'provider_session_id': 'root'})['sources']
+        assert row['provider_session_id'] == 'root' and str(rollout) not in json.dumps(row)
+        assert lookup({'provider_session_id': 'absent'})['sources'] == []
+        new_path = rollout.with_name('different-rollout.jsonl')
+        new_path.write_bytes(rollout.read_bytes())
+        with sqlite3.connect(home / 'state_5.sqlite') as db:
+            db.execute("UPDATE threads SET rollout_path=? WHERE id='root'", (str(new_path),))
+        bind = {'session_id': terminal.id, 'source_ref': row['source_ref'], 'terminal_generation': 'generation'}
+        with pytest.raises(JournalError, match='source_identity_mismatch'):
+            manager.request(owner, 'bind_source', bind, allow_bind=True)
+        [current] = lookup({'provider_session_id': 'root'})['sources']
+        result = manager.request(owner, 'bind_source', {**bind, 'source_ref': current['source_ref']}, allow_bind=True)
+        assert result['journal_id'] == journal and result['provider_session_id'] == 'root'
+    finally:
+        manager.close()
+
+
+def test_exact_claude_lookup_rejects_sidechain_duplicate_and_stream_paths(tmp_path):
+    home = tmp_path / 'claude'
+    first, second = [home / 'projects' / name for name in ('first', 'second')]
+    for directory in (first, second):
+        directory.mkdir(parents=True)
+    metadata = {'sessionId': 'root', 'cwd': str(first), 'version': '2.1.310'}
+    (first / 'root.jsonl').write_text(json.dumps(metadata)+'\n', encoding='utf-8')
+    (first / 'child.jsonl').write_text(
+        json.dumps({**metadata, 'sessionId': 'child', 'isSidechain': True})+'\n', encoding='utf-8')
+    with JournalStore(tmp_path / 'journals') as store:
+        registry = SourceRegistry(store, tmp_path / 'registry', claude_home=home)
+        try:
+            [root] = registry.list_sources('claude-code', provider_session_id='root')
+            assert root['provider_session_id'] == 'root'
+            assert registry.list_sources('claude-code', provider_session_id='child') == []
+            with pytest.raises(JournalError, match='invalid_provider_session_id'):
+                registry.list_sources('claude-code', provider_session_id='root:alternate-stream')
+            (second / 'root.jsonl').write_text(json.dumps({**metadata, 'cwd': str(second)})+'\n', encoding='utf-8')
+            with pytest.raises(JournalError, match='source_identity_ambiguous'):
+                registry.list_sources('claude-code', provider_session_id='root')
+        finally:
+            registry.close()
+
+
+def test_owner_can_find_changed_project_and_bind_only_the_selected_terminal(tmp_path, monkeypatch):
     home = tmp_path / 'codex'
     make_source(home)
+    project = str(tmp_path / 'Actual project')
+    with sqlite3.connect(home / 'state_5.sqlite') as db:
+        db.execute('UPDATE threads SET cwd=?', (project,))
+
+    manager = ConversationManager(tmp_path / 'journals', default_token='root')
+    try:
+        manager.sources.codex_home = home
+        owner = manager.owner_scope('root')
+        terminal = SimpleNamespace(id='selected-terminal', window_id='selected-window', shell='powershell',
+                                   cwd=str(tmp_path), process_generation='generation')
+        alternate = SimpleNamespace(id='other-terminal', window_id='other-window', shell=terminal.shell,
+                                    cwd=terminal.cwd, process_generation=terminal.process_generation)
+        journal = manager.open_session(terminal, owner_scope=owner, room='room')
+        manager.open_session(alternate, owner_scope=owner, room='room')
+        params = {'session_id': terminal.id, 'provider': 'codex'}
+        scoped_request = lambda action, values: manager.request(owner, action, values, rooms={'room'}, allow_bind=True)
+        assert scoped_request('status', {'session_id': terminal.id})['source_project_lookup'] == 1
+        assert scoped_request('list_sources', params)['sources'] == []
+        for invalid in ('relative', '', None, project + '\x00'):
+            with pytest.raises(JournalError, match='invalid_project_root'):
+                scoped_request('list_sources', {**params, 'project_root': invalid})
+        with pytest.raises(JournalError, match='owner_required'):
+            manager.request(owner, 'list_sources', {**params, 'project_root': project})
+        [source] = scoped_request('list_sources', {**params, 'project_root': project})['sources']
+        assert source['provider_session_id'] == 'root' and source['supported']
+        assert project not in json.dumps(source)
+        bind = {'session_id': terminal.id, 'source_ref': source['source_ref'], 'terminal_generation': 'generation'}
+        with pytest.raises(JournalError, match='source_selection_expired'):
+            scoped_request('bind_source', {**bind, 'session_id': alternate.id})
+        assert not scoped_request('status', {'session_id': terminal.id})['source']['bound']
+        assert not scoped_request('status', {'session_id': alternate.id})['source']['bound']
+        selected = scoped_request('bind_source', bind)
+        assert selected['journal_id'] == journal
+
+        class Reader:
+            def __init__(self, *_):
+                pass
+
+            def read(self, thread_id, *, expected_version):
+                assert (thread_id, expected_version) == ('root', '0.167.0')
+                return [({'id': 'next-turn', 'status': 'completed'}, [
+                    {'id': 'thinking', 'type': 'reasoning', 'text': 'fixture intermediate'},
+                    {'id': 'final', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'fixture result'},
+                ])]
+
+        monkeypatch.setattr('supermonoagent.conversation_sources.CodexPassiveReader', Reader)
+        asyncio.run(manager.sources.reconcile(selected['binding_id']))
+        [event] = scoped_request('read_page', {'journal_id': journal, 'projection': 'conversation'})['events']
+        assert (event['kind'], event['preview']) == ('assistant_final', 'fixture result')
+    finally:
+        manager.close()
+
+
+def test_stale_codex_row_does_not_hide_other_roots(tmp_path):
+    home = tmp_path / 'codex'
+    make_source(home)
+    with sqlite3.connect(home / 'state_5.sqlite') as db:
+        db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                   ('missing', str(home / 'missing.jsonl'), 'project', '0.166.0', '"cli"', 3))
+        db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                   ('invalid', None, 'project', '0.166.0', '"cli"', 4))
+        db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                   ('malformed', '', 'project', '0.166.0', '"cli"', 5))
+    store = JournalStore(tmp_path / 'journals')
+    try:
+        registry = SourceRegistry(store, tmp_path / 'registry', codex_home=home)
+        try:
+            diagnostics = {}
+            assert [row['provider_session_id'] for row in registry.list_sources(
+                'codex', project_root='project', diagnostics=diagnostics)] == ['root']
+            assert diagnostics == {'root_records': 4, 'unavailable': 1, 'unverified': 2}
+        finally:
+            registry.close()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('version', ['0.166.0', '0.167.0', '0.170.0', '0.172.0'])
+def test_registry_explicit_root_generation_and_exclusive_binding(tmp_path, version):
+    home = tmp_path / 'codex'
+    make_source(home, version=version)
     store = JournalStore(tmp_path / 'journals')
     one = store.create('owner', room='room',window_id='w',session_id='s',source_epoch='epoch',process_generation='pid-1')['journal_id']
     two = store.create('owner', room='room',window_id='w',session_id='s2',source_epoch='epoch',process_generation='pid-2')['journal_id']
@@ -86,7 +239,7 @@ def test_registry_explicit_root_generation_and_exclusive_binding(tmp_path):
     ref = catalog[0]['source_ref']
     with pytest.raises(JournalError): registry.bind('owner', one, ref, terminal_generation='reused-pid')
     bound = registry.bind('owner', one, ref, terminal_generation='pid-1')
-    assert bound['provider'] == 'codex' and 'capability' not in bound
+    assert bound['provider'] == 'codex' and bound['provider_version'] == version and 'capability' not in bound
     with pytest.raises(JournalError): registry.bind('owner', two, ref, terminal_generation='pid-2')
     with pytest.raises(JournalError): registry.receive_hook(bound['binding_id'], 'bad', {'thread-id':'root'})
     registry.close()
@@ -94,9 +247,57 @@ def test_registry_explicit_root_generation_and_exclusive_binding(tmp_path):
     store.close()
 
 
-def test_passive_rpc_is_paginated_private_and_exact_version(tmp_path):
+def test_codex_dos_comparison_preserves_drive_and_directory_boundaries():
+    home = PureWindowsPath(r'C:\fixture\.codex')
+    rollout = PureWindowsPath(r'\\?\c:\fixture\.codex\sessions\rollout.jsonl')
+    assert _codex_comparison_path(rollout).is_relative_to(home)
+    assert _codex_comparison_path(PureWindowsPath(r'\\?\C:\fixture\.codex')) == home
+    for outside in (r'\\?\D:\fixture\.codex\rollout.jsonl',
+                    r'\\?\C:\fixture\.codex-other\rollout.jsonl'):
+        assert not _codex_comparison_path(PureWindowsPath(outside)).is_relative_to(home)
+    for namespace in (r'\\?\UNC\server\share\fixture\.codex\rollout.jsonl',
+                      r'\\?\Volume{fixture}\fixture\.codex\rollout.jsonl',
+                      r'\\?\GLOBALROOT\Device\HarddiskVolume1\fixture\.codex\rollout.jsonl',
+                      r'\\.\C:\fixture\.codex\rollout.jsonl'):
+        path = PureWindowsPath(namespace)
+        assert _codex_comparison_path(path) is path
+        assert not path.is_relative_to(home)
+
+
+def test_rollout_rejects_valid_header_on_file_outside_home(tmp_path):
     home = tmp_path / 'codex'
-    original = make_source(home).read_bytes()
+    home.mkdir()
+    outside = make_source(tmp_path / 'codex-other')
+    if os.name == 'nt':
+        outside = Path('\\\\?\\' + str(outside.resolve()))
+    with pytest.raises(JournalError, match='unsafe_source'):
+        _rollout_identity(outside, home, 'root')
+
+
+@pytest.mark.parametrize('version', ['0.166.0', '0.167.0', '0.170.0', '0.172.0'])
+@pytest.mark.parametrize('extended_rollout', [
+    False, pytest.param(True, marks=pytest.mark.skipif(os.name != 'nt', reason='Windows DOS path')),
+])
+def test_passive_rpc_is_paginated_private_and_exact_version(tmp_path, monkeypatch, version, extended_rollout):
+    home = tmp_path / 'codex'
+    source = make_source(home, version=version)
+    original = source.read_bytes()
+    if extended_rollout:
+        rollout = Path('\\\\?\\' + str(source.resolve()))
+        with sqlite3.connect(home / 'state_5.sqlite') as db:
+            db.execute('UPDATE threads SET rollout_path=? WHERE id=?', (str(rollout), 'root'))
+        resolve = type(rollout).resolve
+
+        def mixed_resolve(path, *args, **kwargs):
+            # Some Windows volumes retain the DOS prefix after resolving this
+            # entry but return an ordinary absolute path for the parent.
+            return rollout if path == rollout else resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(rollout), 'resolve', mixed_resolve)
+        assert not rollout.resolve().is_relative_to(home.resolve())
+        assert _rollout_identity(rollout, home, 'root') == rollout
+        with pytest.raises(JournalError, match='source_identity_mismatch'):
+            _rollout_identity(rollout, home, 'another-thread')
     calls = []
     class RPC:
         def __init__(self, binary, private):
@@ -123,13 +324,62 @@ def test_passive_rpc_is_paginated_private_and_exact_version(tmp_path):
             raise AssertionError(method)
         def close(self): pass
     reader = CodexPassiveReader(home, tmp_path / 'private', rpc_factory=RPC,
-        binary_resolver=lambda version: tmp_path / 'fake.exe', version_probe=lambda path:'0.167.0')
-    rows = reader.read('root', expected_version='0.167.0')
+        binary_resolver=lambda version: tmp_path / 'fake.exe', version_probe=lambda path:version)
+    rows = reader.read('root', expected_version=version)
     assert rows[0][1][-1]['text'] == 'final'
     assert calls.count('thread/items/list') == 2
     assert (home / 'root.jsonl').read_bytes() == original
     assert list((tmp_path / 'private').glob('passive-read-private-*')) == []
-    with pytest.raises(JournalError): reader.read('root', expected_version='0.166.0')
+    other = '0.167.0' if version == '0.166.0' else '0.166.0'
+    with pytest.raises(JournalError, match='provider_version_mismatch'):
+        reader.read('root', expected_version=other)
+    with pytest.raises(JournalError, match='unsupported_provider_version'):
+        reader.read('root', expected_version='0.165.0')
+
+
+def test_passive_recorder_can_select_explicit_side_by_side_runtime(tmp_path, monkeypatch):
+    from supermonoagent import managed_process
+
+    configured = tmp_path / 'explicit-runtimes'
+    selected = configured / '0.170.0/bin/codex.exe'
+    selected.parent.mkdir(parents=True)
+    selected.touch()
+    regular = tmp_path / 'native' / 'codex.exe'
+    monkeypatch.setenv('SUPERMONO_CODEX_PASSIVE_RUNTIME_DIR', str(configured))
+    monkeypatch.setattr(managed_process, 'resolve_native_binary', lambda name: str(regular))
+    reader = CodexPassiveReader(tmp_path / 'codex', tmp_path / 'state')
+    assert reader._binary('0.170.0') == selected
+    assert reader._binary('0.166.0') == regular
+    with pytest.raises(JournalError, match='unsupported_provider_version'):
+        reader._binary('../unverified')
+    monkeypatch.setenv('SUPERMONO_CODEX_PASSIVE_RUNTIME_DIR', 'relative-path')
+    with pytest.raises(JournalError, match='matching_runtime_unavailable'):
+        reader._binary('0.170.0')
+
+
+def test_passive_recorder_prefers_a_pin_and_skips_shell_wrappers(tmp_path, monkeypatch):
+    from supermonoagent import managed_process
+
+    home = tmp_path / 'codex'
+    profile = tmp_path / 'isolated-profile'
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: profile))
+    pin = home / 'packages/app-server-daemon/releases/0.166.0-x86_64-pc-windows-msvc/bin/codex.exe'
+    pin.parent.mkdir(parents=True)
+    pin.touch()
+    installed = tmp_path / 'installed' / 'codex.exe'
+    installed.parent.mkdir()
+    installed.touch()
+    seen = []
+    monkeypatch.setattr(managed_process.shutil, 'which', lambda name: seen.append(name) or str(installed))
+    reader = CodexPassiveReader(home, tmp_path / 'private')
+    assert reader._binary('0.166.0') == pin and not seen
+    assert reader._binary('0.167.0') == installed and seen == ['codex']
+
+    wrapper = installed.with_suffix('.cmd')
+    wrapper.touch()
+    monkeypatch.setattr(managed_process.shutil, 'which', lambda name: str(wrapper))
+    with pytest.raises(JournalError, match='matching_runtime_unavailable'):
+        reader._binary('0.167.0')
 
 
 def test_notify_is_hint_only_and_generation_is_authenticated(tmp_path):

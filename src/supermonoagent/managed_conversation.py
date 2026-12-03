@@ -11,22 +11,27 @@ import hashlib
 import inspect
 import logging
 import re
+import secrets
 import threading
 import time
 
+from . import pty
 from .conversation_contract import JournalError, canonical_json, checked_id
 from .conversation_sources import joined_io
-from .conversation_store import managed_creation_ids
+from .conversation_store import MANAGED_CLAUDE_PROFILES, MANAGED_DEEPSEEK_PROFILE, MANAGED_GLM_CODING_PROFILE, managed_creation_ids
 from .hub import Session
 from .managed_events import ManagedEvents
 from .bot_service import BotWorkerError, worker_prompt
-from .managed_process import ManagedPty, sanitize_render_text
+from .managed_process import ManagedProcessError, ManagedPty, resolve_native_binary, sanitize_render_text, verify_version
 from .runtime_state import TARGET, ManagedRuntimeSnapshot
 
 
 _TARGET = frozenset(TARGET)
 _PARAMS = {
-    'create_managed': {'session_id', 'process_generation', 'provider', 'nonce'},
+    'create_managed': {'session_id', 'process_generation', 'provider', 'nonce', 'profile'},
+    'managed_provider_status': {'session_id', 'process_generation'},
+    'managed_workspace_status': {'group'},
+    'create_managed_workspace': {'group', 'workspace_scope', 'provider', 'nonce', 'profile'},
     'submit_managed': _TARGET | {'nonce', 'text'},
     'managed_status': _TARGET | {'nonce'},
     'interrupt_managed': _TARGET | {'submission_id', 'provider_turn_id', 'nonce'},
@@ -37,6 +42,12 @@ _PARAMS = {
 _POLICY_KEYS = frozenset({'approvalPolicy', 'approvalsReviewer', 'sandbox', 'model',
     'modelProvider', 'permission_mode', 'source', 'host_prompts'})
 _WORKER_TERMINAL = frozenset({'completed', 'failed', 'cancelled'})
+_PROVIDERS = ('codex', 'claude')
+_PROVIDER_CACHE_SECONDS = 15
+_CLAUDE_PROFILE_OPTIONS = {
+    MANAGED_DEEPSEEK_PROFILE: ('deepseek_profile', 'deepseek-flash', 'Claude + DeepSeek managed'),
+    MANAGED_GLM_CODING_PROFILE: ('glm_coding_profile', 'glm-5.3-flash', 'Claude + GLM Coding Plan managed'),
+}
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -102,11 +113,14 @@ class _Conversation:
 
 
 class ManagedConversationService:
-    def __init__(self, hub, journals, *, credential_authorized, driver_factory=None, binaries=None):
+    def __init__(self, hub, journals, *, credential_authorized, driver_factory=None, binaries=None,
+                 deepseek_profile=None, glm_coding_profile=None):
         self.hub, self.journals, self.store = hub, journals, journals.store
         self.credential_authorized = credential_authorized
         self.driver_factory = driver_factory or self._driver
         self.binaries = dict(binaries or {})
+        self.deepseek_profile = deepseek_profile
+        self.glm_coding_profile = glm_coding_profile
         self._conversations = {}
         self._creation_locks = {}
         self._operations = set()
@@ -114,16 +128,24 @@ class ManagedConversationService:
         self._loop = asyncio.get_running_loop()
         self.events = ManagedEvents(hub, self._loop, self.store.host_installation_id, self._event_authorized)
         self._shutdown_task = None
+        self._provider_probe = None
+        self._provider_cache = None
+        self._workspace_epoch = secrets.token_hex(16)
 
     @staticmethod
-    def _driver(provider, cwd, binding, emit, can_send, *, binary=None):
+    def _driver(provider, cwd, binding, emit, can_send, *, binary=None, profile_config=None):
         if provider == 'claude':
             from .managed_claude import ClaudeManagedDriver
             cls = ClaudeManagedDriver
         else:
             from .managed_codex import CodexManagedDriver
             cls = CodexManagedDriver
-        return cls(cwd, binding, emit, can_send, binary=binary)
+        options = {}
+        if profile_config is not None:
+            if provider != 'claude':
+                raise JournalError('invalid_provider_profile')
+            options['profile_config'] = profile_config
+        return cls(cwd, binding, emit, can_send, binary=binary, **options)
 
     @staticmethod
     def _validate_text(value):
@@ -144,6 +166,8 @@ class ManagedConversationService:
         required = allowed - {'provider_turn_id'}
         if action == 'managed_status':
             required = required - {'nonce'}
+        if action in ('create_managed', 'create_managed_workspace'):
+            required = required - {'profile'}
         if not required <= set(params):
             raise JournalError()
         for key, value in params.items():
@@ -152,6 +176,12 @@ class ManagedConversationService:
             elif key == 'provider':
                 if not isinstance(value, str) or value not in {'claude', 'codex'}:
                     raise JournalError('invalid_provider')
+            elif key == 'profile':
+                if not isinstance(value, str) or value not in MANAGED_CLAUDE_PROFILES or params.get('provider') != 'claude':
+                    raise JournalError('invalid_provider_profile')
+            elif key == 'workspace_scope':
+                if not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value):
+                    raise JournalError()
             elif key == 'decision':
                 if not isinstance(value, str) or value not in {'allow_once', 'deny'}:
                     raise JournalError('invalid_permission')
@@ -162,7 +192,7 @@ class ManagedConversationService:
                            else 256 if key == 'permission_request_id' else 128)
 
     async def handle(self, action, params, *, owner_scope, owner_token, rooms=None, authorize=None,
-                     event_cursor=False):
+                     event_cursor=False, allow_profile=False, allow_workspace=False):
         """Bounded wire operation; cancellation joins accepted storage work.
 
         The short request fence may depend on a websocket. A controller's stable
@@ -181,7 +211,8 @@ class ManagedConversationService:
                 return False
 
         task = asyncio.create_task(self._handle(action, dict(params), owner_scope, owner_token,
-            None if rooms is None else tuple(rooms), request_authorized, event_cursor=event_cursor))
+            None if rooms is None else tuple(rooms), request_authorized, event_cursor=event_cursor,
+            allow_profile=allow_profile, allow_workspace=allow_workspace))
         self._operations.add(task)
         task.add_done_callback(self._operations.discard)
         try:
@@ -235,11 +266,21 @@ class ManagedConversationService:
                 raise JournalError('worker_requires_takeover')
 
     async def _handle(self, action, params, owner, token, rooms, authorize, *, event_cursor=False,
-                      worker_bot=False, worker_provider_text=None):
+                      worker_bot=False, worker_provider_text=None, allow_profile=False, allow_workspace=False):
         if not authorize():
             raise JournalError('not_authorized')
         if action == 'create_managed':
+            if 'profile' in params and allow_profile is not True:
+                raise JournalError('permission_denied')
             return await self._create(params, owner, token, rooms, authorize)
+        if action == 'managed_provider_status':
+            return await self.provider_readiness(params, owner, token, rooms, authorize, allow_profile=allow_profile)
+        if action in ('managed_workspace_status', 'create_managed_workspace'):
+            if allow_workspace is not True:
+                raise JournalError('permission_denied')
+            if action == 'managed_workspace_status':
+                return await self.workspace_readiness(params, owner, token, rooms, authorize)
+            return await self._create_workspace(params, owner, token, rooms, authorize)
         target = {key: params[key] for key in _TARGET}
         c = self._conversations.get(target['journal_id'])
         if c is None or (action == 'managed_status' and not self._current(c)):
@@ -451,7 +492,12 @@ class ManagedConversationService:
         self.hub._catalog()
         self._publish_worker(c)
 
-    async def _create(self, params, owner, token, rooms, authorize, *, worker_context=None):
+    async def _create(self, params, owner, token, rooms, authorize, *, worker_context=None, workspace_context=None):
+        profile = params.get('profile')
+        if profile is not None and worker_context is not None:
+            raise JournalError('invalid_provider_profile')
+        profile_receipt = {'profile': profile} if profile is not None else {}
+        explicit_context = worker_context or workspace_context
         ids = managed_creation_ids(self.store.host_installation_id, owner, params['nonce'])
         lock = self._creation_locks.setdefault(ids['journal_id'], asyncio.Lock())
         async with lock:
@@ -460,7 +506,10 @@ class ManagedConversationService:
             # A receipt is identified independently of the original anchor's
             # lifetime. Recover it before asking whether a new launch is legal.
             try:
-                prior = await joined_io(self.store.get_managed_creation, owner, ids['journal_id'], rooms=rooms)
+                # Workspace scope is checked against its current owned group
+                # and the entire stored request before exposing a receipt.
+                prior = await joined_io(self.store.get_managed_creation, owner, ids['journal_id'],
+                                        rooms=None if workspace_context is not None else rooms)
             except JournalError as error:
                 if error.code != 'not_found':
                     raise
@@ -473,7 +522,8 @@ class ManagedConversationService:
                 if (params['session_id'] != request['anchor_session_id']
                         or params['process_generation'] != request['anchor_process_generation']
                         or params['provider'] != request['provider']
-                        or worker_context is not None and request != worker_context[0]):
+                        or profile != request.get('profile')
+                        or explicit_context is not None and request != explicit_context[0]):
                     raise JournalError('creation_conflict')
                 c = self._conversations.get(ids['journal_id'])
                 live = self.hub.sessions.get(ids['session_id'])
@@ -483,15 +533,39 @@ class ManagedConversationService:
                         and not self._credential(owner, token, request['room'], live)):
                     raise JournalError('not_authorized')
                 return dict(target, interaction_mode='managed', provider=params['provider'],
-                    state=c.state if c and self._current(c) else 'ambiguous', cwd=request['cwd'], replayed=True)
-            if worker_context is None:
+                    state=c.state if c and self._current(c) else 'ambiguous', cwd=request['cwd'], replayed=True,
+                    **profile_receipt)
+            if workspace_context is not None:
+                request, group_id, _ = workspace_context
+                launch, launch_authorized = None, authorize
+            elif worker_context is None:
                 request, group_id, launch_authorized = self._native_creation(params, owner, token, rooms, authorize)
+                request.update(profile_receipt)
                 launch = None
             else:
                 request, group_id, launch, worker_sandbox = worker_context
                 launch_authorized = authorize
             room, cwd = request['room'], request['cwd']
             title = f"{params['provider']} managed" if launch is None else f"{params['provider']} Worker"
+            driver_options = {}
+            if profile is not None:
+                attribute, _, title = _CLAUDE_PROFILE_OPTIONS[profile]
+                config = getattr(self, attribute)
+                if config is None:
+                    raise JournalError('managed_profile_unavailable')
+            if profile is not None or workspace_context is not None:
+                readiness = await self._provider_readiness(launch_authorized, allow_profile=True, refresh=True)
+            if workspace_context is not None:
+                if params['process_generation'] != self._workspace_scope(owner, group_id, room, cwd, readiness):
+                    raise JournalError('preview_stale')
+                if not any(item['provider'] == params['provider'] and item['state'] == 'available'
+                           for item in readiness['providers']):
+                    raise JournalError('managed_provider_unavailable')
+            if profile is not None:
+                if (not any(item['profile'] == profile for item in readiness.get('profiles', []))
+                        or getattr(self, attribute) is not config):
+                    raise JournalError('managed_profile_unavailable')
+                driver_options['profile_config'] = config
             if self._closed or not launch_authorized():
                 raise JournalError('not_authorized')
             await joined_io(self.store.create, owner, room=room,
@@ -510,8 +584,8 @@ class ManagedConversationService:
                 process_generation=ids['process_generation'], journal_id=ids['journal_id'],
                 interaction_mode='managed', provider=params['provider'],
                 worker=launch.metadata if launch is not None else None)
-            # Credentials live only in this private closure, never in a durable
-            # control, process environment, event, catalog, or public snapshot.
+            # Owner credentials live only in this private closure, never in a
+            # durable control, process environment, event, catalog, or public snapshot.
             c = _Conversation(session, owner, room, binding,
                 lambda: self._credential(owner, token, room, session), worker=launch)
             session.pty = ManagedPty(lambda: self._schedule_close(c, 'closed'))
@@ -523,7 +597,7 @@ class ManagedConversationService:
                     raise JournalError('not_authorized')
                 c.driver = self.driver_factory(params['provider'], cwd, binding,
                     lambda event: self._event(c, event), lambda context: self._can_send(c, context),
-                    binary=self.binaries.get(params['provider']))
+                    binary=self.binaries.get(params['provider']), **driver_options)
                 self._conversations[ids['journal_id']] = c
                 self.hub.add_managed_session(session, group_id=group_id, title=title)
                 if launch is not None:
@@ -536,11 +610,16 @@ class ManagedConversationService:
                 self._conversations.pop(ids['journal_id'], None)
                 self.journals.end_session(session, outcome='read_error') if hasattr(self.journals, 'end_session') else None
                 raise
-            c.start_task = self._job(c, self._start(c, token))
+            startup_current = workspace_context[2] if workspace_context is not None else None
+            c.start_task = self._job(c, self._start(c, token, workspace_current=startup_current))
             return dict(target, interaction_mode='managed', provider=params['provider'],
-                state='starting', cwd=request['cwd'], replayed=False)
+                state='starting', cwd=request['cwd'], replayed=False, **profile_receipt)
 
     def _native_creation(self, params, owner, token, rooms, authorize):
+        request, group_id, current = self._native_anchor(params, owner, token, rooms, authorize)
+        return dict(request, provider=params['provider']), group_id, current
+
+    def _native_anchor(self, params, owner, token, rooms, authorize):
         anchor = self.hub.sessions.get(params['session_id'])
         window = self.hub.windows.get(anchor.window_id) if anchor else None
         group = self.hub.groups.get(window.group_id) if window else None
@@ -549,17 +628,119 @@ class ManagedConversationService:
             raise JournalError('not_authorized')
         room, cwd, group_id = group.channel, anchor.cwd, window.group_id
         request = dict(anchor_window_id=anchor.window_id, anchor_session_id=anchor.id,
-            anchor_process_generation=anchor.process_generation, provider=params['provider'], cwd=cwd, room=room)
+            anchor_process_generation=anchor.process_generation, cwd=cwd, room=room)
 
         def anchor_current():
-            return (authorize() and self.hub.sessions.get(anchor.id) is anchor
+            return (not self._closed and authorize() and self.hub.sessions.get(anchor.id) is anchor
                 and self.hub.windows.get(anchor.window_id) is window
                 and self.hub.groups.get(group_id) is group and window.group_id == group_id
-                and group.channel == room and anchor.cwd == cwd
+                and group.channel == room and anchor.cwd == cwd and anchor.interaction_mode == 'native'
                 and anchor.process_generation == params['process_generation']
                 and self._credential(owner, token, room, anchor))
 
         return request, group_id, anchor_current
+
+    async def provider_readiness(self, params, owner, token, rooms, authorize, *, allow_profile=False, refresh=False):
+        _, _, anchor_current = self._native_anchor(params, owner, token, rooms, authorize)
+        return await self._provider_readiness(anchor_current, allow_profile=allow_profile, refresh=refresh)
+
+    def _workspace(self, group_id, token, rooms):
+        group = self.hub.groups.get(group_id)
+        if group is None or group.owner != token or rooms is not None and group.channel not in rooms:
+            raise JournalError('not_authorized')
+        room = group.channel
+        cwd = pty.default_cwd()
+
+        def workspace_current():
+            return (not self._closed and self.hub.groups.get(group_id) is group and group.owner == token
+                    and group.channel == room and pty.default_cwd() == cwd)
+
+        return room, cwd, workspace_current
+
+    def _workspace_scope(self, owner, group_id, room, cwd, readiness):
+        return hashlib.sha256(canonical_json([
+            'managed-workspace-1', self._workspace_epoch, self.store.host_installation_id,
+            owner, group_id, room, cwd, readiness,
+        ])).hexdigest()
+
+    async def workspace_readiness(self, params, owner, token, rooms, authorize):
+        group_id = params['group']
+        room, cwd, workspace_current = self._workspace(group_id, token, rooms)
+        readiness = await self._provider_readiness(lambda: authorize() and workspace_current(), allow_profile=True)
+        return dict(group=group_id, cwd=cwd,
+                    workspace_scope=self._workspace_scope(owner, group_id, room, cwd, readiness), **readiness)
+
+    async def _create_workspace(self, params, owner, token, rooms, authorize):
+        group_id = params['group']
+        room, cwd, workspace_current = self._workspace(group_id, token, rooms)
+        scope = params['workspace_scope']
+        nonce = 'workspace-create-' + hashlib.sha256(params['nonce'].encode()).hexdigest()[:47]
+        provider = params['provider']
+        profile = {'profile': params['profile']} if 'profile' in params else {}
+        # These are durable context selectors, not references to Hub sessions.
+        workspace = 'workspace-context-' + hashlib.sha256(group_id.encode()).hexdigest()
+        request = dict(anchor_window_id=workspace, anchor_session_id=group_id, anchor_process_generation=scope,
+                       cwd=cwd, room=room, provider=provider, **profile)
+        create = dict(session_id=group_id, process_generation=scope, provider=provider, nonce=nonce, **profile)
+        return await self._create(create, owner, token, rooms, lambda: authorize() and workspace_current(),
+                                  workspace_context=(request, group_id, workspace_current))
+
+    async def _provider_readiness(self, current, *, allow_profile=False, refresh=False):
+        if not current():
+            raise JournalError('not_authorized')
+        binaries = tuple(self.binaries.get(provider) for provider in _PROVIDERS)
+        cached = self._provider_cache
+        if not refresh and cached is not None and cached[0] == binaries and self._loop.time() < cached[1]:
+            states = cached[2]
+        else:
+            # Authorization is checked per requester. The probes themselves
+            # describe host-local executables and can be shared by all viewers.
+            if self._provider_probe is None:
+                self._provider_probe = asyncio.create_task(self._collect_provider_readiness(binaries))
+            probed, states = await asyncio.shield(self._provider_probe)
+            if probed != binaries or binaries != tuple(self.binaries.get(provider) for provider in _PROVIDERS):
+                states = [dict(provider=provider, state='unavailable') for provider in _PROVIDERS]
+        if not current():
+            raise JournalError('not_authorized')
+        result = {'providers': [dict(state) for state in states]}
+        if allow_profile is True and any(
+                item['provider'] == 'claude' and item['state'] == 'available' and item.get('version') == '2.1.310'
+                for item in states):
+            profiles = [dict(profile=name, provider='claude', model=model, state='available', version='2.1.310')
+                        for name, (attribute, model, _) in _CLAUDE_PROFILE_OPTIONS.items()
+                        if getattr(self, attribute) is not None]
+            if profiles:
+                result['profiles'] = profiles
+        return result
+
+    async def _collect_provider_readiness(self, binaries):
+        try:
+            states = await asyncio.gather(*(self._probe_provider(provider, binary)
+                                            for provider, binary in zip(_PROVIDERS, binaries)))
+            if all(state['state'] != 'unavailable' for state in states):
+                self._provider_cache = (binaries, self._loop.time() + _PROVIDER_CACHE_SECONDS, states)
+            else:
+                self._provider_cache = None
+            return binaries, states
+        finally:
+            self._provider_probe = None
+
+    @staticmethod
+    async def _probe_provider(provider, configured):
+        if provider == 'codex':
+            from .managed_codex import DESKTOP_VERSIONS as versions
+        else:
+            from .managed_claude import VERSION as versions
+        try:
+            binary = await asyncio.to_thread(resolve_native_binary, provider, configured)
+            version = await verify_version(binary, versions)
+            return dict(provider=provider, state='available', version=version)
+        except ManagedProcessError as error:
+            state = {'managed_native_executable_required': 'missing',
+                     'managed_version_unsupported': 'unsupported'}.get(error.reason, 'unavailable')
+            return dict(provider=provider, state=state)
+        except (OSError, ValueError):
+            return dict(provider=provider, state='unavailable')
 
     async def _store(self, c, method, **kwargs):
         return await joined_io(getattr(self.store, method), c.owner, c.session.journal_id,
@@ -754,8 +935,10 @@ class ManagedConversationService:
         task.add_done_callback(finished)
         return task
 
-    async def _start(self, c, token):
+    async def _start(self, c, token, *, workspace_current=None):
         try:
+            if workspace_current is not None and (not workspace_current() or not c.authorized()):
+                raise JournalError('not_authorized')
             await c.driver.start()
             worker = c.worker
             if worker is not None:

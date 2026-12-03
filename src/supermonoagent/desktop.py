@@ -219,6 +219,8 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--renderer", choices=["auto", "dom", "webgl"], default="auto")
     parser.add_argument("--update-feed", default=None, help="Independent HTTPS signed UI update manifest")
     parser.add_argument("--ui-update-dir", default=None, help="Verified UI snapshots and rollback state")
+    parser.add_argument("--cockpit-profile", type=Path, help="Private configuration for a local combined workspace")
+    parser.add_argument("--cockpit-background", action="store_true", help="Start only the services in the private cockpit profile")
     parser.add_argument("--no-start", action="store_true", help="Require an already running daemon")
     parser.add_argument("--print-url", action="store_true", help="Print the connection URL without opening a window (may include local token)")
     parser.add_argument("--smoke-test", action="store_true", help="Load and close a hidden WebView2 window to validate the desktop runtime")
@@ -263,11 +265,55 @@ def connection_url(args: argparse.Namespace, *, browser: bool = False) -> str:
                     token=token, browser=browser, workspace=args.workspace)
 
 
+def _drain_smoke_bridge(window, timeout=12):
+    # A resolved API callback has already reached WebView2. Stop new test-page
+    # calls at that same JavaScript boundary before disposing the hidden window.
+    script = """(() => {
+        const bridge = window.pywebview;
+        const callbacks = bridge?._returnValuesCallbacks;
+        if (!callbacks || typeof bridge._jsApiCallback !== 'function') return true;
+        if (Object.values(callbacks).some(pending => Object.keys(pending).length)) return false;
+        const dispatch = bridge._jsApiCallback;
+        bridge._jsApiCallback = function (name, ...args) {
+            if (!Object.prototype.hasOwnProperty.call(callbacks, name))
+                return dispatch.call(this, name, ...args);
+        };
+        return true;
+    })()"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if window.run_js(script) in (True, "true"):
+            return
+        time.sleep(.05)
+    raise TimeoutError("Native bridge calls did not finish")
+
+
 def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
     parser = argument_parser()
     args = parser.parse_args(argv)
+    if args.cockpit_background:
+        if args.cockpit_profile is None:
+            parser.error("--cockpit-background requires --cockpit-profile")
+        if args.url is not None or args.print_url or args.smoke_test:
+            parser.error("--cockpit-background cannot be combined with --url, --print-url or --smoke-test")
+    if args.cockpit_profile is not None and (args.url or args.legacy or browser or args.host != HOST):
+        parser.error("--cockpit-profile requires the native IPv4 loopback workspace")
     try:
+        cockpit = None
+        if args.cockpit_profile is not None:
+            from .desktop_cockpit import load_profile
+            cockpit = load_profile(args.cockpit_profile, primary_port=args.port)
+            if args.cockpit_background:
+                cockpit.start(start_missing=not args.no_start)
+                return
         url = connection_url(args, browser=browser)
+        if cockpit is not None:
+            cockpit.start(start_missing=not args.no_start)
+            os.environ["SUPERMONO_DESKTOP_LOCAL_WORKSPACES_FILE"] = str(cockpit.workspace_routes_file)
+            os.environ["SUPERMONO_COCKPIT_LOCAL_STATE"] = str(cockpit.collector_state)
+            os.environ["SUPERMONO_COCKPIT_PORT"] = str(cockpit.collector_port)
+            if args.ui_update_dir is None:
+                args.ui_update_dir = str(cockpit.ui_update_dir)
         file_backend = urlunsplit((urlsplit(url).scheme, urlsplit(url).netloc, '', '', ''))
         file_owner_token = dict(parse_qsl(urlsplit(url).fragment)).get('token', '')
         if not args.url:
@@ -277,6 +323,12 @@ def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
                 options["update_feed"] = args.update_feed
             if args.ui_update_dir is not None:
                 options["update_root"] = args.ui_update_dir
+            state_dir = args.state_dir or os.environ.get("SUPERMONO_STATE_DIR")
+            if state_dir:
+                options["owner_token_file"] = Path(state_dir) / "token"
+            workspace_registry = os.environ.get("SUPERMONO_DESKTOP_LOCAL_WORKSPACES_FILE")
+            if not browser and workspace_registry:
+                options["local_workspaces_file"] = Path(workspace_registry)
             url = local_page_url(url, **options)
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from None
@@ -304,9 +356,15 @@ def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
             pass
     if not args.url and urlsplit(url).path.rstrip("/") == "/workspace":
         parsed = urlsplit(url)
-        url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode({**dict(parse_qsl(parsed.query)), "native_window": secrets.token_hex(16)}), parsed.fragment))
-    window = webview.create_window("SuperMonoAgent Workspace", url, width=1440, height=900,
+        query = {**dict(parse_qsl(parsed.query)), "native_window": secrets.token_hex(16)}
+        if args.cockpit_profile is not None:
+            query["cockpit"] = "1"
+        url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
+    title = ("SuperMonoAgent Workspace · 驾驶舱" if not args.url and os.environ.get("SUPERMONO_COCKPIT_LOCAL_STATE")
+             else "SuperMonoAgent Workspace")
+    window = webview.create_window(title, url, width=1440, height=900,
                                    min_size=(800, 560), background_color="#12161f", **options)
+    clipboard = None
     if not args.url and urlsplit(url).path.rstrip("/") == "/workspace":
         from .desktop_assistant import DesktopAssistant
         from .desktop_files import DesktopFiles
@@ -340,12 +398,15 @@ def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
     recovery = NativeUpdateRecovery(window, url) if not args.url and urlsplit(url).path.rstrip("/") == "/workspace" else None
     if args.smoke_test:
         result = {}
+        hooks_finished = threading.Event()
+        # pywebview's loaded flag can be set before existing callbacks finish.
+        window.events.loaded += hooks_finished.set
 
         def verify() -> None:
             try:
                 if recovery:
                     recovery.start()
-                if not window.events.loaded.wait(25):
+                if not hooks_finished.wait(25):
                     raise TimeoutError("WebView2 did not load the page")
                 state = window.run_js("({ready:document.readyState,workspace:!!document.querySelector('#app'),composer:!!document.querySelector('#terminal-composer-open')})")
                 if isinstance(state, str):
@@ -353,16 +414,19 @@ def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
                 if not isinstance(state, dict):
                     raise ValueError("WebView2 did not return its native document state")
                 result.update(state)
+                _drain_smoke_bridge(window)
             except Exception as exc:
                 result["error"] = str(exc)
             finally:
                 if recovery:
                     recovery.stop()
+                if clipboard is not None and not clipboard.shutdown():
+                    result["error"] = "Clipboard monitor did not stop"
                 window.destroy()
 
         webview.start(verify, gui="edgechromium", icon=native_icon)
         print(json.dumps(result))
-        if result.get("ready") != "complete" or (not args.legacy and not result.get("workspace")):
+        if result.get("error") or result.get("ready") != "complete" or (not args.legacy and not result.get("workspace")):
             raise SystemExit("Hidden WebView2 smoke test failed")
     else:
         # Hidden console launchers can also hide the first native window.

@@ -6,6 +6,7 @@ import pytest
 from websockets.asyncio.server import serve
 
 from test_client_integration import isolated_host
+from test_windows_agent_modes import select_visible_agent_mode
 
 EDGE=Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
 
@@ -91,7 +92,7 @@ async def check_alternate(playwright,agent):
                     await page.goto(f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/workspace?direct=1&renderer=dom#token={daemon.token}')
                     await page.wait_for_function('window.smaWorkspace?.connected&&smaWorkspace.activePane?.ready')
                     await page.evaluate('id=>smaWorkspace.openHostSession("local",id)',session.id)
-                    if agent=='cosmetic-codex':await page.locator('#agent-mode').select_option('codex')
+                    if agent=='cosmetic-codex':await select_visible_agent_mode(page, 'codex')
                     marker=b'\x1b]7501;app=codex;state=ready\x07' if agent=='codex' else b''
                     session.pty.inbox.put(marker+b'\x1b[?1049h\x1b[HALTERNATE_PAGING')
                     await page.wait_for_function('smaWorkspace.terminal.buffer.active.type==="alternate"&&!smaWorkspace.activePane.writing')

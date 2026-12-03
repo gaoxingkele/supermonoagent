@@ -11,7 +11,7 @@ from supermonoagent.protocol import pack_json, unpack_json
 from test_workspace_profile_rooms import fixture, run, server_barrier
 
 
-def install_journal(daemon, session, *, extra_events=None):
+def install_journal(daemon, session, *, extra_events=None, source_catalog=None):
     body = '中文 fixture 😀\n```python\nprint("owned fixture")\n```\n原样保留'
     data = body.encode()
     manifest = dict(journal_id='owned-journal', session_id=session.id, host_installation_id='owned-host',
@@ -42,8 +42,11 @@ def install_journal(daemon, session, *, extra_events=None):
             result = dict(content_id='owned-content', offset=offset, data_base64=base64.b64encode(data[offset:]).decode(),
                           total_bytes=len(data), sha256=event['content_sha256'], next_offset=None)
         elif action == 'list_sources':
-            result = {'sources': [{'source_ref': 'opaque-source', 'provider': 'codex',
-                                   'provider_session_id': 'exact-root-id', 'provider_version': 'fixture', 'supported': True}]}
+            result = source_catalog(params) if callable(source_catalog) else source_catalog
+            if result is None:
+                result = {'sources': [
+                    {'source_ref': 'opaque-source', 'provider': 'codex', 'provider_session_id': 'exact-root-id',
+                     'provider_version': 'fixture', 'supported': True}]}
         elif action == 'bind_source':
             result = {'bound': True}
         else:
@@ -60,6 +63,304 @@ def test_desktop_journal_reading_preserves_parser_and_never_quotes_into_pty():
 
 def test_journal_fold_baseline_waits_for_delayed_initial_resize_ack():
     run(lambda playwright: check_reading(playwright, delay_initial_ack=True))
+
+
+def test_codex_binding_versions_and_diagnostics_remain_display_only():
+    run(check_codex_binding_diagnostics)
+
+
+def test_source_picker_searches_the_explicit_project_and_ignores_an_older_result():
+    run(check_project_source_lookup)
+
+
+def test_recorded_creation_is_available_while_source_lookup_is_pending_or_unavailable():
+    run(check_recorded_creation_availability)
+
+
+@pytest.mark.parametrize('wrong_generation', [False, True], ids=['stalled-catalog', 'invalid-proof'])
+def test_binding_catalog_proves_its_socket_and_does_not_block_creation(wrong_generation):
+    run(lambda playwright: check_isolated_catalog(playwright, wrong_generation))
+
+
+async def check_isolated_catalog(playwright, wrong_generation):
+    from playwright.async_api import expect
+
+    async with fixture(playwright, per_host_state=True) as (browser, url, _, _, _, daemons, _, _, sessions):
+        host, expected = daemons[0], sessions[0][0]
+        manifest, _, _ = install_journal(host, expected)
+        manifest.update(window_id=expected.window_id, process_generation=expected.process_generation,
+                        host_installation_id=host.journals.store.host_installation_id)
+        journal = host._op
+        calls, hellos, observed, sockets = [], {}, set(), []
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        async def queue_probe(client, op, payload):
+            if op == 1:
+                hellos[client.key] = unpack_json(payload)
+            if op == 24:
+                ask = unpack_json(payload)
+                action = ask['action']
+                calls.append((client.key, action))
+                if action == 'status' and wrong_generation and client.key != calls[0][0]:
+                    response = {'request_id': ask['request_id'], 'ok': True,
+                                'result': {**manifest, 'process_generation': 'replacement-generation'}}
+                    return [pack_json(24, response)], None
+                if action == 'list_sources':
+                    blocked.set()
+                    await release.wait()
+                if action == 'managed_provider_status':
+                    result = {'providers': [
+                        {'provider': 'codex', 'state': 'available', 'version': '0.167.0'},
+                        {'provider': 'claude', 'state': 'available', 'version': '2.1.319'},
+                    ]}
+                    return [pack_json(24, {'request_id': ask['request_id'], 'ok': True, 'result': result})], None
+            return await journal(client, op, payload)
+
+        host._op = queue_probe
+        page = await browser.new_page(viewport={'width': 960, 'height': 760})
+
+        def watch(socket):
+            sockets.append(socket)
+            socket.on('close', lambda _: observed.add(socket))
+
+        page.on('websocket', watch)
+        try:
+            await page.goto(url)
+            await page.wait_for_function('smaWorkspace?.activePane?.ready')
+            await page.get_by_role('button', name='明确选择此终端的根对话源').click()
+            picker = page.get_by_role('dialog', name='绑定对话源')
+            if wrong_generation:
+                await expect(picker.get_by_role('status')).to_have_text('来源选择不可用；请升级主机或检查提供方支持。')
+                assert not blocked.is_set()
+            else:
+                await asyncio.wait_for(blocked.wait(), 5)
+                await expect(picker.get_by_role('status')).to_have_text('正在读取可选记录源…')
+            primary, catalog = calls[0][0], calls[1][0]
+            assert primary != catalog
+            assert calls[:2] == [(primary, 'status'), (catalog, 'status')]
+            assert 'token' not in hellos[catalog]
+            assert len(sockets) == 2 and sockets[0].url == sockets[1].url
+            await picker.get_by_role('button', name='新建可采集会话').click()
+            created = page.get_by_role('dialog', name='新建对话记录模式')
+            await expect(created.get_by_role('button',name='新建 codex 对话记录模式')).to_be_enabled(timeout=4000)
+            assert not release.is_set()
+            assert [(key, action) for key, action in calls if action == 'managed_provider_status'] == [
+                (primary, 'managed_provider_status')]
+            assert [(key, action) for key, action in calls if action == 'list_sources'] == (
+                [] if wrong_generation else [(catalog, 'list_sources')])
+            async with asyncio.timeout(3):
+                while sockets[1] not in observed:
+                    await asyncio.sleep(.025)
+            assert sockets[0] not in observed
+            assert all(not terminal.pty.written for group in sessions for terminal in group)
+        finally:
+            release.set()
+            await page.close()
+
+
+async def check_recorded_creation_availability(playwright):
+    from playwright.async_api import expect
+
+    async with fixture(playwright) as (browser, url, _, _, _, daemons, _, _, sessions):
+        _, requests, _ = install_journal(daemons[0], sessions[0][0])
+        journal = daemons[0]._op
+        requested = asyncio.Event()
+        catalog_delayed = True
+
+        async def withhold_catalog(client, op, payload):
+            if op == 24:
+                call = unpack_json(payload)
+                if call['action'] == 'list_sources':
+                    requests.append((call['action'], call['params']))
+                    requested.set()
+                    if catalog_delayed:
+                        return [], None
+                    error = {'request_id': call['request_id'], 'ok': False, 'error': 'source_catalog_unavailable'}
+                    return [pack_json(24, error)], None
+            return await journal(client, op, payload)
+
+        daemons[0]._op = withhold_catalog
+        page = await browser.new_page(viewport={'width': 850, 'height': 760})
+        await page.goto(url)
+        await page.wait_for_function('smaWorkspace?.activePane?.ready')
+        await page.evaluate('''() => {
+            smaWorkspace.activeHost.capabilities.conversation_journal=1;
+            smaWorkspace.activeHost.capabilities.managed_conversation=1;
+        }''')
+        picker = page.get_by_role('dialog', name='绑定对话源')
+        fallback = picker.get_by_role('button', name='新建可采集会话')
+        create = page.get_by_role('dialog', name='新建对话记录模式')
+        for message in ('正在读取可选记录源…', '来源选择不可用；请升级主机或检查提供方支持。'):
+            requested.clear()
+            await page.get_by_role('button', name='明确选择此终端的根对话源').click()
+            await asyncio.wait_for(requested.wait(), 5)
+            await expect(picker.get_by_role('status')).to_have_text(message)
+            await expect(fallback).to_be_enabled()
+            await fallback.click(timeout=5000)
+            await expect(create).to_be_visible()
+            await expect(create.get_by_text('创建独立窗口；保留当前 CLI。', exact=False)).to_be_visible()
+            await expect(picker).to_have_count(0)
+            await create.get_by_role('button', name='关闭新建对话记录模式').click()
+            catalog_delayed = False
+
+        assert set(action for action, _ in requests) <= {'status', 'list_sources', 'managed_provider_status'}
+        assert all(not session.pty.written for group in sessions for session in group)
+        await page.close()
+
+
+async def check_project_source_lookup(playwright):
+    from playwright.async_api import expect
+    project = 'C:/Fixture/Actual project'
+    other = 'C:/Fixture/Other project'
+    stale_ready = asyncio.Event()
+    stale_reply = []
+
+    def catalog(params):
+        query = params.get('provider_session_id')
+        if query == 'exact-a':
+            return {'sources': [dict(source_ref='exact-ref', provider_session_id=query,
+                                     provider_version='0.167.0', supported=True)]}
+        path = params.get('project_root')
+        if not path:
+            return {'sources': []}
+        suffix = 'current' if path == project else 'stale'
+        return {'sources': [dict(source_ref=suffix+'-ref', provider_session_id=suffix+'-root',
+                                 provider_version='0.167.0', supported=True)]}
+
+    async with fixture(playwright) as (browser, url, _, _, _, daemons, _, _, sessions):
+        manifest, requests, _ = install_journal(daemons[0], sessions[0][0], source_catalog=catalog)
+        manifest['source_project_lookup'] = 1
+        manifest['source_session_lookup'] = 1
+        journal = daemons[0]._op
+        async def delay_other(client, op, payload):
+            frames, close = await journal(client, op, payload)
+            if op == 24 and unpack_json(payload)['params'].get('project_root') == other:
+                stale_reply.append((client.queue, frames[0]))
+                stale_ready.set()
+                return [], close
+            return frames, close
+        daemons[0]._op = delay_other
+        page = await browser.new_page(viewport={'width': 850, 'height': 760})
+        await page.goto(url)
+        await page.wait_for_function('smaWorkspace?.activePane?.ready')
+        await page.evaluate('smaWorkspace.activeHost.capabilities.conversation_journal = 1')
+        await page.get_by_role('button', name='明确选择此终端的根对话源').click()
+        picker = page.get_by_role('dialog', name='绑定对话源')
+        await expect(picker.get_by_role('status')).to_have_text('没有可绑定来源。')
+        await picker.get_by_text('按项目目录查找', exact=True).click()
+        path_input = picker.get_by_label('主机上的项目绝对路径')
+        await path_input.fill(other)
+        await path_input.press('Enter')
+        await asyncio.wait_for(stale_ready.wait(), timeout=5)
+        await path_input.fill(project)
+        await picker.get_by_role('button', name='查找记录').click()
+        match = picker.get_by_text('current-root · 0.167.0', exact=True)
+        await expect(match).to_be_enabled()
+        queue, reply = stale_reply[0]
+        await queue.put(reply)
+        await server_barrier(page, 'local')
+        await expect(picker.get_by_text('stale-root · 0.167.0', exact=True)).to_have_count(0)
+        assert [params.get('project_root') for action, params in requests if action == 'list_sources'] == [
+            None, other, project]
+        assert not any(action == 'bind_source' for action, _ in requests)
+        await picker.get_by_text('按会话 ID 查找', exact=True).click()
+        exact = picker.get_by_label('提供方的根会话 ID')
+        await exact.fill('missing-id')
+        await exact.press('Enter')
+        await expect(picker.get_by_role('status')).to_have_text('没有找到这个根会话。')
+        await exact.fill('exact-a')
+        await picker.get_by_role('button', name='查找会话').click()
+        await expect(path_input).to_have_value('')
+        await expect(match).to_have_count(0)
+        await picker.get_by_text('exact-a · 0.167.0', exact=True).click()
+        await expect(picker.get_by_role('status')).to_contain_text('绑定已保存')
+        assert [params for action, params in requests if action == 'list_sources'][-2:] == [
+            dict(session_id=sessions[0][0].id, provider='codex', provider_session_id=value)
+            for value in ('missing-id','exact-a')]
+        assert [params for action, params in requests if action == 'bind_source'] == [
+            {'session_id': sessions[0][0].id, 'source_ref': 'exact-ref', 'terminal_generation': 'owned-process'}]
+        assert not any(session.pty.written for group in sessions for session in group)
+        await page.close()
+
+
+async def check_codex_binding_diagnostics(playwright):
+    from playwright.async_api import expect
+
+    async with fixture(playwright) as (browser, url, _endpoint, _trap, _messages, daemons, _ops, _windows, sessions):
+        catalog = {'sources': []}
+        _, requests, _ = install_journal(daemons[0], sessions[0][0], source_catalog=catalog)
+        page = await browser.new_page(viewport={'width': 1100, 'height': 760})
+        await page.goto(url)
+        await page.wait_for_function('smaWorkspace?.activePane?.ready')
+        await page.evaluate('''()=>{smaWorkspace.activeHost.capabilities.conversation_journal=1;
+                                    smaWorkspace.activeHost.capabilities.managed_conversation=1;}''')
+        await page.get_by_role('button', name='明确选择此终端的根对话源').click()
+        picker = page.get_by_role('dialog', name='绑定对话源')
+        provider = picker.get_by_role('combobox', name='对话提供方')
+        status = picker.get_by_role('status')
+        fallback = picker.get_by_role('button', name='新建可采集会话')
+        await expect(picker.get_by_text('按项目目录查找', exact=True)).to_have_count(0)
+        await expect(picker.get_by_text('按会话 ID 查找', exact=True)).to_have_count(0)
+        await expect(status).to_have_text('没有可绑定来源。')
+        await expect(fallback).to_be_visible()
+
+        catalog['diagnostics'] = {'root_records': 3, 'unavailable': 2, 'unverified': 1,
+                                  'path': 'C:/private-fixture/log.jsonl', 'session_id': 'private-fixture-id'}
+        await provider.select_option('claude')
+        await expect(status).to_have_text('没有可绑定来源。')
+        await provider.select_option('codex')
+        await expect(status).to_have_text('没有可绑定来源。 发现 3 条根会话记录，2 条日志缺失或无法读取，1 条日志未通过身份校验。')
+        await expect(fallback).to_be_visible()
+        assert 'private-fixture' not in await picker.inner_text()
+
+        catalog['diagnostics'] = {'root_records': 0, 'unavailable': 0, 'unverified': 0}
+        await provider.select_option('claude')
+        await provider.select_option('codex')
+        await expect(status).to_have_text('没有可绑定来源。')
+        await expect(fallback).to_be_visible()
+        assert set(action for action, _ in requests) <= {'status', 'list_sources'}
+
+        unsupported = {'source_ref': 'unsupported-ref', 'provider_session_id': 'unsupported-root',
+                       'provider_version': '0.0.1', 'supported': False}
+        catalog['sources'] = [unsupported]
+        catalog['diagnostics'] = {'root_records': 2, 'unavailable': 1, 'unverified': 0}
+        await provider.select_option('claude')
+        await provider.select_option('codex')
+        await expect(status).to_have_text('已找到记录源，当前记录器不支持这些 CLI 版本。 发现 2 条根会话记录，1 条日志缺失或无法读取。')
+        blocked = picker.get_by_text('unsupported-root · 0.0.1 · 版本不受支持', exact=True)
+        await expect(blocked).to_be_disabled()
+        await expect(fallback).to_be_visible()
+        await blocked.dispatch_event('click')
+        await server_barrier(page, 'local')
+        assert not any(action == 'bind_source' for action, _ in requests)
+
+        old_server = {'source_ref': 'legacy-ref', 'provider_session_id': 'legacy-root', 'provider_version': 'fixture'}
+        catalog['sources'] = [unsupported, old_server]
+        await provider.select_option('claude')
+        await provider.select_option('codex')
+        old = picker.get_by_text('legacy-root · fixture · 支持待验证', exact=True)
+        await expect(old).to_be_enabled()
+        await expect(fallback).to_be_visible()
+        await old.click()
+        await expect(status).to_contain_text('绑定已保存')
+
+        supported = {'source_ref': 'supported-ref', 'provider_session_id': 'supported-root',
+                     'provider_version': '0.167.0', 'supported': True}
+        catalog['sources'] = [unsupported, supported,
+                              {**supported, 'source_ref': 'second-ref', 'provider_session_id': 'second-root'}]
+        await provider.select_option('claude')
+        await provider.select_option('codex')
+        current = picker.get_by_text('supported-root · 0.167.0', exact=True)
+        await expect(current).to_be_enabled()
+        await expect(picker.get_by_text('second-root · 0.167.0', exact=True)).to_be_enabled()
+        await expect(fallback).to_be_visible()
+        await current.click()
+        await expect(status).to_contain_text('绑定已保存')
+        assert [params['source_ref'] for action, params in requests if action == 'bind_source'] == [
+            'legacy-ref', 'supported-ref']
+        assert not any(session.pty.written for group in sessions for session in group)
+        await picker.get_by_role('button', name='关闭来源选择').click()
+        await page.close()
 
 
 async def wait_for_settled_journal_grid(page):

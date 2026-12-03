@@ -141,7 +141,10 @@
     if(!draft?.submitter?.pending)return;if(draft.sendJob?.pasted){draft.uncertain=draft.sendJob.text;draft.message=message;}draft.submitter.cancel();draft.sendJob=null;
   }
   function bindActive({focus=false,modal=false}={}){
-    if(destroyed)return false;if(dialog.open&&!modal){if(focus)textarea.focus();return true;}remember();
+    if(destroyed)return false;
+    if(dialog.open&&!modal&&W.activePane){if(focus)textarea.focus();return true;}
+    remember();if(dialog.open&&!modal){dialog.close();dock.append(editor);}
+    openButton.disabled=!W.activePane?.host?.connected;
     try{const target=capture(),draft=draftFor(target);if(current?.draft!==draft)cancelNative(current?.draft);current={target,draft};openError='';heading.textContent='编辑 · '+target.machine+' / '+target.title;textarea.value=draft.text;textarea.disabled=false;wantedFocus=false;}
     catch(error){const old=current?.target,host=W.activePane?.host,same=!!old&&old.pane===W.activePane&&old.token===host?.config?.token&&old.relay===host?.config?.relay&&old.code===host?.config?.code&&old.authMode===host?.config?.authMode;
       if(!same){cancelNative(current?.draft);current=null;textarea.value='';textarea.disabled=true;}openError=String(error.message||'目标窗口不可用。');if(focus)wantedFocus=true;}
@@ -150,7 +153,7 @@
     return !!current;
   }
   function open(){
-    if(destroyed)return;const same=current?.draft,start=textarea.selectionStart,end=textarea.selectionEnd;bindActive({modal:true});
+    if(destroyed||!W.activePane)return;const same=current?.draft,start=textarea.selectionStart,end=textarea.selectionEnd;bindActive({modal:true});
     if(current)current.target.pane.localDraftRaw=false;dialog.append(editor);if(!dialog.open)dialog.showModal();render();textarea.focus();if(current?.draft===same)textarea.setSelectionRange(start,end);
   }
   function dismiss(){remember();dialog.close();dock.append(editor);bindActive({focus:true});}

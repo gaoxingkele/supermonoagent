@@ -30,6 +30,7 @@ _WORKER_TRANSITIONS = {
 }
 _WORKER_FIELDS = frozenset((*TARGET, 'status', 'warning', 'error', 'provider_request_sent', 'target'))
 _WORKER_LIST_OMIT = {'repo', 'base_commit', 'worktree_path', 'error'}
+_ASSISTANT_ANSWER_AGE = 86400
 
 
 class RuntimeStoreError(ValueError):
@@ -198,6 +199,125 @@ class RuntimeStore:
                 status IN ('queued','running','waiting_user') DESC, created_at DESC, work_item_id DESC LIMIT ?''',
                               (_text(owner, 512), _LIST_LIMIT))
             return [_project_work_item(row, full=False) for row in rows]
+
+    def start_analysis_storage(self):
+        # Additive schema, opened only by the opt-in coordinator.
+        with self._connection(write=True) as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS coordinator_requests (
+                owner TEXT NOT NULL, request_id TEXT NOT NULL,
+                revision INTEGER NOT NULL, status TEXT NOT NULL, epoch TEXT NOT NULL,
+                created_at REAL NOT NULL, finished_at REAL,
+                provider TEXT, model TEXT, assistant_answer TEXT, assistant_question TEXT,
+                PRIMARY KEY(owner, request_id))''')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(coordinator_requests)')}
+            if 'provider' not in columns:
+                db.execute('ALTER TABLE coordinator_requests ADD COLUMN provider TEXT')
+            if 'model' not in columns:
+                db.execute('ALTER TABLE coordinator_requests ADD COLUMN model TEXT')
+            if 'assistant_answer' not in columns:
+                db.execute('ALTER TABLE coordinator_requests ADD COLUMN assistant_answer TEXT')
+            if 'assistant_question' not in columns:
+                db.execute('ALTER TABLE coordinator_requests ADD COLUMN assistant_question TEXT')
+            self._prune_analysis(db, time.time())
+
+    @staticmethod
+    def _prune_analysis(db, now):
+        cutoff = now - 7 * 86400
+        db.execute('''UPDATE coordinator_requests SET assistant_answer=NULL, assistant_question=NULL
+            WHERE (assistant_answer IS NOT NULL OR assistant_question IS NOT NULL)
+            AND COALESCE(finished_at, created_at) < ?''', (now - _ASSISTANT_ANSWER_AGE,))
+        db.execute("""DELETE FROM intents WHERE action='coordinator' AND (owner, record_id) IN (
+            SELECT owner, request_id FROM coordinator_requests WHERE created_at < ?)""", (cutoff,))
+        db.execute('DELETE FROM coordinator_requests WHERE created_at < ?', (cutoff,))
+
+    def analysis_intent(self, owner, nonce, payload, request_id, epoch, *, profile, reuse=None, assistant_question=None):
+        now = time.time()
+        if assistant_question is not None:
+            assistant_question = _text(assistant_question, 4000, multiline=True)
+        with self._connection(write=True) as db:
+            self._prune_analysis(db, now)
+            previous, checksum = self._intent(db, owner, nonce, 'coordinator', payload)
+            if previous:
+                return previous
+            if db.execute("SELECT COUNT(*) FROM intents WHERE action='coordinator'").fetchone()[0] >= 2048:
+                raise RuntimeStoreError('analysis_limit')
+            if reuse is not None:
+                self._remember(db, owner, nonce, 'coordinator', checksum, reuse)
+                return reuse
+            db.execute('''INSERT INTO coordinator_requests
+                (owner, request_id, revision, status, epoch, created_at, provider, model, assistant_question)
+                VALUES (?,?,?,?,?,?,?,?,?)''',
+                       (owner, request_id, payload['revision'], 'queued', epoch, now,
+                        profile['provider'], profile['model'], assistant_question))
+            self._remember(db, owner, nonce, 'coordinator', checksum, request_id)
+            return None
+
+    def analysis_replay(self, owner, nonce, payload):
+        with self._connection() as db:
+            row = db.execute('''SELECT intent.action, request.created_at FROM intents AS intent
+                LEFT JOIN coordinator_requests AS request
+                ON request.owner=intent.owner AND request.request_id=intent.record_id
+                WHERE intent.owner=? AND intent.nonce=?''', (owner, nonce)).fetchone()
+            if row is None or (row['action'] == 'coordinator' and row['created_at'] is not None
+                               and row['created_at'] < time.time() - 7 * 86400):
+                return None
+            return self._intent(db, owner, nonce, 'coordinator', payload)[0]
+
+    def analysis_status(self, owner, request_id=None, *, recover_answer=False):
+        with self._connection() as db:
+            now = time.time()
+            query = 'SELECT request_id, revision, status, epoch, created_at, finished_at, provider, model'
+            args = ()
+            if recover_answer:
+                query += ', CASE WHEN finished_at>=? THEN assistant_answer END AS assistant_answer'
+                args += (now - _ASSISTANT_ANSWER_AGE,)
+            query += ' FROM coordinator_requests WHERE owner=? AND created_at>=?'
+            args += (owner, now - 7 * 86400)
+            if request_id is not None:
+                query += ' AND request_id=?'
+                args += (request_id,)
+            row = db.execute(query + ' ORDER BY created_at DESC LIMIT 1', args).fetchone()
+            return dict(row) if row else None
+
+    def analysis_for_nonce(self, owner, nonce):
+        with self._connection() as db:
+            row = db.execute('''SELECT request.request_id FROM coordinator_requests AS request
+                JOIN intents AS intent ON intent.owner=request.owner AND intent.record_id=request.request_id
+                WHERE request.owner=? AND intent.nonce=? AND intent.action='coordinator' AND request.created_at>=?''',
+                             (owner, nonce, time.time() - 7 * 86400)).fetchone()
+            return row['request_id'] if row else None
+
+    def finish_analysis(self, owner, request_id, status, finished_at, *, assistant_answer=None):
+        if assistant_answer is not None:
+            if status != 'ready':
+                raise RuntimeStoreError()
+            assistant_answer = _text(assistant_answer, 7200, multiline=True)
+        with self._connection(write=True) as db:
+            db.execute('''UPDATE coordinator_requests SET status=?, finished_at=?, assistant_answer=?,
+                assistant_question=CASE WHEN ? IS NULL THEN NULL ELSE assistant_question END
+                WHERE owner=? AND request_id=? AND status='queued' ''',
+                       (status, finished_at, assistant_answer, assistant_answer, owner, request_id))
+
+    def assistant_history(self, owner):
+        with self._connection() as db:
+            rows = db.execute('''SELECT request_id, assistant_question AS question, assistant_answer AS answer,
+                provider, model FROM coordinator_requests WHERE owner=? AND status='ready' AND finished_at>=?
+                AND assistant_question IS NOT NULL AND assistant_answer IS NOT NULL
+                ORDER BY finished_at DESC, request_id DESC LIMIT 32''', (owner, time.time() - _ASSISTANT_ANSWER_AGE))
+            window = []
+            size = 0
+            for row in rows:
+                turn = dict(row)
+                size += len(canonical_json(turn)) + 1
+                if size > 96 * 1024:
+                    break
+                window.append(turn)
+            return list(reversed(window))
+
+    def clear_assistant_history(self, owner):
+        with self._connection(write=True) as db:
+            db.execute('''UPDATE coordinator_requests SET assistant_question=NULL, assistant_answer=NULL
+                WHERE owner=? AND assistant_question IS NOT NULL''', (owner,))
 
     def list_workers(self, owner):
         with self._connection() as db:

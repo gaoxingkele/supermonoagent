@@ -121,6 +121,18 @@ class ManagedEvents:
         if track is not None and track.session is session:
             self._tracks.pop(session.id)
 
+    def committed_snapshot(self, session):
+        """Read the same committed revision exposed by the runtime event feed."""
+        track = self._tracks.get(session.id)
+        if track is None or track.session is not session or self._closed:
+            return None
+        self._commit(track)
+        if track.status is None:
+            return None
+        return {**self._identity, 'revision': track.revision,
+                'state': track.status['state'], 'provider': track.status['provider'],
+                'waiting_permission': bool(track.status['permissions'])}
+
     def _schedule(self):
         if self._scheduled is None and not self._closed:
             self._scheduled = self._loop.call_later(COALESCE_SECONDS, self._tick)

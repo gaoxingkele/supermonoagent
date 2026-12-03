@@ -84,13 +84,14 @@ def _spawn_options(cwd, env):
     return options
 
 
-async def verify_version(binary, expected, *, process_factory=None):
+async def verify_version(binary, expected, *, process_factory=None, cwd=None, env=None):
     """Bounded local --version probe of the same executable subsequently used."""
+    allowed = (expected,) if isinstance(expected, str) else expected
     values = []
     # Version output is text rather than JSON; use a separate bounded reader.
     def probe():
         process = (process_factory or subprocess.Popen)([str(binary), "--version"],
-            **_spawn_options(Path.cwd(), inherited_environment()))
+            **_spawn_options(Path.cwd() if cwd is None else cwd, inherited_environment() if env is None else env))
         close_job = None
         try:
             if os.name == "nt" and getattr(process, "_handle", None) is not None:
@@ -127,7 +128,7 @@ async def verify_version(binary, expected, *, process_factory=None):
                 raise ManagedProcessError("managed_version_unavailable")
             version_text = values[0].decode("utf-8", errors="strict").strip()
             match = re.fullmatch(r"(?:codex-cli\s+)?(\d+\.\d+\.\d+)(?:\s+\(Claude Code\))?", version_text)
-            if not match or match.group(1) != expected:
+            if not match or match.group(1) not in allowed:
                 raise ManagedProcessError("managed_version_unsupported")
             return match.group(1)
         finally:

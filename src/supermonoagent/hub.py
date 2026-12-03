@@ -90,6 +90,8 @@ class Client:
     managed_conversation: bool = False
     managed_events: bool = False
     bot_worker: bool = False
+    coordinator: bool = False
+    native_local: bool = False
     direct_webrtc: bool = False
     relay_room: str = ""
     managed_after: dict[str, int | None] = field(default_factory=dict)

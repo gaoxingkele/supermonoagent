@@ -1,12 +1,13 @@
 """Optional desktop-only assistant, isolated from terminal transport."""
 from pathlib import Path
 from socket import gethostname
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .mylib_assistant import SkillIndex
 from .assistant_preferences import AssistantPreferences, DEFAULT_LIBRARY_ROOT
 from .assistant_service import AssistantService
 from .mylib_local import LocalCatalog, LocalLibrary, readable_library_root
+from .desktop_connections import DesktopConnections
 
 
 class DesktopAssistant:
@@ -16,6 +17,7 @@ class DesktopAssistant:
         self._remote_client = remote_client
         self._closed = False
         self._preferences = AssistantPreferences(preferences_path or Path.home() / '.supermonoagent' / 'assistant-preferences.json')
+        self._workspace_connections = DesktopConnections(self._preferences.path.parent / 'workspace-connections')
         saved = self._preferences.get()
         self._library_root = saved['preferences']['library_root'] if saved['status'] == 'saved' else root
         self._index = SkillIndex(self._library_root)
@@ -32,13 +34,110 @@ class DesktopAssistant:
             self.set_assistant_api_key, self.assistant_chat, self.cancel_assistant_chat, self.read_assistant_skill,
             self.library_status, self.pull_library, self.commit_library_preview, self.commit_library,
             self.run_library_evolution, self.apply_library_evolution,
-            self.cockpit_library_search, self.cockpit_library_read)
+            self.cockpit_library_search, self.cockpit_library_read,
+            self.coordinator_agy_status, self.open_coordinator_agy,
+            self.direct_host_settings, self.direct_host_save,
+            self.cockpit_feed_snapshot, self.cockpit_feed_history, self.cockpit_feed_history_updates, self.cockpit_feed_ask, self.cockpit_feed_ask_status,
+            self.cockpit_feed_ask_history, self.cockpit_feed_ask_clear,
+            self.cockpit_feed_enroll_source, self.cockpit_feed_remove_source,
+            self.workspace_connections_load, self.workspace_connections_update,
+            self.cockpit_feed_inspect, self.cockpit_feed_read, self.cockpit_feed_suggest,
+            self.cockpit_feed_set_automatic)
         window.events.loaded += self._loaded
         window.events.closed += self._close
 
     def _allowed(self):
         current = urlsplit(self._window.get_current_url() or "")
         return not self._closed and (current.scheme, current.netloc) == (self._origin.scheme, self._origin.netloc) and current.path.rstrip("/") == "/workspace"
+
+    def _native_workspace_allowed(self):
+        if not self._allowed() or self._origin.hostname not in {'127.0.0.1', '::1', 'localhost'}:
+            return False
+        native = parse_qs(self._origin.query).get('native_window')
+        current = urlsplit(self._window.get_current_url() or '')
+        return bool(native) and parse_qs(current.query).get('native_window') == native
+
+    def coordinator_agy_status(self):
+        from .coordinator_agy import installed_cli
+        return {'available': self._native_workspace_allowed() and installed_cli() is not None}
+
+    def open_coordinator_agy(self):
+        from .coordinator_agy import installed_cli, launch_cli
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'agy_unavailable'}
+        return launch_cli(installed_cli())
+
+    def direct_host_settings(self):
+        from .desktop_direct_preferences import settings
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        result = settings()
+        return result if self._native_workspace_allowed() else {'ok': False, 'error': 'permission_denied'}
+
+    def direct_host_save(self, params):
+        from .desktop_direct_preferences import save
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        return save(params, allowed=self._native_workspace_allowed)
+
+    def _feed_request(self, action, params):
+        from .cockpit_feed_native import request
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        answer = request(action, params)
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        return answer
+
+    def cockpit_feed_snapshot(self):
+        return self._feed_request('cockpit_feed_list', {})
+
+    def cockpit_feed_history(self, params):
+        return self._feed_request('cockpit_feed_history', params)
+
+    def cockpit_feed_history_updates(self, params):
+        return self._feed_request('cockpit_feed_history_updates', params)
+
+    def cockpit_feed_ask(self, params):
+        return self._feed_request('cockpit_feed_ask', params)
+
+    def cockpit_feed_ask_status(self, params):
+        return self._feed_request('cockpit_feed_ask_status', params)
+
+    def cockpit_feed_ask_history(self):
+        return self._feed_request('cockpit_feed_ask_history', {})
+
+    def cockpit_feed_ask_clear(self):
+        return self._feed_request('cockpit_feed_ask_clear', {})
+
+    def cockpit_feed_enroll_source(self, params):
+        return self._feed_request('cockpit_feed_enroll_source', params)
+
+    def cockpit_feed_remove_source(self, params):
+        return self._feed_request('cockpit_feed_remove_source', params)
+
+    def workspace_connections_load(self):
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        result = self._workspace_connections.load()
+        return result if self._native_workspace_allowed() else {'ok': False, 'error': 'permission_denied'}
+
+    def workspace_connections_update(self, params):
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        return self._workspace_connections.update(params)
+
+    def cockpit_feed_inspect(self):
+        return self._feed_request('cockpit_feed_inspect', {})
+
+    def cockpit_feed_read(self, params):
+        return self._feed_request('cockpit_feed_read', params)
+
+    def cockpit_feed_suggest(self, params):
+        return self._feed_request('cockpit_feed_suggest', params)
+
+    def cockpit_feed_set_automatic(self, params):
+        return self._feed_request('cockpit_feed_set_automatic', params)
 
     def recommend_skills(self, context):
         if not self._allowed():

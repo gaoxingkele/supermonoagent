@@ -14,6 +14,7 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -249,6 +250,8 @@ def load_code(explicit: str | None = None) -> str:
 
 class Daemon:
     def __init__(self, token: str) -> None:
+        # Terminals and Worker Git commands inherit the daemon environment.
+        self._coordinator_key = os.environ.pop('SUPERMONO_COORDINATOR_GEMINI_KEY', None)
         self.token = token
         self.started_at = time.monotonic()
         self.log_state_dir = Path(STATE).resolve()
@@ -267,6 +270,8 @@ class Daemon:
         self.journals = None
         self.managed = None
         self.worker_service = None
+        self.coordinator = None
+        self.cockpit_feed = None
         self._journal_started = False
         self.hub.journal_factory = self._start_journals
         self.hub.load_desktop()
@@ -300,6 +305,18 @@ class Daemon:
                 try:
                     from .managed_conversation import ManagedConversationService
                     pinned = Path.home() / '.codex/packages/app-server-daemon/releases/0.167.0-x86_64-pc-windows-msvc/bin/codex.exe'
+                    from .managed_claude import load_deepseek_profile, load_glm_coding_profile
+                    profiles = {}
+                    for name, config, load in (
+                            ('deepseek_profile', 'SUPERMONO_MANAGED_DEEPSEEK_ENV_FILE', load_deepseek_profile),
+                            ('glm_coding_profile', 'SUPERMONO_MANAGED_GLM_CODING_ENV_FILE', load_glm_coding_profile)):
+                        profile_path = os.environ.get(config)
+                        if not profile_path:
+                            continue
+                        try:
+                            profiles[name] = load(profile_path)
+                        except Exception:
+                            LOGGER.warning('managed_profile_unavailable name=%s', name)
                     manager = self.journals
                     managed = None
                     def credential_current(*args):
@@ -308,7 +325,7 @@ class Daemon:
                             and self._managed_credential_authorized(*args))
                     managed = ManagedConversationService(self.hub, manager,
                         credential_authorized=credential_current,
-                        binaries={'codex': str(pinned)} if pinned.is_file() else {})
+                        binaries={'codex': str(pinned)} if pinned.is_file() else {}, **profiles)
                     self.managed = managed
                     self.hub.managed_service = self.journals.managed_sources = self.managed
                 except Exception:
@@ -327,9 +344,177 @@ class Daemon:
                             set_controller=self._set_worker_controller,
                             max_workers=int(os.environ.get('SUPERMONO_WORKER_LIMIT', '3')),
                             journal_store=self.journals.store)
+                        self._start_coordinator(runtime)
                     except Exception:
                         LOGGER.warning('worker_unavailable reason=initialization_failed')
+            self._start_cockpit_feed()
         return self.journals
+
+    def _start_cockpit_feed(self):
+        settings = os.environ.get('SUPERMONO_COCKPIT_SOURCES_FILE')
+        if not settings:
+            return
+        try:
+            from .cockpit_feed import CockpitFeed
+            from .coordinator_contract import digest
+            previous_settings = os.environ.get('SUPERMONO_COCKPIT_PREVIOUS_SOURCES_FILE') or None
+            feed = CockpitFeed(settings, self.log_state_dir / 'cockpit-feed', previous_settings=previous_settings)
+            token = self.token
+            feed.start(owner=digest(['cockpit-feed', token]), coordinator=self.coordinator,
+                       authorized=lambda: self.cockpit_feed is feed and self.token == token)
+            self.cockpit_feed = feed
+        except Exception:
+            LOGGER.warning('cockpit_feed_unavailable reason=initialization_failed')
+
+    async def _cockpit_feed_request(self, client, action, params):
+        from .assistant_provider import AnalysisError
+        from .coordinator_contract import digest
+        from .conversation_contract import JournalError
+        from .cockpit_feed_store import CockpitFeedError
+        from .runtime_store import RuntimeStoreError
+        feed = getattr(self, 'cockpit_feed', None)
+        token = client.token
+        if (feed is None or not getattr(client, 'native_local', False) or client.delegated
+                or client.token != self.token or not self.client_authorized(client)):
+            raise JournalError('permission_denied')
+        owner = digest(['cockpit-feed', client.token])
+
+        def owner_current():
+            return self.cockpit_feed is feed and token == self.token
+
+        def authorized():
+            return owner_current() and client.token == token and self.client_authorized(client)
+
+        try:
+            if action == 'cockpit_feed_list':
+                result = await feed.snapshot(owner, self.coordinator)
+            elif action == 'cockpit_feed_history':
+                if 'before' not in params:
+                    raise JournalError('invalid_input')
+                result = await feed.history(owner, params['before'], params.get('epoch'), unread=params.get('unread', False))
+            elif action == 'cockpit_feed_history_updates':
+                result = await feed.history_updates(owner, params.get('ids'), params.get('epoch'))
+            elif action == 'cockpit_feed_ask':
+                result = await feed.ask(owner, params, self.coordinator, authorized=authorized,
+                                        owner_current=owner_current, owner_token=token)
+            elif action == 'cockpit_feed_ask_status':
+                result = await feed.ask_status(owner, params.get('nonce'), self.coordinator, authorized=authorized)
+            elif action in {'cockpit_feed_ask_history', 'cockpit_feed_ask_clear'}:
+                result = await feed.ask_history(owner, self.coordinator, clear=action == 'cockpit_feed_ask_clear',
+                                                authorized=authorized)
+            elif action == 'cockpit_feed_enroll_source':
+                result = await feed.enroll_source(owner, params, authorized=authorized)
+            elif action == 'cockpit_feed_remove_source':
+                result = await feed.remove_source(owner, params.get('source_id'), authorized=authorized)
+            elif action == 'cockpit_feed_inspect':
+                result = await feed.inspect_recordings(owner)
+            elif action == 'cockpit_feed_read':
+                result = await feed.read(owner, params.get('id'))
+            elif action == 'cockpit_feed_set_automatic':
+                result = await feed.set_automatic(owner, params, self.coordinator, authorized=authorized)
+            else:
+                result = await feed.suggest(owner, params, self.coordinator, authorized=authorized)
+        except (AnalysisError, CockpitFeedError, RuntimeStoreError) as error:
+            raise JournalError(error.code) from None
+        if not authorized():
+            raise JournalError('permission_denied')
+        return result
+
+    def _managed_profile_allowed(self, client):
+        return (getattr(client, 'native_local', False) and not client.delegated
+                and client.token == self.token and self.client_authorized(client))
+
+    def _start_coordinator(self, runtime):
+        key, self._coordinator_key = self._coordinator_key, None
+        if os.environ.get('SUPERMONO_COORDINATOR') != '1':
+            return
+        try:
+            from .coordinator_service import CoordinatorService
+            from .coordinator_summary import ProjectSummary
+            from .coordinator_config import configured_providers
+            project = ProjectSummary(self.hub, self.managed.events, os.environ['SUPERMONO_COORDINATOR_PROJECT'])
+            stop = self.log_state_dir / 'coordinator.disabled'
+            disabled = threading.Event()
+            def enabled():
+                if stop.exists():
+                    disabled.set()
+                return not disabled.is_set()
+            if enabled():
+                provider, *alternatives = configured_providers(
+                    os.environ.get('SUPERMONO_COORDINATOR_ENV_FILE'),
+                    enabled=os.environ.get('SUPERMONO_COORDINATOR_PROVIDERS'), gemini_key=key,
+                    gemini_model=os.environ.get('SUPERMONO_COORDINATOR_MODEL'),
+                    allow_agy=bool(os.environ.get('SUPERMONO_COCKPIT_SOURCES_FILE')))
+                room = os.environ.get('SUPERMONO_COORDINATOR_ROOM')
+                group = (next((item for item in self.hub.groups.values()
+                               if item.owner == self.token and item.channel == room), None)
+                         if room else self.hub.ensure_owner(self.token))
+                if group is None:
+                    raise ValueError('unknown coordinator room')
+                self.coordinator_project = project
+                self.coordinator_group = group
+                self.coordinator_room = group.channel
+                self.coordinator = CoordinatorService(provider, runtime, enabled=enabled, alternatives=alternatives)
+        except Exception:
+            LOGGER.warning('coordinator_unavailable reason=initialization_failed')
+
+    def _coordinator_allowed(self, client):
+        service = getattr(self, 'coordinator', None)
+        if service is None or not service.profiles or not service.enabled() or not getattr(client, 'coordinator', False):
+            return False
+        group = self.coordinator_group
+        return (self.hub.groups.get(group.id) is group
+                and group.owner == client.token == self.token and not client.delegated
+                and group.channel == self.coordinator_room
+                and (not client.channel or client.channel == self.coordinator_room))
+
+    async def _coordinator_request(self, client, owner, action, params):
+        from .assistant_provider import AnalysisError
+        from .coordinator_contract import digest
+        from .conversation_contract import JournalError
+        from .runtime_store import RuntimeStoreError
+        if not self._coordinator_allowed(client) or not self.client_authorized(client):
+            raise JournalError('permission_denied')
+        service, project = self.coordinator, self.coordinator_project
+        token, channel = client.token, client.channel
+        group = self.coordinator_group
+        room = group.channel
+        scope = digest([owner, group.id, room, project.identity])
+
+        def current(session_id):
+            if (self.coordinator is not service or self.token != token or not self.allowed(token)
+                    or self.hub.groups.get(group.id) is not group or group.channel != room
+                    or group.owner != token):
+                raise AnalysisError('permission_denied')
+            return project.evidence(group, session_id)
+
+        try:
+            if action == 'coordinator_scope':
+                evidence = current(None)
+                return {'provider': service.profile, 'providers': service.profiles, 'project': project.root.name,
+                        'evidence_status': 'metadata', 'evidence': evidence,
+                        'revision': int(digest([service.epoch, evidence])[:12], 16)}
+            if action == 'coordinator_preview':
+                result = service.preview(params, current)
+            elif action == 'coordinator_submit':
+                result = await service.submit(scope, params, current)
+            elif action == 'coordinator_cancel':
+                result = await service.cancel(scope, params.get('request_id'), current=current)
+            else:
+                last_ready = params.get('last_ready', False)
+                if type(last_ready) is not bool or (
+                        sum(key in params for key in ('last_ready', 'request_id', 'nonce')) > 1):
+                    raise AnalysisError('invalid_input')
+                if any(key in params and params[key] is None for key in ('request_id', 'nonce')):
+                    raise AnalysisError('invalid_input')
+                result = await service.status(scope, params.get('request_id'), current=current,
+                                              last_ready=last_ready, nonce=params.get('nonce'))
+            if (not self.client_authorized(client) or not self._coordinator_allowed(client)
+                    or client.channel != channel or client.token != token):
+                raise JournalError('permission_denied')
+            return result
+        except (AnalysisError, RuntimeStoreError) as exc:
+            raise JournalError(exc.code) from None
 
     def _worker_target(self, worker):
         session = self.hub.sessions.get(worker.get('session_id'))
@@ -472,6 +657,10 @@ class Daemon:
             await asyncio.gather(*list(self._file_cleanup_tasks), return_exceptions=True)
         if self._sidecar_calls:
             await asyncio.gather(*list(self._sidecar_calls), return_exceptions=True)
+        if getattr(self, 'cockpit_feed', None) is not None:
+            await self.cockpit_feed.aclose()
+        if getattr(self, 'coordinator', None) is not None:
+            await self.coordinator.aclose()
         if getattr(self, 'worker_service', None) is not None:
             await self.worker_service.aclose()
         if getattr(self, 'managed', None) is not None:
@@ -561,13 +750,16 @@ class Daemon:
             request_id = correlation
             action, params = body.get('action'), body.get('params', {})
             fields = {'status': {'journal_id', 'session_id'}, 'list': {'cursor', 'limit'},
-                      'read_page': {'journal_id', 'cursor', 'limit', 'projection'},
+                      'read_page': {'journal_id', 'cursor', 'limit', 'projection', 'include_outcomes', 'bounded_scan'},
                       'read_content': {'journal_id', 'content_id', 'offset', 'limit'},
-                      'list_sources': {'session_id', 'provider'},
+                      'list_sources': {'session_id', 'provider', 'project_root', 'provider_session_id'},
                       'bind_source': {'session_id', 'source_ref', 'terminal_generation'}}
             target_fields = {'window_id', 'session_id', 'process_generation', 'journal_id'}
             managed_fields = {
-                'create_managed': {'session_id', 'process_generation', 'provider', 'nonce'},
+                'create_managed': {'session_id', 'process_generation', 'provider', 'nonce', 'profile'},
+                'managed_provider_status': {'session_id', 'process_generation'},
+                'managed_workspace_status': {'group'},
+                'create_managed_workspace': {'group', 'workspace_scope', 'provider', 'nonce', 'profile'},
                 'submit_managed': target_fields | {'nonce', 'text'},
                 'managed_status': target_fields | {'nonce'},
                 'submit_cockpit_feedback': target_fields | {'nonce', 'text', 'text_sha256', 'feedback', 'expires_at'},
@@ -589,6 +781,30 @@ class Daemon:
                 'bot_dialogue': {'work_item_id', 'cursor'},
             }
             fields.update(bot_fields)
+            coordinator_fields = {
+                'coordinator_scope': set(),
+                'coordinator_preview': {'kind', 'session_id', 'question', 'provider'},
+                'coordinator_submit': {'kind', 'session_id', 'question', 'revision', 'nonce', 'provider'},
+                'coordinator_status': {'request_id', 'last_ready', 'nonce'},
+                'coordinator_cancel': {'request_id'},
+            }
+            fields.update(coordinator_fields)
+            feed_fields = {
+                'cockpit_feed_list': set(),
+                'cockpit_feed_history': {'before', 'epoch', 'unread'},
+                'cockpit_feed_history_updates': {'ids', 'epoch'},
+                'cockpit_feed_ask': {'question', 'provider', 'approve', 'revision', 'nonce', 'history_question', 'message_ids'},
+                'cockpit_feed_ask_status': {'nonce'},
+                'cockpit_feed_ask_history': set(),
+                'cockpit_feed_ask_clear': set(),
+                'cockpit_feed_enroll_source': {'endpoint', 'room', 'token', 'installation'},
+                'cockpit_feed_remove_source': {'source_id'},
+                'cockpit_feed_inspect': set(),
+                'cockpit_feed_read': {'id'},
+                'cockpit_feed_suggest': {'id', 'provider', 'approve', 'revision', 'attempt'},
+                'cockpit_feed_set_automatic': {'enabled', 'provider', 'model', 'confirmed', 'sources'},
+            }
+            fields.update(feed_fields)
             if (set(body) - {'request_id', 'action', 'params'} or not isinstance(action, str)
                     or action not in fields or not isinstance(params, dict) or set(params) - fields[action]):
                 raise JournalError()
@@ -596,12 +812,23 @@ class Daemon:
                 raise JournalError('not_negotiated')
             if client.delegated:
                 raise JournalError('permission_denied')
+            if action == 'read_page' and 'include_outcomes' in params:
+                if type(params['include_outcomes']) is not bool or params.get('projection') != 'conversation':
+                    raise JournalError()
+                if params['include_outcomes'] and client.token != self.token:
+                    raise JournalError('permission_denied')
+            if action in feed_fields:
+                result = await self._cockpit_feed_request(client, action, params)
+                return [self._journal_frame(request_id, result=result)], None
             manager = self.journals
             if manager is None:
                 raise JournalError('unavailable')
             token, channel = client.token, client.channel
             owner = manager.owner_scope(token, default_token=self.token, accounts=self.accounts)
             rooms = {channel} if channel else None
+            if action in coordinator_fields:
+                result = await self._coordinator_request(client, owner, action, params)
+                return [self._journal_frame(request_id, result=result)], None
             if action in bot_fields:
                 if not self._worker_allowed(client) or not self.client_authorized(client):
                     raise JournalError('permission_denied')
@@ -619,9 +846,23 @@ class Daemon:
             if action in managed_fields:
                 if not getattr(client, 'managed_conversation', False):
                     raise JournalError('not_negotiated')
+                workspace_action = action in ('managed_workspace_status', 'create_managed_workspace')
+                if workspace_action and not self._managed_profile_allowed(client):
+                    raise JournalError('permission_denied')
+                workspace_group_id = params.get('group') if workspace_action else None
+                if workspace_action and not isinstance(workspace_group_id, str):
+                    raise JournalError()
+                workspace_group = self.hub.groups.get(workspace_group_id)
+                workspace_channel = workspace_group.channel if workspace_group is not None else None
                 managed = getattr(self, 'managed', None)
                 if managed is None:
                     raise JournalError('unavailable')
+                if action == 'managed_provider_status' and not callable(getattr(managed, 'provider_readiness', None)):
+                    raise JournalError('unavailable')
+                selected_profile = action == 'create_managed' and 'profile' in params
+                local_profile_scope = (selected_profile or action == 'managed_provider_status') and self._managed_profile_allowed(client)
+                if selected_profile and not local_profile_scope:
+                    raise JournalError('permission_denied')
                 assignment = None
                 expiry = params.get('expires_at')
                 if action in {'submit_cockpit_feedback', 'cockpit_feedback_status'}:
@@ -632,6 +873,11 @@ class Daemon:
                         and client.token == token and client.channel == channel
                         and self.journals is manager and self.managed is managed
                         and client.conversation_journal and client.managed_conversation
+                        and (not (selected_profile or workspace_action) or self._managed_profile_allowed(client))
+                        and (not workspace_action or self.hub.managed_service is managed
+                            and workspace_group is not None and workspace_group.owner == token
+                            and self.hub.groups.get(workspace_group_id) is workspace_group
+                            and workspace_group.channel == workspace_channel)
                         and manager.owner_scope(token, default_token=self.token, accounts=self.accounts) == owner
                         and (assignment is None or assignment_current(
                             self.log_state_dir / 'cockpit-feedback.json', manager.store.host_installation_id,
@@ -643,11 +889,15 @@ class Daemon:
                         raise JournalError('permission_denied')
                 result = await managed.handle(action, params, owner_scope=owner,
                     owner_token=token, rooms=rooms, authorize=managed_current,
-                    event_cursor=client.managed_events and assignment is None)
+                    event_cursor=client.managed_events and assignment is None,
+                    **({'allow_profile': True} if local_profile_scope else {}),
+                    **({'allow_workspace': True} if workspace_action else {}))
                 if not self.client_authorized(client):
                     return [], 4001
                 if not managed_current():
                     raise JournalError('permission_denied')
+                if action == 'managed_provider_status' and not self._managed_profile_allowed(client):
+                    result.pop('profiles', None)
                 if assignment is not None:
                     receipt = result.get('receipt') if action == 'managed_status' else result
                     observation = 'accepted' if receipt and receipt.get('state') == 'accepted' else 'absent'
@@ -772,6 +1022,7 @@ class Daemon:
                 return
         queue: asyncio.Queue = asyncio.Queue(QUEUE_FRAMES)
         client = self.hub.attach(queue, token=offered)
+        client.native_local = self._local_owner_peer(ws)
         LOGGER.info('client_connected clients=%d', len(self.hub.clients))
         sender = asyncio.create_task(self._send(ws, queue, client))
         self._direct_sockets[client.key] = (ws, sender)
@@ -993,6 +1244,8 @@ class Daemon:
             client.bot_worker = (client.managed_conversation
                 and type(body.get('bots')) is int and body['bots'] == 1
                 and type(body.get('workers')) is int and body['workers'] == 1)
+            client.coordinator = (client.managed_conversation
+                and type(body.get('coordinator')) is int and body['coordinator'] == 1)
             client.direct_webrtc = (body.get('multiplex') is True and type(body.get('direct_webrtc')) is int
                                     and body['direct_webrtc'] == 1 and self.direct_routes is not None
                                     and self.direct_routes.binding(client) is not None)
@@ -1358,6 +1611,9 @@ class Daemon:
     def _add_cockpit_identity(self, client, body):
         # OP2 and OP7 both carry complete, freshly negotiated capabilities.
         installation = getattr(getattr(self.journals, 'store', None), 'host_installation_id', None)
+        if (client.conversation_journal and not client.delegated and client.token == self.token
+                and self.journals is not None and self.client_authorized(client)):
+            body['capabilities'] = {**body['capabilities'], 'cockpit_turn_outcomes': 1, 'cockpit_bounded_scan': 1}
         if client.direct_webrtc and self.direct_routes is not None:
             direct = self.direct_routes.binding(client)
             if direct is not None:
@@ -1367,6 +1623,15 @@ class Daemon:
         if installation and self._worker_allowed(client):
             body['host_installation_id'] = installation
             body['capabilities'] = {**body['capabilities'], 'bots': 1, 'workers': 1}
+        if installation and self._coordinator_allowed(client):
+            body['host_installation_id'] = installation
+            body['capabilities'] = {**body['capabilities'], 'coordinator': 1}
+        if (client.conversation_journal and client.managed_conversation and not client.delegated
+                and body['capabilities'].get('managed_conversation')
+                and callable(getattr(self.managed, 'provider_readiness', None))):
+            body['capabilities'] = {**body['capabilities'], 'managed_provider_readiness': 1}
+            if self._managed_profile_allowed(client) and callable(getattr(self.managed, 'workspace_readiness', None)):
+                body['capabilities']['managed_workspace_create'] = 1
         if (installation and client.managed_events and self.managed is not None
                 and not client.delegated and body['capabilities'].get('managed_conversation')):
             body['host_installation_id'] = installation

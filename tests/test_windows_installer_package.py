@@ -58,9 +58,23 @@ def test_generic_catalog_covers_all_bytes_and_personal_profile_stays_private(tmp
         assert json.loads(defaults)=={'token':'private-default-fixture','relay':'wss://117.50.48.22/ws','room_mode':'computer-name'}
 
 
-@pytest.mark.parametrize('name',['token.txt','logs/daemon.log','accounts.json'])
+@pytest.mark.parametrize('name',['token.txt','logs/daemon.log','accounts.json','env.txt',
+    'credentials.env','.env.production','owner-key','cockpit-profile.json'])
 def test_runtime_local_state_is_rejected_before_publication(tmp_path,payload,name):
     runtime,templates=payload
     target=runtime/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text('private-fixture')
+    with pytest.raises(ValueError,match='Private configuration'):
+        package.build(runtime,tmp_path/'bad.zip',templates=templates)
+
+
+@pytest.mark.parametrize('configuration',[
+    {'version': 1, 'workspace_routes_file': 'routes', 'ui_update_dir': 'ui',
+     'collector': {'state_dir': 'personal-state'}, 'targets': []},
+    [{'id': 'workbench', 'port': 57765, 'name': 'Fixture', 'owner_token_file': 'identity'}],
+    [{'source_id': 'workbench', 'endpoint': 'ws://127.0.0.1:57765/ws', 'room': '', 'token_file': 'identity'}],
+])
+def test_renamed_local_cockpit_manifest_cannot_enter_public_payload(tmp_path,payload,configuration):
+    runtime,templates=payload
+    (runtime/'settings.json').write_text(json.dumps(configuration),encoding='utf-8')
     with pytest.raises(ValueError,match='Private configuration'):
         package.build(runtime,tmp_path/'bad.zip',templates=templates)

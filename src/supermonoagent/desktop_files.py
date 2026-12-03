@@ -6,12 +6,16 @@ from urllib.parse import urlsplit
 from .windows_clipboard import ClipboardFiles, has_clipboard_sources, read_clipboard_text, write_clipboard_text
 
 
+_CLOSED_CONFIG = {'enabled': False, 'ready': False, 'reason': 'window_closed'}
+
+
 class DesktopFiles:
     def __init__(self, window, url, *, file_config_provider=None):
         self._window, self._origin = window, urlsplit(url)
         self._files = ClipboardFiles()
         self._file_config_provider = file_config_provider
         self._closed = threading.Event()
+        self._page_loaded = threading.Event()
         self._thread = None
         self._page_generation = 0
         self._retire_thread = None
@@ -45,15 +49,30 @@ class DesktopFiles:
 
     def file_exchange_config(self):
         self._check()
+        # WebView2 can expose its native API before the first loaded callback.
+        # Capture a generation only once the trusted workspace is loaded.
+        self._page_loaded.wait(3)
+        if not self._check_in_flight_config():
+            return _CLOSED_CONFIG.copy()
+        if not self._page_loaded.is_set():
+            return {'enabled': False, 'ready': False, 'reason': 'connecting'}
         generation = self._page_generation
         from .file_companion_manager import public_config
         value = self._file_config_provider() if self._file_config_provider is not None else {
             'enabled': False, 'ready': False, 'reason': 'not_configured'}
         result = public_config(value)
-        self._check()
-        if generation != self._page_generation:
-            raise ValueError('File exchange page changed during configuration')
-        return result
+        return result if self._check_in_flight_config(generation) else _CLOSED_CONFIG.copy()
+
+    def _check_in_flight_config(self, generation=None):
+        """A window can close while a previously authorized request is waiting."""
+        try:
+            self._check()
+            if generation is not None and generation != self._page_generation:
+                raise ValueError('File exchange page changed during configuration')
+        except ValueError:
+            if not self._closed.is_set():
+                raise
+        return not self._closed.is_set()
 
     def clipboard_has_files(self):
         self._check()
@@ -93,9 +112,10 @@ class DesktopFiles:
         self._files.release(file_id)
 
     def _loaded(self, *_):
-        if not self._allowed():
+        if self._closed.is_set() or not self._allowed():
             return
         self._page_generation += 1
+        self._page_loaded.set()
         self._retire_sources()
         self._window.run_js(self._script)
         if self._thread is None:
@@ -118,9 +138,20 @@ class DesktopFiles:
             self._closed.wait(.2)
 
     def _close(self, *_):
+        if self._closed.is_set():
+            return
         self._closed.set()
+        self._page_loaded.set()
         self._page_generation += 1
         self._retire_sources()
+
+    def shutdown(self):
+        """Wait for this window's monitor before destroying it from the launcher thread."""
+        self._close()
+        if self._thread is not None:
+            self._thread.join(2)
+            return not self._thread.is_alive()
+        return True
 
     def _retire_sources(self):
         if self._retire_thread is None or not self._retire_thread.is_alive():

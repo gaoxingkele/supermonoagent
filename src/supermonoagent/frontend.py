@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import codecs
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 from html import escape
+from inspect import signature
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -26,6 +29,7 @@ from . import web
 from .defaults import default_update_feed
 from .security import request_allowed, tls_context, transport_options, FIRST_FRAME_S
 from .desktop import health, port_open
+from .frontend_endpoints import FrontendEndpointRegistry, dynamic_health, read_startup
 from .hub import TAB_THEMES
 from .protocol import ProtocolError, OP_HELLO, OP_GROUP, OP_SESSIONS, OP_INPUT_SESSION, OP_SUBSCRIBE, OP_PING, OP_PONG, pack, pack_json, unpack, unpack_json
 from .pty import ConptyInputFilter
@@ -38,6 +42,89 @@ UI_FILES = ("workspace.html", "workspace.js", "workspace.css", "terminal-client.
             "agent-modes/kimi.json", "agent-modes/pi-dev.json", "agent-modes/cursor-cli.json")
 STATIC_ROOT = Path(__file__).parent / "static"
 WORKSPACE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'"
+_LOCAL_WORKSPACES = "/__local-workspaces"
+_LOCAL_WORKSPACE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
+_LOCAL_WORKSPACE_FIELDS = {'id', 'name', 'port', 'owner_token_file'}
+_LOCAL_WORKSPACES_LIMIT = 8
+_NO_LOCAL_PROXY = {'proxy': None} if 'proxy' in signature(connect).parameters else {}
+_TOKEN_STATE_FIELDS = {'token', 'owner_token', 'default_token', 'default_relay_token',
+                       'default_relay_token_source', 'default_relay_token_error'}
+
+
+@dataclass(frozen=True)
+class _LocalWorkspace:
+    id: str
+    name: str
+    port: int
+    token_file: Path = field(repr=False)
+
+    @property
+    def backend(self):
+        return f'ws://127.0.0.1:{self.port}/ws'
+
+    @property
+    def path(self):
+        return f'{_LOCAL_WORKSPACES}/{self.id}/ws'
+
+    def public(self):
+        return {'id': self.id, 'name': self.name, 'backend': self.backend, 'path': self.path}
+
+
+class _LocalWorkspaceSocket(connect):
+    def process_redirect(self, exc):
+        return exc
+
+
+def _local_workspace_file(path):
+    from .conversation_sources import check_private_file
+    candidate = Path(path).absolute()
+    if candidate.drive.startswith('\\') or ':' in candidate.name:
+        raise ValueError('Invalid local workspace file')
+    return check_private_file(candidate).resolve(strict=True)
+
+
+def _load_local_workspaces(manifest, primary, primary_token):
+    if manifest is None:
+        return None, {}
+    from .conversation_contract import _unique
+    try:
+        manifest = _local_workspace_file(manifest)
+        with manifest.open('rb') as source:
+            raw = source.read(16385)
+        if len(raw) > 16384:
+            raise ValueError()
+        entries = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+        if not isinstance(entries, list) or len(entries) > _LOCAL_WORKSPACES_LIMIT:
+            raise ValueError()
+        ids, ports, credentials = set(), {urlsplit(primary).port or 80}, {Path(primary_token).resolve()}
+        routes = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.keys() != _LOCAL_WORKSPACE_FIELDS:
+                raise ValueError()
+            source_id, name, port = (entry[key] for key in ('id', 'name', 'port'))
+            token_file = entry['owner_token_file']
+            if (not isinstance(source_id, str) or not _LOCAL_WORKSPACE_ID.fullmatch(source_id)
+                    or source_id in ids
+                    or not isinstance(name, str) or not 0 < len(name.strip()) <= 64
+                    or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name)
+                    or len(name.encode('utf-8')) > 256
+                    or type(port) is not int or not 1 <= port <= 65535 or port in ports
+                    or not isinstance(token_file, str) or not token_file or len(token_file) > 4096
+                    or any(ord(char) < 32 or ord(char) == 127 for char in token_file)):
+                raise ValueError()
+            credential = _local_workspace_file(manifest.parent / token_file)
+            if credential in credentials or credential == manifest:
+                raise ValueError()
+            route = _LocalWorkspace(source_id, name.strip(), port, credential)
+            ids.add(source_id)
+            ports.add(port)
+            credentials.add(credential)
+            routes[route.path] = route
+        identity = json.dumps([str(manifest), [[route.id, route.name, route.port, str(route.token_file)]
+                                               for route in routes.values()]], separators=(',', ':'))
+        return hashlib.sha256(identity.encode()).hexdigest()[:16], routes
+    except (OSError, TypeError, ValueError, UnicodeError, RecursionError):
+        raise ValueError('Local workspace configuration is invalid or unavailable') from None
 
 
 def numeric_version(value):
@@ -101,18 +188,23 @@ def revision() -> str:
 class Frontend:
     def __init__(self, backend: str, theme_file: Path | None = None, *, update_root: Path | None = None,
                  update_feed: str | None = None, update_trust: dict | None = None,
-                 default_token_file: Path | None = None, owner_token_file: Path | None = None):
+                 default_token_file: Path | None = None, owner_token_file: Path | None = None,
+                 local_workspaces_file: Path | None = None):
         parsed = urlsplit(backend)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
             raise ValueError("The local frontend requires a loopback HTTP daemon URL")
         self.backend = backend.rstrip("/")
+        self.dynamic_endpoint = None
         self.version = revision()
         self.bundled_version = native_bundle_version()
         key = hashlib.sha256(self.backend.encode()).hexdigest()[:12]
         self.theme_file = theme_file or Path.home() / ".supermonoagent" / f"frontend-themes-{key}.json"
         self.default_token_file = default_token_file
         self.token_config_state = self.theme_file.parent
-        self.owner_token_file = owner_token_file or self.token_config_state / "token"
+        self.owner_token_file = (Path(owner_token_file) if owner_token_file is not None
+                                 else self.token_config_state / "token").resolve()
+        self.local_workspaces_id, self.local_workspaces = _load_local_workspaces(
+            local_workspaces_file, self.backend, self.owner_token_file)
         from .console_snapshot import FooterRecovery
         self.footer_recovery = FooterRecovery(self.theme_file.parent, self.backend)
         try:
@@ -170,6 +262,26 @@ class Frontend:
             scheme = "https" if connection.transport.get_extra_info("ssl_object") else "http"
             return request.headers.get("Origin") == scheme + "://" + authority
         except (ValueError, AttributeError, LookupError):
+            return False
+
+    @staticmethod
+    def _workspace_origin_allowed(connection, request, *, websocket=False):
+        """Secondary owner credentials require the exact IPv4 loopback origin."""
+        try:
+            peer, local = connection.remote_address, connection.local_address
+            if not peer or not local or peer[0] != '127.0.0.1' or local[0] != '127.0.0.1':
+                return False
+            scheme = 'https' if connection.transport.get_extra_info('ssl_object') else 'http'
+            authority = '127.0.0.1' if local[1] == (443 if scheme == 'https' else 80) else f'127.0.0.1:{local[1]}'
+            if request.headers.get('Host') != authority:
+                return False
+            origin = request.headers.get('Origin')
+            if origin is not None or websocket:
+                return origin == f'{scheme}://{authority}'
+            # Same-origin GET may omit Origin. Chromium's Fetch Metadata
+            # header is browser-controlled and identifies the caller's page.
+            return request.headers.get('Sec-Fetch-Site') == 'same-origin'
+        except (ValueError, AttributeError, TypeError, LookupError):
             return False
 
     def update_status(self):
@@ -369,6 +481,17 @@ class Frontend:
         if not request_allowed(connection, request, getattr(self, 'allowed_origins', ())):
             return web.text_response(connection, 403, 'Forbidden', 'text/plain')
         path = request.path.split("?", 1)[0]
+        if path == _LOCAL_WORKSPACES or path.startswith(_LOCAL_WORKSPACES + '/'):
+            catalog = path == _LOCAL_WORKSPACES
+            if path != request.path or not self._workspace_origin_allowed(connection, request, websocket=not catalog):
+                return self._response(connection, 403, 'Forbidden', 'text/plain')
+            if catalog:
+                body = json.dumps({'primary_backend': self.backend,
+                                   'workspaces': [route.public() for route in self.local_workspaces.values()]})
+                return self._response(connection, 200, body, 'application/json; charset=utf-8')
+            if path in self.local_workspaces:
+                return None
+            return self._response(connection, 404, 'Unknown local workspace', 'text/plain')
         if path == "/__updates/health":
             state = self.update_store.status()
             window_id = parse_qs(urlsplit(request.path).query).get("window", [""])[0]
@@ -410,7 +533,11 @@ class Frontend:
             except (OSError, ValueError):
                 return web.text_response(connection, 503, '{"ok":false}', "application/json")
             status = {"ok": bool(status.get("ok")), "role": "frontend", "backend": self.backend, "revision": self.version,
-                      "update_feed": self.update_feed, "update_root_id": hashlib.sha256(str(self.update_root.resolve()).encode()).hexdigest()[:16]}
+                      "update_feed": self.update_feed, "update_root_id": _path_id(self.update_root),
+                      "owner_token_file_id": _path_id(self.owner_token_file),
+                      "local_workspaces_id": self.local_workspaces_id}
+            if self.dynamic_endpoint is not None:
+                status.update(self.dynamic_endpoint)
             return web.text_response(connection, 200, json.dumps(status), "application/json")
         content = web.page_content(path)
         if content:
@@ -481,6 +608,13 @@ class Frontend:
         if client.request.path == "/__updates/ws":
             await self.update_handler(client)
             return
+        if client.request.path == _LOCAL_WORKSPACES or client.request.path.startswith(_LOCAL_WORKSPACES + '/'):
+            route = self.local_workspaces.get(client.request.path)
+            if route is None or not self._workspace_origin_allowed(client, client.request, websocket=True):
+                await client.close(code=4001, reason='Local workspace origin required')
+                return
+            await self._secondary_handler(client, route)
+            return
         parsed = urlsplit(self.backend)
         url = urlunsplit(('ws', parsed.netloc, '/ws', '', ''))
         try:
@@ -491,7 +625,7 @@ class Frontend:
                 account = json.loads(first)
                 if not isinstance(account, dict) or account.get('op') not in {'register', 'login', 'rotate'}:
                     raise ValueError('Invalid local account operation')
-                async with connect(url, max_size=1024 * 1024, compression=None) as upstream:
+                async with connect(url, max_size=1024 * 1024, compression=None, **_NO_LOCAL_PROXY) as upstream:
                     await upstream.send(first)
                     await client.send(await asyncio.wait_for(upstream.recv(), FIRST_FRAME_S))
                 await client.close()
@@ -512,7 +646,8 @@ class Frontend:
                 token = read_default_token(self.owner_token_file)
                 first = pack_json(OP_HELLO, {**body, 'token': token})
             headers = {'Authorization': 'Bearer ' + token} if token else {}
-            async with connect(url, additional_headers=headers, max_size=1024 * 1024, compression=None) as upstream:
+            async with connect(url, additional_headers=headers, max_size=1024 * 1024, compression=None,
+                               **_NO_LOCAL_PROXY) as upstream:
                 await upstream.send(first)
                 self.views[client] = None
                 input_filters = {}
@@ -655,7 +790,9 @@ class Frontend:
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-        except (ValueError, ProtocolError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
+            await client.close(code=1013, reason='Initial HELLO timed out; reconnect to retry')
+        except (ValueError, ProtocolError):
             await client.close(code=4001, reason='Authenticated first HELLO required')
         except ConnectionClosed as exc:
             code = exc.rcvd.code if exc.rcvd else 1011
@@ -665,6 +802,76 @@ class Frontend:
             await client.close(code=1011, reason="Local daemon connection ended; reconnect to resume")
         finally:
             self.views.pop(client, None)
+
+    async def _secondary_handler(self, client, route):
+        """Bridge a pinned secondary loopback daemon, without primary state or account handling."""
+        from .token_config import read_default_token
+
+        def hello(frame, token):
+            if not isinstance(frame, bytes) or len(frame) > 1024 * 1024:
+                raise ProtocolError('Binary workspace HELLO required')
+            opcode, payload = unpack(frame)
+            body = unpack_json(payload)
+            if (opcode != OP_HELLO or body.get('token', '') != ''
+                    or {'session', 'account', 'password'}.intersection(body)):
+                raise ProtocolError('Uncredentialed workspace HELLO required')
+            return pack_json(OP_HELLO, {**body, 'token': token})
+
+        try:
+            first = await asyncio.wait_for(client.recv(), FIRST_FRAME_S)
+            # Deny browser-supplied credentials before touching the private file
+            # or opening the upstream route.
+            hello(first, '')
+            token = await asyncio.to_thread(lambda: read_default_token(_local_workspace_file(route.token_file)))
+            if not token:
+                raise ValueError('Local workspace credential unavailable')
+            encoded_token = (token.encode('utf-8'), json.dumps(token)[1:-1].encode())
+            async with _LocalWorkspaceSocket(route.backend, max_size=1024 * 1024, compression=None,
+                                             **_NO_LOCAL_PROXY) as upstream:
+                await upstream.send(hello(first, token))
+
+                async def receive():
+                    async for message in upstream:
+                        if not isinstance(message, bytes):
+                            raise ProtocolError('Binary workspace protocol required')
+                        opcode, payload = unpack(message)
+                        if opcode in {2, OP_SESSIONS}:
+                            state = unpack_json(payload)
+                            state = {key: value for key, value in state.items() if key not in _TOKEN_STATE_FIELDS}
+                            if isinstance(state.get('service'), dict):
+                                state['service'] = {key: value for key, value in state['service'].items()
+                                                    if key not in _TOKEN_STATE_FIELDS}
+                            message = pack_json(opcode, state)
+                        if any(encoded in message for encoded in encoded_token):
+                            raise ProtocolError('Private workspace credential in response')
+                        await client.send(message)
+
+                async def transmit():
+                    async for message in client:
+                        if not isinstance(message, bytes):
+                            raise ProtocolError('Binary workspace protocol required')
+                        opcode, _ = unpack(message)
+                        await upstream.send(hello(message, token) if opcode == OP_HELLO else message)
+
+                tasks = (asyncio.create_task(receive()), asyncio.create_task(transmit()))
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.TimeoutError:
+            await client.close(code=1013, reason='Initial workspace HELLO timed out; reconnect to retry')
+        except (ValueError, ProtocolError):
+            await client.close(code=4001, reason='Local workspace authorization required')
+        except ConnectionClosed as exc:
+            code = exc.rcvd.code if exc.rcvd else 1011
+            await client.close(code=code if code in {1000, 1001, 4001, 1013} else 1011,
+                               reason='Local workspace connection ended')
+        except Exception:
+            await client.close(code=1011, reason='Local workspace connection ended')
 
     @staticmethod
     def _local_owner_connection(client):
@@ -681,7 +888,19 @@ class Frontend:
             return False
 
 
-def local_page_url(url: str, *, update_feed: str | None = None, update_root: str | None = None) -> str:
+def _path_id(path: Path) -> str:
+    return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+
+
+def _dynamic_runtime_id():
+    if not getattr(sys, 'frozen', False):
+        return None
+    with Path(sys.executable).open('rb') as executable:
+        return hashlib.file_digest(executable, 'sha256').hexdigest()
+
+
+def local_page_url(url: str, *, update_feed: str | None = None, update_root: str | None = None,
+                   owner_token_file: Path | None = None, local_workspaces_file: Path | None = None) -> str:
     """Reuse a matching local UI service; never replace an existing terminal daemon."""
     parsed = urlsplit(url)
     backend = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
@@ -689,6 +908,24 @@ def local_page_url(url: str, *, update_feed: str | None = None, update_root: str
     if parsed_backend.scheme != "http" or parsed_backend.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed_backend.username or parsed_backend.password:
         raise ValueError("The local frontend requires a loopback HTTP daemon URL")
     version = revision()
+    default_owner = Path.home() / ".supermonoagent" / "token"
+    owner_path = Path(owner_token_file) if owner_token_file is not None else default_owner
+    expected_owner = _path_id(owner_path)
+    expected_update = _path_id(Path(update_root)) if update_root is not None else None
+    expected_workspaces, _ = _load_local_workspaces(local_workspaces_file, backend, owner_path)
+
+    def ready_url(port):
+        return urlunsplit(("http", f"127.0.0.1:{port}", parsed.path,
+                           urlencode({**dict(parse_qsl(parsed.query)), "direct": "1"}), parsed.fragment))
+
+    def matches(info):
+        owner_id = info.get("owner_token_file_id")
+        return (info.get("role") == "frontend" and info.get("backend") == backend and info.get("revision") == version
+                and (owner_id == expected_owner or owner_id is None and owner_token_file is None)
+                and info.get("local_workspaces_id") == expected_workspaces
+                and (update_feed is None or info.get("update_feed") == update_feed)
+                and (expected_update is None or info.get("update_root_id") == expected_update))
+
     available = None
     for port in range(6771, 6789):
         if not port_open("127.0.0.1", port):
@@ -697,28 +934,69 @@ def local_page_url(url: str, *, update_feed: str | None = None, update_root: str
             continue
         try:
             info = health(f"http://127.0.0.1:{port}")
-            if (info.get("role") == "frontend" and info.get("backend") == backend and info.get("revision") == version
-                    and (update_feed is None or info.get("update_feed") == update_feed)
-                    and (update_root is None or info.get("update_root_id") == hashlib.sha256(str(Path(update_root).resolve()).encode()).hexdigest()[:16])):
-                return urlunsplit(("http", f"127.0.0.1:{port}", parsed.path, urlencode({**dict(parse_qsl(parsed.query)), "direct": "1"}), parsed.fragment))
+            if matches(info):
+                return ready_url(port)
         except (OSError, ValueError):
             continue
-    if available is None:
-        raise ValueError("No local UI port is available in 6771–6788")
     entry = ["frontend"] if getattr(sys, "frozen", False) else ["-m", "supermonoagent.frontend"]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    command = [sys.executable, *entry, "--backend", backend, "--port", str(available)]
-    if update_feed is not None:
-        command.extend(["--update-feed", update_feed])
-    if update_root is not None:
-        command.extend(["--ui-update-dir", update_root])
-    process = subprocess.Popen(command,
+
+    def command(port):
+        argv = [sys.executable, *entry, "--backend", backend, "--port", str(port)]
+        if update_feed is not None:
+            argv.extend(["--update-feed", update_feed])
+        if update_root is not None:
+            argv.extend(["--ui-update-dir", update_root])
+        if owner_token_file is not None:
+            argv.extend(["--owner-token-file", str(Path(owner_token_file).resolve())])
+        if local_workspaces_file is not None:
+            argv.extend(["--local-workspaces-file", str(Path(local_workspaces_file).absolute())])
+        return argv
+
+    endpoints = FrontendEndpointRegistry(default_owner.parent / 'frontend-endpoints')
+    if available is None or endpoints.path.exists():
+        effective_feed = update_feed if update_feed is not None else default_update_feed()
+        effective_root = expected_update or _path_id(default_owner.parent / 'ui-updates' / 'desktop' / 'native'
+                                                     / bundled_ui_fingerprint(bundled_ui_files()))
+        runtime_id = _dynamic_runtime_id()
+        scope = hashlib.sha256(json.dumps([backend, version, expected_owner, effective_root, effective_feed,
+                                          expected_workspaces, runtime_id], separators=(',', ':')).encode()).hexdigest()[:32]
+
+        def matches_endpoint(endpoint):
+            if endpoint is None:
+                return False
+            try:
+                status = dynamic_health(endpoint['port'])
+                return (matches(status) and status.get('owner_token_file_id') == expected_owner
+                        and status.get('update_root_id') == effective_root and status.get('update_feed') == effective_feed
+                        and status.get('runtime_id') == runtime_id
+                        and type(status.get('pid')) is int and type(status.get('port')) is int
+                        and all(status.get(key) == endpoint[key] for key in ('pid', 'port', 'instance')))
+            except (OSError, ValueError):
+                return False
+
+        with endpoints.locked():
+            saved = endpoints.load()
+            endpoint = saved.get(scope)
+            if matches_endpoint(endpoint):
+                return ready_url(endpoint['port'])
+            if available is None:
+                instance = secrets.token_hex(16)
+                process = subprocess.Popen([*command(0), '--readiness-id', instance], creationflags=flags,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                endpoint = read_startup(process, instance)
+                if matches_endpoint(endpoint):
+                    endpoints.save(saved, scope, endpoint)
+                    return ready_url(endpoint['port'])
+                raise ValueError("The local UI service did not start; existing terminal sessions are still running")
+
+    process = subprocess.Popen(command(available),
                                creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(75):
         if port_open("127.0.0.1", available):
             info = health(f"http://127.0.0.1:{available}")
-            if info.get("role") == "frontend" and info.get("backend") == backend and info.get("revision") == version:
-                return urlunsplit(("http", f"127.0.0.1:{available}", parsed.path, urlencode({**dict(parse_qsl(parsed.query)), "direct": "1"}), parsed.fragment))
+            if matches(info):
+                return ready_url(available)
         if process.poll() is not None:
             break
         time.sleep(0.1)
@@ -731,15 +1009,28 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--update-feed", default=None, help="Independent HTTPS signed UI update manifest")
     parser.add_argument("--ui-update-dir", default=None, help="Verified UI snapshots and rollback state")
+    parser.add_argument("--owner-token-file", type=Path, help="Local daemon state's private owner token file")
+    parser.add_argument("--local-workspaces-file", type=Path, help="Private registry of additional loopback workspaces")
+    parser.add_argument("--readiness-id", help=argparse.SUPPRESS)
     transport_options(parser)
     args = parser.parse_args()
-    frontend = Frontend(args.backend, update_root=Path(args.ui_update_dir) if args.ui_update_dir else None, update_feed=args.update_feed)
+    if args.readiness_id is not None and (args.port != 0 or not re.fullmatch(r'[a-f0-9]{32}', args.readiness_id)):
+        parser.error("Invalid dynamic frontend readiness request")
+    frontend = Frontend(args.backend, update_root=Path(args.ui_update_dir) if args.ui_update_dir else None,
+                        update_feed=args.update_feed, owner_token_file=args.owner_token_file,
+                        local_workspaces_file=args.local_workspaces_file)
     frontend.allowed_origins = args.allowed_origin
     context = tls_context(args.tls_cert, args.tls_key)
 
     async def run():
         try:
-            async with serve(frontend.handler, "127.0.0.1", args.port, process_request=frontend.serve_http, ssl=context, max_size=1024 * 1024):
+            async with serve(frontend.handler, "127.0.0.1", args.port, process_request=frontend.serve_http,
+                             ssl=context, max_size=1024 * 1024) as listener:
+                if args.readiness_id is not None:
+                    endpoint = {'pid': os.getpid(), 'port': listener.sockets[0].getsockname()[1],
+                                'instance': args.readiness_id}
+                    frontend.dynamic_endpoint = {**endpoint, 'runtime_id': _dynamic_runtime_id()}
+                    print(json.dumps(endpoint, separators=(',', ':')), flush=True)
                 await asyncio.Future()
         finally:
             await frontend.close_updates()

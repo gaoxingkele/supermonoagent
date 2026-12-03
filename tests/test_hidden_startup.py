@@ -18,8 +18,8 @@ def test_host_creation_does_not_cancel_no_window_flag():
     assert not flags & subprocess.DETACHED_PROCESS
 
 
-def test_frontend_creation_does_not_cancel_no_window_flag():
-    with patch.object(frontend.sys, 'platform', 'win32'), patch.object(frontend, 'port_open', side_effect=[False]*18+[True]), patch.object(frontend, 'revision', return_value='test'), patch.object(frontend, 'health', return_value={'role':'frontend','backend':'http://127.0.0.1:6769','revision':'test'}), patch.object(frontend.subprocess, 'Popen') as spawn:
+def test_frontend_creation_does_not_cancel_no_window_flag(tmp_path):
+    with patch.object(frontend.Path, 'home', return_value=tmp_path), patch.object(frontend.sys, 'platform', 'win32'), patch.object(frontend, 'port_open', side_effect=[False]*18+[True]), patch.object(frontend, 'revision', return_value='test'), patch.object(frontend, 'health', return_value={'role':'frontend','backend':'http://127.0.0.1:6769','revision':'test'}), patch.object(frontend.subprocess, 'Popen') as spawn:
         frontend.local_page_url('http://127.0.0.1:6769/workspace')
     flags = spawn.call_args.kwargs['creationflags']
     assert flags & subprocess.CREATE_NO_WINDOW

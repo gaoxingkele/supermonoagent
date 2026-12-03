@@ -40,11 +40,27 @@ dialog{max-height:calc(100dvh - 30px);overflow-y:auto}#relay-account-panel{min-w
 .pane-journal-layer{position:absolute;inset:0;z-index:6;min-width:0;min-height:0;overflow:hidden;background:#151b23}.pane-journal-layer>.conversation-viewer{height:100%;border-radius:0!important}.journal-reading .terminal-screen>.xterm{visibility:hidden}.journal-reading .pane-readonly-history{visibility:hidden}.journal-source-dialog{max-height:85dvh;overflow:auto}.journal-source-choices{display:flex;flex-direction:column;gap:8px;margin-top:12px;overflow-wrap:anywhere}.journal-source-choices button{white-space:normal;text-align:left;overflow-wrap:anywhere}.pane-header{overflow-x:auto}.pane-header>.pane-title{min-width:65px}main>footer{min-width:0;overflow-x:auto}main>footer>button{flex-shrink:0}.pane-header>button{white-space:nowrap;flex-shrink:0}
 .managed-controls{flex:none;max-height:40%;overflow:auto;padding:9px 12px;border-bottom:1px solid var(--border);background:#182029;overflow-wrap:anywhere}.managed-state{display:block;font-size:12px}.managed-policy,.managed-note{margin:5px 0;font-size:11px;white-space:pre-wrap}.managed-actions,.managed-create-actions{display:flex;gap:6px;flex-wrap:wrap}.managed-permission{padding:8px;margin-top:8px;border:1px solid #806337;border-radius:5px}.managed-permission pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--font-mono);max-height:120px;overflow:auto}.managed-permission p{font-size:10px}.managed-pane .terminal-screen{min-height:80px}.managed-create-dialog{max-height:85dvh;overflow:auto}.managed-create-dialog p{overflow-wrap:anywhere}
 .managed-state{position:sticky;top:0;z-index:1;background:#182029;padding-bottom:4px}
-/* Input and existing footer actions occupy one compact row. */
+/* Keep the desktop controls inline and wrap them when the terminal is narrow. */
 .workspace-toolbar #status{flex:0 1 40%;max-width:min(42vw,460px);padding:0 8px;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-main>footer{height:44px;gap:6px;padding:3px 0;align-items:center;overflow-x:auto}
+main{container:terminal-workspace/inline-size}
+main>footer,main>footer:has(>#terminal-composer-open){position:relative;z-index:8;height:44px;gap:6px;padding:3px 8px;align-items:center;overflow:visible;background:var(--sidebar,#191919)}
 main>footer :is(button,select){height:32px;min-height:32px;flex-shrink:0;white-space:nowrap}
-#terminal-composer-dock{flex:1 0 72%;max-width:100%;min-width:min(340px,100%);padding:0;border:0;background:transparent}
+#terminal-composer-dock{flex:1 1 auto;max-width:100%;min-width:0;padding:0;border:0;background:transparent}
+main>footer>.footer-spacer{flex:0 1 0}
+#terminal-tools{flex:none;display:flex;align-items:center;gap:5px}
+#terminal-tools-toggle{display:none}
+@container terminal-workspace (max-width:900px){
+  #app[data-desktop-shell] main>footer{height:auto;min-height:44px;flex-wrap:wrap;row-gap:4px}
+  #app[data-desktop-shell] #terminal-tools{flex:1 0 100%;flex-wrap:wrap;min-width:0}
+  #app[data-desktop-shell] #terminal-composer-dock{flex-basis:180px}
+  #app[data-desktop-shell] :is(#dimensions,#effective-renderer){display:inline}
+  #app:not([data-desktop-shell]) #terminal-tools-toggle{display:block;border-color:var(--border,#444)}
+  #app:not([data-desktop-shell]) #terminal-tools{display:none;position:absolute;bottom:calc(100% + 4px);right:8px;max-width:calc(100% - 16px);padding:6px;background:var(--sidebar,#191919);border:1px solid var(--border,#444);border-radius:7px;box-shadow:0 4px 16px #0008}
+  #app:not([data-desktop-shell]) #terminal-tools[data-open]{display:flex}
+}
+@media (max-width:600px){
+  #app:not([data-desktop-shell]) :is(#dimensions,#effective-renderer){display:none}
+}
 #terminal-composer-editor{min-width:0}
 #terminal-composer-dock #terminal-composer-editor{display:flex;align-items:center;gap:5px}
 .composer-input-row{display:flex;align-items:center;gap:5px;min-width:0;flex:1}
@@ -59,5 +75,9 @@ main>footer :is(button,select){height:32px;min-height:32px;flex-shrink:0;white-s
 #terminal-composer .composer-input-row>#terminal-composer-text{width:100%}
 #terminal-composer .composer-input-row>#terminal-composer-send{margin-top:5px}
 #terminal-composer #terminal-composer-target{font-size:11px;color:#aeb8c4;white-space:normal}
+.journal-source-project{margin-top:10px}
+.journal-source-project>summary{cursor:pointer}
+.journal-source-project>form{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;margin-top:8px}
+.journal-source-project label{grid-column:1/-1}
 @media(max-width:600px){.composer-input-row{gap:3px}.composer-input-row>button{padding:3px 5px}#terminal-composer-dock #terminal-composer-text{font-size:12px;padding-inline:5px}}
 .screen-history-active>.xterm{visibility:hidden}.screen-history-active>.pane-readonly-history{visibility:visible}.journal-reading .screen-history-active>.pane-readonly-history{visibility:hidden}

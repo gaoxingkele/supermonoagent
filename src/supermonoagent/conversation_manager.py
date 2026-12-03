@@ -15,7 +15,7 @@ import uuid
 
 from .conversation_capture import JournalCapture
 from .conversation_contract import JournalError, checked_id, normalize_destination
-from .conversation_sources import SourceRegistry, joined_io
+from .conversation_sources import SourceRegistry, checked_provider_session_id, joined_io
 from .conversation_store import JournalStore
 from .conversation_sync import MirrorClient, SourceCredentials
 
@@ -23,9 +23,9 @@ from .conversation_sync import MirrorClient, SourceCredentials
 _PARAMS = {
     'status': {'journal_id', 'session_id'},
     'list': {'cursor', 'limit'},
-    'read_page': {'journal_id', 'cursor', 'limit', 'projection'},
+    'read_page': {'journal_id', 'cursor', 'limit', 'projection', 'include_outcomes', 'bounded_scan'},
     'read_content': {'journal_id', 'content_id', 'offset', 'limit'},
-    'list_sources': {'session_id', 'provider'},
+    'list_sources': {'session_id', 'provider', 'project_root', 'provider_session_id'},
     'bind_source': {'session_id', 'source_ref', 'terminal_generation'},
 }
 
@@ -254,23 +254,48 @@ class ConversationManager:
             raise JournalError()
         if action == 'list':
             return self.store.list_journals(owner_scope, rooms=rooms, **params)
+        if action == 'read_page' and 'include_outcomes' in params:
+            if type(params['include_outcomes']) is not bool or params.get('projection') != 'conversation':
+                raise JournalError()
+            if params['include_outcomes'] and not allow_bind:
+                raise JournalError('owner_required')
         if action in {'list_sources', 'bind_source'}:
             if not allow_bind:
                 raise JournalError('owner_required')
             entry = self._entry(owner_scope, params.get('session_id'), rooms, active=True)
             if entry.get('managed') or getattr(entry['session'], 'interaction_mode', 'native') == 'managed':
                 raise JournalError('managed_source_owned')
+            generation = entry['session'].process_generation
+            selection = (owner_scope, entry['journal_id'], generation)
+            def current():
+                return self._current(entry) and entry['session'].process_generation == generation
             if action == 'list_sources':
                 provider = params.get('provider')
                 if provider == 'claude':
                     provider = 'claude-code'
-                result = self.sources.list_sources(provider, project_root=entry['session'].cwd)
-                if not self._current(entry):
+                project = entry['session'].cwd
+                if 'project_root' in params:
+                    project = params['project_root']
+                    if (not isinstance(project, str) or not 1 <= len(project) <= 1024
+                            or any(ord(char) < 32 for char in project) or not Path(project).is_absolute()):
+                        raise JournalError('invalid_project_root')
+                diagnostics = {}
+                options = {'diagnostics': diagnostics} if provider == 'codex' else {}
+                if 'provider_session_id' in params:
+                    if 'project_root' in params:
+                        raise JournalError('invalid_provider_session_id')
+                    options['provider_session_id'] = checked_provider_session_id(
+                        params['provider_session_id'], claude=provider == 'claude-code')
+                    project = None
+                result = []
+                if project or 'provider_session_id' in options:
+                    result = self.sources.list_sources(provider, project_root=project, selection=selection, **options)
+                if not current():
                     raise JournalError('terminal_ended')
-                return {'sources': result}
+                return {'sources': result, **({'diagnostics': diagnostics} if diagnostics else {})}
             return self.sources.bind(owner_scope, entry['journal_id'], params.get('source_ref'),
                 terminal_generation=params.get('terminal_generation'),
-                is_current=lambda: self._current(entry))
+                is_current=current, selection=selection)
         if action == 'status' and 'session_id' in params:
             if 'journal_id' in params:
                 raise JournalError()
@@ -280,6 +305,8 @@ class ConversationManager:
         manifest = self.store.status(owner_scope, journal_id, rooms=rooms)
         if action == 'status':
             manifest['source'] = self._source_status(journal_id)
+            manifest['source_project_lookup'] = 1
+            manifest['source_session_lookup'] = 1
             manifest['storage'] = dict(available=True, **self.capture.status(journal_id),
                 sync_error=self._sync_errors.get(journal_id) or self._config_error)
             return manifest

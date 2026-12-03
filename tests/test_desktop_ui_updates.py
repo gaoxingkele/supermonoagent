@@ -128,6 +128,8 @@ async def _check_legacy_entry(tmp_path,signer,playwright):
                         page=await browser.new_page()
                         await page.goto(origin+'/workspace?direct=1&renderer=dom#token='+daemon.token)
                         await wait_ui(page,"window.NativeUpdates&&document.querySelector('#check-updates').textContent==='检查更新'")
+                        await page.evaluate('() => NativeUpdates.checkHint()')
+                        assert not await page.locator('#native-updates-host').get_by_role('heading',name='界面更新').is_visible()
                         for width,height in [(1100,760),(390,844)]:
                             await page.set_viewport_size({'width':width,'height':height})
                             trigger=page.locator('#check-updates')
@@ -144,6 +146,20 @@ async def _check_legacy_entry(tmp_path,signer,playwright):
                             artifacts.mkdir(parents=True,exist_ok=True)
                             await page.screenshot(path=str(artifacts/f'legacy-entry-{width}.png'))
                             await page.locator('#native-updates-host').get_by_role('button',name='关闭更新菜单').click()
+                        await page.evaluate('''() => {
+                            const toast=document.querySelector('#native-updates-host').shadowRoot.querySelector('#toast');
+                            toast.textContent='Passive update notice';
+                            toast.hidden=false;
+                            const rect=toast.getBoundingClientRect(), button=document.createElement('button');
+                            Object.assign(button.style,{position:'fixed',left:rect.left+4+'px',top:rect.top+4+'px',
+                                zIndex:'2147483646'});
+                            button.id='under-update-toast';button.textContent='Underlying control';
+                            button.onclick=()=>button.dataset.clicked='true';
+                            document.body.append(button);
+                        }''')
+                        under_toast=page.locator('#under-update-toast')
+                        await under_toast.click(timeout=3000)
+                        assert await under_toast.get_attribute('data-clicked')=='true'
                     finally:
                         await browser.close()
 

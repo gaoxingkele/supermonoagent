@@ -1,6 +1,56 @@
 # Terminal workspace design
 
+## Desktop assistant conversation and footer — 2026-12-03
+
+The right pane switches between window activity and an assistant conversation. Show questions and answers in reading order and keep the question editor at the bottom of the pane. A model request previews the exact question and the bounded preceding conversation in the same window. Only the confirmed request is sent. Terminal input stays in the workspace footer.
+
+Place the question model selector above the assistant conversation and synchronize it with the model selected in group chat settings. Switching models clears an open request preview. Keep the independently launched local Antigravity CLI beside the selector when the native desktop bridge is available. Opening the CLI does not forward the question, conversation, or terminal context.
+
+When the local collector offers Antigravity in the question selector, keep it exclusive to explicit questions. Selecting it leaves the group chat suggestion model as selected. Its reply carries the local CLI identity and uses the same preview and confirmation as API models.
+
+An approved question keeps one pending receipt in the current browser session. Reload and reconnect check that receipt for the same owner. If the service has no receipt, the repeated request requires an explicit click and uses the original confirmation and nonce.
+
+Completed assistant questions can be recovered for 24 hours from the private local runtime store. The timeline restores bounded recent question and answer pairs for the same cockpit owner. Retain the approved question as displayed in the editor and the validated reply. Keep assembled preview context transient. A clear-history confirmation removes the owner’s retained conversation without changing the terminal group feed, and approvals in flight before clearing cannot restore the cleared question.
+
+Verified final replies offer an explicit reference action. Show up to three selected window labels beside the assistant editor with a remove button for each. Preview the exact bounded excerpts with the user's question before model submission. Selecting references keeps terminal input and read markers untouched. Clear the active selection when source authorization changes or the request completes.
+
+Use the existing gray-blue workspace palette. Keep attachment, history and conversation actions visible in the footer. At narrower workspace widths, the visible Terminal Tools control opens the remaining original terminal controls beside the editor. Keep one footer row and verify controls by their bounds and click targets at 1440, 1024 and 850 pixels.
+
+## Desktop terminal group chat — 2026-12-03
+
+The right pane is a chat timeline for people monitoring several terminals while they work. Readable reply bubbles, a short sender line with window and computer, day separators, and a short time make the conversation easy to scan. Use compact gray-blue terminal bubbles, indigo suggestion bubbles, and restrained sender initials in the workspace's own palette.
+
+Keep chronological order. Follow the bottom when it is already in view. Keep the visible message anchored when readers scroll back, and show a return-to-latest button with a count for new arrivals. Gray and green checks carry an explicit unread or read accessible label. Terminal state updates use a small timeline row. A suggestion shows its model and uses the existing copy-and-open action.
+
+If copying a suggestion fails, continue opening the exact terminal or authorized read-only record and show the copy outcome. The suggestion text remains selectable. A completion from an older click must leave the user's later window selection in place.
+
+The top of the timeline offers an explicit earlier-messages action while retained pages remain. Prepending a page preserves the first visible message and its offset. Changing source authorization clears the previously loaded history and invalidates pending page responses.
+
+The unread total covers the owner's authorized retained messages, including older pages. Clicking the total opens unread messages with their own history cursor. The reader can return to the complete timeline, and filtering or loading a page leaves read markers unchanged.
+
+An authenticated local workspace that supports recorded sessions offers 「新建可采集会话」 in its room menu, including when another workspace has open tabs. Keep the target workspace and launch directory visible through confirmation. A separately configured local workspace can take new recorded conversations while the existing backends continue serving their active terminals.
+
+Loaded history keeps the same per-owner read checks and suggestions across desktop views. Synchronize the visible history first and use bounded batches for the remaining loaded entries. When advice changes the height of an older bubble, keep the first readable message in place.
+
+The chat header exposes settings, including model selection, authorized sources and automatic suggestions. Keep those controls one click away from the timeline, and keep the terminal composer and footer outside the chat layout. Clicking a message opens the matching terminal and marks it read after navigation. Model requests retain preview and confirmation.
+
+The computer menu can add an already connected, manually authorized relay room to the local terminal group chat. Ask for confirmation before saving its local connection authorization. Keep a stop action in group chat settings while that computer is offline. Existing automatic-suggestion approval stays scoped to the previously selected sources until the user changes it.
+
+A click made while an already configured connection is starting waits briefly for the verified window catalog. Another user interaction cancels that pending navigation. Match the endpoint, room, window, session and generation before opening the terminal.
+
+Offer the recorded-session action in the source picker for a live native terminal when its host supports managed conversations. Keep the action available during catalog lookup, after an error, and alongside candidates. The separate confirmation shows the project and provider. Creation preserves the original terminal and its existing binding.
+
+For eligible owner workspaces, read the binding catalog through one disposable connection that rechecks the original host, journal and terminal generation. Record-mode readiness and explicit binding stay on the existing terminal connection. Closing the picker revokes its catalog view. Older authorization modes keep the existing request path.
+
+The workspace menu keeps Direct Settings visible for every connection. Show the current transport and whether the current computer offers a direct route. Keep the local Windows host preference separate from the active viewer route. Saving it applies on the next host start. A live switch still requires an explicit probe and confirmation.
+
+If the verified window has ended, the same message can open its conversation record from the configured host. Match the archive identity before displaying its text or marking the message read. Keep the current terminal in place and select the archive's computer in the sidebar. The archive viewer offers copying and conversation pagination, with terminal input and draft quoting unavailable.
+
+Use the workspace fonts, existing provider bridge, keyboard focus and existing low-motion behavior. Verify final replies, status items, settings, both receipt states, long lines, history scroll, action buttons and the terminal footer in the desktop view at 1440 and 1024 pixels. Terminal input stays in the workspace footer. Evidence comes from `src/supermonoagent/static/cockpit-feed.js` and `tests/test_cockpit_feed_browser.py`.
+
 ## Desktop directory/status correction — 2026-11-16
+
+Explicitly saved computers and relay profile definitions belong to the native desktop state directory. Restore them before connecting after a desktop restart, including when the local frontend uses a different port. Keep one-time credentials in the current window. Save remembered credentials with their exact route and transfer only previously remembered credentials during first-use migration.
 
 Live desktop0.2.77 still mounted optional projectsettings before the composer, reproducing leftoffset. Keep directorysettings in top titlebar, and move the separate legacycwd/status node into the tabtoolbar above terminal as well. Bottomfooter contains input/actions only; no directory/status element can consume its leftspace after late nativefeature initialization. Catalogcwd is labeled启动目录, not claimed as live shellcwd; fullstatus text remains in title andlive region. Projectlabels distinguish unset/missing/unavailable fromready savedpaths, retain explicitselection andneverautobind the userhome. Testlateboot, longpaths, two-window switching andboth renderers, withzeroPTYwrites. Currentdesktopactivation mustpreserve itsRAMdrafts; Android0.2.78 installation remains unchanged.
 

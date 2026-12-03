@@ -1,5 +1,7 @@
 """Synthetic installed-schema projections are classifiers, not runtime evidence."""
 import asyncio
+import json
+from pathlib import Path
 import subprocess
 import sys
 import uuid
@@ -42,7 +44,7 @@ class Transport:
     async def wait_closed(self): return await self.close()
 
 
-async def make_driver(monkeypatch, tmp_path):
+async def make_driver(monkeypatch, tmp_path, *, profile_config=None):
     events = []
     async def emit(event): events.append(event)
     async def version(*_, **__): return "2.1.310"
@@ -50,7 +52,8 @@ async def make_driver(monkeypatch, tmp_path):
     monkeypatch.setattr(engine, "verify_version", version)
     monkeypatch.setattr(engine, "resolve_native_binary", lambda *_, **__: "C:/native/claude.exe")
     driver = engine.ClaudeManagedDriver(tmp_path, {"binding_id": "binding", "journal_id": "journal",
-        "session_id": "app-session", "process_generation": "generation", "provider": "claude"}, emit, lambda _: True)
+        "session_id": "app-session", "process_generation": "generation", "provider": "claude"}, emit, lambda _: True,
+        profile_config=profile_config)
     await driver.start()
     return driver, events
 
@@ -236,7 +239,8 @@ def test_cancel_pending_ack_does_not_complete_and_invalidates_queued_permission(
     asyncio.run(run())
 
 
-def test_actual_transport_with_local_schema_peer_and_inherited_environment(monkeypatch, tmp_path):
+@pytest.mark.parametrize('use_profile', [False, True])
+def test_actual_transport_with_local_schema_peer_and_environment(monkeypatch, tmp_path, use_profile):
     """Actual pipes/threads, local Python protocol peer; no provider/model run."""
     peer = r'''
 import json,sys,uuid
@@ -268,7 +272,16 @@ for line in sys.stdin:
         monkeypatch.setenv("CLAUDECODE", "parent")
         monkeypatch.setenv("HTTPS_PROXY", "http://inherited.example")
         monkeypatch.setenv("MANAGED_SYNTHETIC_SETTING", "preserved")
-        driver = engine.ClaudeManagedDriver(tmp_path, {"provider": "claude"}, emit, lambda _: True, process_factory=factory)
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://foreign.example.invalid")
+        monkeypatch.setenv("ANTHROPIC_MODEL", "ambient-model")
+        monkeypatch.setenv("OPENAI_API_KEY", "ambient-openai")
+        config = tmp_path / 'env.txt'
+        key = 'synthetic-deepseek-credential'
+        config.write_text(f'DEEPSEEK_API_KEY={key}\ndeepseek_model=ignored-alias\n', encoding='utf-8')
+        profile = engine.load_deepseek_profile(config) if use_profile else None
+        driver = engine.ClaudeManagedDriver(tmp_path, {"provider": "claude"}, emit, lambda _: True,
+                                            process_factory=factory, profile_config=profile)
         ready = await driver.start()
         assert ready["provider_root_id"] is None
         assert ready["policy"]["permission_mode"] == "default"
@@ -281,10 +294,30 @@ for line in sys.stdin:
         await driver.close()
         assert len(launches) == 2
         argv, options = launches[1]
-        assert options["cwd"] == str(tmp_path)
-        assert options["env"]["HTTPS_PROXY"] == "http://inherited.example"
-        assert options["env"]["MANAGED_SYNTHETIC_SETTING"] == "preserved"
         assert "CLAUDECODE" not in options["env"]
+        if use_profile:
+            probe_options = launches[0][1]
+            assert probe_options['cwd'] == options['cwd'] != str(tmp_path)
+            assert options['env']['HOME'] == options['env']['CLAUDE_CONFIG_DIR'] == options['cwd']
+            assert not Path(options['cwd']).exists()
+            assert 'ANTHROPIC_API_KEY' not in probe_options['env']
+            assert {'HTTPS_PROXY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'MANAGED_SYNTHETIC_SETTING'}.isdisjoint(
+                options['env'])
+            assert options['env']['ANTHROPIC_BASE_URL'] == 'https://api.deepseek.com/anthropic'
+            assert options['env']['ANTHROPIC_API_KEY'] == key
+            assert options['env']['ANTHROPIC_MODEL'] == argv[argv.index('--model') + 1] == 'deepseek-flash'
+            assert {'--bare', '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands'} <= set(argv)
+            assert argv[argv.index('--tools') + 1] == argv[argv.index('--setting-sources') + 1] == ''
+            assert json.loads(argv[argv.index('--mcp-config') + 1]) == {'mcpServers': {}}
+            assert key not in repr((profile, argv, ready, events))
+            assert ready['policy']['source'] == 'isolated_deepseek_profile'
+        else:
+            assert options["cwd"] == str(tmp_path)
+            assert options["env"]["HTTPS_PROXY"] == "http://inherited.example"
+            assert options["env"]["MANAGED_SYNTHETIC_SETTING"] == "preserved"
+            assert options['env']['ANTHROPIC_AUTH_TOKEN'] == 'ambient-token'
+            assert options['env']['ANTHROPIC_BASE_URL'] == 'https://foreign.example.invalid'
+            assert '--bare' not in argv
         assert all(event["finals"][0]["text"] == "local schema peer\nverbatim"
                    for event in events if event["kind"] == "settled")
         assert events[-1]["kind"] == "closed" and not driver._process.alive
@@ -292,18 +325,68 @@ for line in sys.stdin:
     asyncio.run(run())
 
 
-def test_version_failure_prevents_any_runtime_launch(monkeypatch, tmp_path):
+@pytest.mark.parametrize('use_profile', [False, True])
+def test_version_failure_prevents_any_runtime_launch(monkeypatch, tmp_path, use_profile):
     async def run():
         launches = []
         async def emit(_): pass
         def factory(argv, **kwargs):
-            launches.append(argv)
+            launches.append((argv, kwargs))
             return subprocess.Popen([sys.executable, "-u", "-c", "print('2.1.311 (Claude Code)')"], **kwargs)
         monkeypatch.setattr(engine, "resolve_native_binary", lambda *_, **__: sys.executable)
-        driver = engine.ClaudeManagedDriver(tmp_path, {"provider": "claude"}, emit, lambda _: True, process_factory=factory)
+        profile = engine._ClaudeApiProfile(engine.MANAGED_DEEPSEEK_PROFILE, 'fixture-profile-key') if use_profile else None
+        driver = engine.ClaudeManagedDriver(tmp_path, {"provider": "claude"}, emit, lambda _: True,
+                                            process_factory=factory, profile_config=profile)
         with pytest.raises(engine.ManagedProcessError, match="managed_version_unsupported"):
             await driver.start()
-        assert len(launches) == 1 and launches[0][-1] == "--version"
+        assert len(launches) == 1 and launches[0][0][-1] == "--version"
+        if use_profile:
+            assert 'ANTHROPIC_API_KEY' not in launches[0][1]['env']
+            assert not Path(launches[0][1]['cwd']).exists()
+    asyncio.run(run())
+
+
+def test_profile_loader_only_accepts_explicit_header_safe_key(tmp_path):
+    config = tmp_path / 'provider.env'
+    assert engine.load_deepseek_profile(None) is None
+    assert engine.load_deepseek_profile(config) is None
+    for raw in ('KIMI_API_KEY=fixture', 'deepseek=invalid key', 'deepseek=',
+                'DEEPSEEK=first\nDEEPSEEK_API_KEY=second\n'):
+        config.write_text(raw, encoding='utf-8')
+        assert engine.load_deepseek_profile(config) is None
+    config.write_text('deepseek="fixture-deepseek-key"\n', encoding='utf-8')
+    profile = engine.load_deepseek_profile(config)
+    assert profile is not None and 'fixture-deepseek-key' not in repr(profile)
+
+
+def test_glm_coding_profile_does_not_use_the_standard_glm_key(tmp_path, monkeypatch):
+    config = tmp_path / 'provider.env'
+    config.write_text('GLM_API_KEY=standard.api\n', encoding='utf-8')
+    assert engine.load_glm_coding_profile(config) is None
+    config.write_text('GLM_API_KEY=standard.api\nGLM_CODING_PLAN_API_KEY=synthetic.coding-plan\n', encoding='utf-8')
+    profile = engine.load_glm_coding_profile(config)
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'unrelated-synthetic-key')
+    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://other.example')
+    env = engine._profile_environment(str(tmp_path), profile)
+    assert env['ANTHROPIC_AUTH_TOKEN'] == 'synthetic.coding-plan'
+    assert env['ANTHROPIC_BASE_URL'] == 'https://open.bigmodel.cn/api/anthropic'
+    assert env['ANTHROPIC_MODEL'] == 'glm-5.3-flash' and env['CLAUDE_CODE_DISABLE_ATTACHMENTS'] == '1'
+    assert 'ANTHROPIC_API_KEY' not in env and 'synthetic.coding-plan' not in repr(profile)
+
+
+def test_tool_free_profile_retires_on_unexpected_permission_request(monkeypatch, tmp_path):
+    async def run():
+        driver, events = await make_driver(monkeypatch, tmp_path,
+                                           profile_config=engine._ClaudeApiProfile(
+                                               engine.MANAGED_DEEPSEEK_PROFILE, 'fixture-deepseek-key'))
+        await submit(driver)
+        await driver._on_frame({'type': 'control_request', 'request_id': 'unexpected-tool', 'request': {
+            'subtype': 'can_use_tool', 'tool_name': 'Bash', 'input': {'command': 'private-tool-details'}}})
+        await driver.close()
+        assert any(event['kind'] == 'error' and event['reason'] == 'managed_profile_tool_request' for event in events)
+        assert not any(event['kind'] == 'permission' for event in events)
+        assert 'private-tool-details' not in repr(events)
+
     asyncio.run(run())
 
 

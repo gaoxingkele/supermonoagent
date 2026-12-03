@@ -17,6 +17,7 @@ from .managed_process import (JsonLineProcess, ManagedError, inherited_environme
                               resolve_native_binary, verify_version)
 
 VERSION = "0.167.0"
+DESKTOP_VERSIONS = frozenset({VERSION, "0.166.0", "0.170.0", "0.172.0"})
 _FRAME_LIMIT = 4 * 1024 * 1024
 _PENDING_LIMIT = 8 * 1024 * 1024
 _IDENTITIES_LIMIT = 4096
@@ -156,11 +157,12 @@ class CodexManagedDriver:
     async def start(self):
         if self._process is not None or self._closed:
             raise ManagedError("already_started")
-        binary = resolve_native_binary("codex", self._binary)
-        self._version = await verify_version(binary, VERSION, process_factory=self._process_factory)
         worker_sandbox = self.binding.get("worker_sandbox")
         if worker_sandbox is not None and worker_sandbox != "workspace-write":
             raise ManagedError("worker_policy_unsupported")
+        binary = resolve_native_binary("codex", self._binary)
+        versions = VERSION if worker_sandbox is not None else DESKTOP_VERSIONS
+        self._version = await verify_version(binary, versions, process_factory=self._process_factory)
         command = [binary, "--no-daemon", "app-server", "--listen", "stdio://"]
         if worker_sandbox is not None:
             for feature in _WORKER_DISABLED_FEATURES:
@@ -174,7 +176,8 @@ class CodexManagedDriver:
             initialized = await self._rpc("initialize", {
                 "clientInfo": {"name": "supermono-managed-conversation", "version": "1"},
                 "capabilities": {"experimentalApi": True}}, self._context("initialize"))
-            if not initialized.get("userAgent", "").startswith("supermono-managed-conversation/0.167.0 ("):
+            user_agent = initialized.get("userAgent")
+            if not isinstance(user_agent, str) or not user_agent.startswith(f"supermono-managed-conversation/{self._version} ("):
                 raise ManagedError("unsupported_version")
             if not await self._process.send({"method": "initialized"}, self._context("initialize")):
                 raise ManagedError("send_fenced")

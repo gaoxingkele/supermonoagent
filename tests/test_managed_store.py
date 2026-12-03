@@ -9,11 +9,13 @@ from supermonoagent.conversation_contract import JournalError
 from supermonoagent.conversation_store import JournalStore, managed_creation_ids
 
 
-def managed(store, nonce='create-1', provider='codex', confirmed=True):
+def managed(store, nonce='create-1', provider='codex', confirmed=True, *, profile=None):
     ids = managed_creation_ids(store.host_installation_id, 'owner', nonce)
     request = dict(anchor_window_id='native-window', anchor_session_id='native-session',
                    anchor_process_generation='native-generation', provider=provider,
                    cwd='D:/synthetic-project', room='room')
+    if profile is not None:
+        request['profile'] = profile
     manifest = store.create('owner', room='room', window_id=ids['window_id'], session_id=ids['session_id'],
         process_generation=ids['process_generation'], source_epoch='source-epoch', journal_id=ids['journal_id'],
         managed_creation=dict(nonce=nonce, request=request))
@@ -72,6 +74,29 @@ def test_creation_key_excludes_request_and_conflicts_survive_restart(tmp_path):
             managed_creation=dict(nonce='create-1', request=request))
         assert prior['terminal_state'] == 'unknown'
         assert len(list(tmp_path.glob('*.history.sqlite'))) == 1
+
+
+@pytest.mark.parametrize(('profile','other'), [
+    ('claude_deepseek','claude_glm_coding'), ('claude_glm_coding','claude_deepseek')])
+def test_creation_profile_is_an_opaque_id_and_part_of_durable_request_identity(tmp_path, profile, other):
+    secret = 'synthetic-profile-secret'
+    with JournalStore(tmp_path) as store:
+        journal, target, request = managed(store, provider='claude', profile=profile)
+        assert store.get_managed_creation('owner', journal)['request'] == request
+
+    with JournalStore(tmp_path) as store:
+        recovered = store.get_managed_creation('owner', journal)
+        assert recovered['request'] == request and recovered['state'] == 'ambiguous'
+        baseline = {key: value for key, value in request.items() if key != 'profile'}
+        for changed in (baseline, dict(request, profile=None), dict(request, profile='different-profile'),dict(request, profile=other),
+                        dict(request, profile={'api_key': secret}), dict(request, provider='codex'),
+                        dict(request, api_key=secret)):
+            with pytest.raises(JournalError, match='creation_conflict'):
+                store.create('owner', room='room', window_id=target['window_id'], session_id=target['session_id'],
+                    process_generation=target['process_generation'], source_epoch='source-epoch', journal_id=journal,
+                    managed_creation=dict(nonce='create-1', request=changed))
+        assert store.get_managed_creation('owner', journal) == recovered
+    assert all(secret.encode() not in path.read_bytes() for path in tmp_path.glob('*.sqlite'))
 
 
 def test_initial_creation_control_and_status_roll_back_together(tmp_path, monkeypatch):

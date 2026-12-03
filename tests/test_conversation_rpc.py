@@ -13,7 +13,7 @@ from supermonoagent import daemon as module
 from supermonoagent.conversation_contract import JournalError, MAX_ENVELOPE
 from supermonoagent.hub import Session
 from supermonoagent.protocol import (CAPABILITIES, OP_HELLO, OP_HELLO_OK, OP_JOURNAL,
-                                     OP_PING, OP_PONG, pack, pack_json, unpack)
+                                     OP_PING, OP_PONG, OP_SESSIONS, pack, pack_json, unpack)
 from test_client_integration import ControlledPty, isolated_host, receive_op
 
 
@@ -101,6 +101,54 @@ async def test_account_and_delegated_archive_boundaries(host):
         reply, _ = await request(daemon, delegated, 'list')
     assert reply['error'] == 'permission_denied'
     assert len(manager.calls) == 1
+    await daemon.close_sidecars()
+
+
+@run_async
+async def test_cockpit_outcome_capability_and_opt_in_are_owner_journal_only(host):
+    daemon, manager = host
+    daemon.accounts.users = [{'email': 'second@example.test', 'token': 'second-token'}]
+    owner = client_for(daemon, negotiated=False)
+    legacy = client_for(daemon, negotiated=False)
+    account = client_for(daemon, 'second-token', negotiated=False)
+    delegated = client_for(daemon)
+    delegated.delegated = True
+
+    for client, offer, expected in ((owner, 1, True), (account, 1, False), (legacy, 0, False)):
+        frames, close = await daemon._op(client, OP_HELLO, json.dumps(dict(token=client.token,
+            multiplex=True, conversation_journal=offer)).encode())
+        assert close is None
+        opcode, body = unpack(frames[0])
+        assert opcode == OP_HELLO_OK
+        assert (json.loads(body)['capabilities'].get('cockpit_turn_outcomes') == 1) is expected
+
+    clients = (owner, account, legacy, delegated)
+    for client in clients:
+        while not client.queue.empty():
+            client.queue.get_nowait()
+    daemon.hub._catalog()
+    for client in clients:
+        opcode, body = unpack(client.queue.get_nowait())
+        assert opcode == OP_SESSIONS
+        assert (json.loads(body)['capabilities'].get('cockpit_turn_outcomes') == 1) is (client is owner)
+
+    read = {'journal_id': 'fixture-journal', 'projection': 'conversation', 'include_outcomes': True}
+    for client, error in ((account, 'permission_denied'), (legacy, 'not_negotiated'), (delegated, 'permission_denied')):
+        with patch.object(daemon, 'client_authorized', return_value=True):
+            reply, close = await request(daemon, client, 'read_page', read)
+        assert close is None and reply['error'] == error
+    for invalid in ({**read, 'include_outcomes': 1}, {**read, 'projection': 'history'},
+                    {**read, 'projection': 'history', 'include_outcomes': False}):
+        reply, close = await request(daemon, owner, 'read_page', invalid)
+        assert close is None and reply['error'] == 'invalid_request'
+    assert manager.calls == []
+    reply, close = await request(daemon, owner, 'read_page', read)
+    assert close is None and reply['ok']
+    original = {key: value for key, value in read.items() if key != 'include_outcomes'}
+    reply, close = await request(daemon, account, 'read_page', original)
+    assert close is None and reply['ok']
+    assert manager.calls[0][0] == ('local-owner', 'read_page', read)
+    assert manager.calls[1][0] == ('account-second@example.test', 'read_page', original)
     await daemon.close_sidecars()
 
 

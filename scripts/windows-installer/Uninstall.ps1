@@ -44,6 +44,14 @@ function Invoke-SmaUninstall([string]$Root) {
     catch { throw 'Managed installation metadata is invalid.' }
     if ($current.schema -ne 1 -or $current.version -cnotmatch '^\d{1,6}\.\d{1,6}\.\d{1,6}$' -or $current.catalog_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Managed installation metadata is invalid.' }
     [IO.File]::WriteAllText((Join-Path $rootPath '.updates-disabled'), 'uninstall requested')
+    if (!$NoShortcuts) {
+        $launcher = Join-Path $rootPath 'Launch.ps1'
+        if ((Test-Path -LiteralPath $launcher -PathType Leaf) -and
+                !((Get-Item -LiteralPath $launcher -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                (Get-Command -Name $launcher).Parameters.ContainsKey('DisableCockpitStartup')) {
+            & $launcher -InstallRoot $rootPath -DisableCockpitStartup | Out-Null
+        }
+    }
     $removed = @();$preserved = @()
     $versions = Join-Path $rootPath 'versions'
     if (Test-Path -LiteralPath $versions) {
@@ -70,7 +78,7 @@ function Invoke-SmaUninstall([string]$Root) {
         }
     }
     if (!$preserved.Count) {
-        foreach ($name in @('current.json', 'previous.json', 'config.json', 'Launch.ps1', 'Install.ps1', 'Update.ps1')) {
+        foreach ($name in @('current.json', 'previous.json', 'config.json', 'cockpit.json', 'direct.json', 'Launch.ps1', 'Install.ps1', 'Update.ps1')) {
             $path = Join-Path $rootPath $name
             if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
         }

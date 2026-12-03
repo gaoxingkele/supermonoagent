@@ -324,3 +324,46 @@ test('setProfile disposes and repaints without PTY writes; dispose releases list
     assert.equal(actual.buffer.active.getLine(0).translateToString(true),'Codex app.py 42');
   }finally{h.dispose();actual.dispose();}
 });
+
+test('Claude Code highlights user input in blue including wrapped and dark-box prompts, diffs, tree results and remote TUI inference',async()=>{
+  const p=C.presentationPolicy(profile('claude-code'),'claude-code').profile;
+  const term=new Terminal({cols:60,rows:16,allowProposedApi:true});
+  try{
+    await write(term,[
+      '❯ 请帮我检查 ewan 窗口里 app.py 42 为什么只有白色和黄色，并把用户输入改成蓝色显示',
+      '⏺ Update(src/app.py)',
+      '  ⎿  Added 5 lines, removed 2 lines',
+      '      41 -  const oldColor = "white";',
+      '      42 +  const newColor = "blue";',
+      '\x1b[48;2;45;45;45m\x1b[38;5;231m  继续测试多行深灰背景框里的第二行用户输入  \x1b[0m',
+      '\x1b[38;5;252m/compact ✻ Cooked for 8s\x1b[0m',
+      '- 普通 Markdown 列表正文不应误判为删除行',
+      '> '
+    ].join('\r\n'));
+    const b=term.buffer.active;
+    assert.equal(b.getLine(1).isWrapped,true,'fixture must exercise soft-wrapped user input');
+    const jobs=[],decorations=[];
+    const listen=()=>({dispose(){}});
+    const fakeTerm={cols:60,rows:16,buffer:{active:b,onBufferChange:listen},onWriteParsed:listen,onScroll:listen,onResize:listen,refresh(){},
+      registerMarker(offset){return {line:b.baseY+b.cursorY+offset,isDisposed:false,dispose(){this.isDisposed=true;}};},
+      registerDecoration(options){const d={options,isDisposed:false,dispose(){this.isDisposed=true;}};decorations.push(d);return d;}};
+    const h=C.createHighlighter(fakeTerm,{profile:p,presentationStyle:'codex',schedule:fn=>{jobs.push(fn);return jobs.length;},cancel(){}});
+    while(jobs.length)jobs.shift()();
+    const rowSpans=line=>decorations.filter(d=>!d.isDisposed&&d.options.marker.line===line).map(d=>d.options);
+    assert.ok(rowSpans(0).length>0&&rowSpans(0).every(s=>s.foregroundColor==='#82cfff'),'first user prompt row must be pure blue');
+    assert.ok(rowSpans(1).length>0&&rowSpans(1).every(s=>s.foregroundColor==='#82cfff'),'soft-wrapped user prompt continuation must stay blue');
+    assert.ok(rowSpans(2).some(s=>s.foregroundColor==='#c678dd'),'⏺ Update( must be purple');
+    assert.ok(rowSpans(3).some(s=>s.foregroundColor==='#56b6c2')&&rowSpans(3).some(s=>s.foregroundColor==='#98c379')&&rowSpans(3).some(s=>s.foregroundColor==='#e06c75'),'⎿ Added/removed summary must combine cyan, green and red');
+    assert.ok(rowSpans(4).every(s=>s.foregroundColor==='#e06c75'),'numbered removed diff line must be red');
+    assert.ok(rowSpans(5).every(s=>s.foregroundColor==='#98c379'),'numbered added diff line must be green');
+    assert.ok(rowSpans(6).length>0&&rowSpans(6).every(s=>s.foregroundColor==='#82cfff'),'dark-box 256-color user prompt line must be blue');
+    assert.ok(rowSpans(7).some(s=>s.foregroundColor==='#56b6c2')&&rowSpans(7).some(s=>s.foregroundColor==='#82cfff'),'256-color neutral line highlights /compact and ✻ Cooked');
+    assert.deepEqual(rowSpans(8),[],'markdown bullet prose must remain plain');
+    h.dispose();
+  }finally{term.dispose();}
+  assert.equal(C.inferAgentContent('╭─── Claude Code v2.1.310 ───╮\n❯ hello'),'claude-code');
+  assert.equal(C.inferAgentContent('⏺ Update(src/app.py)\n  ⎿  Updated src/app.py with 2 additions'),'claude-code');
+  assert.equal(C.inferAgentContent('────────────────────\n❯ \n────────────────────\n  ? for shortcuts'),'claude-code');
+  assert.equal(C.inferAgentContent('✻ Churned for 12s\n  ⎿  Done'),'claude-code');
+  assert.equal(C.inferAgentContent('Claude is mentioned in ordinary prose without TUI chrome'),'');
+});

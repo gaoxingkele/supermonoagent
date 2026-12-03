@@ -9,6 +9,7 @@ from websockets.asyncio.client import connect
 from supermonoagent.protocol import pack_json
 from test_workspace_profile_rooms import fixture, run, server_barrier, eventually
 from test_client_integration import receive_op, barrier
+from test_windows_agent_modes import select_visible_agent_mode
 
 
 def install_echo(daemon, *, delay=.5, echo=True):
@@ -392,7 +393,7 @@ async def check_visual(playwright):
             await page.evaluate('''()=>{window.SuperMonoFileWorkspaceConfig={enabled:true,broker_url:'ws://127.0.0.1:1',local_room:'layout'};window.SuperMonoFileClient={brokerURL:value=>value,createClient:()=>({connect:async()=>{throw Object.assign(Error('Owned layout fixture'),{code:'connection_failed'});},close(){}})};}''')
             await page.evaluate((Path(__file__).resolve().parents[1] / 'src/supermonoagent/static/file-workspace-ui.js').read_text(encoding='utf-8'))
             await page.locator('.titlebar .toolbar-actions #file-workspace-project').wait_for()
-            await page.locator('#agent-mode').select_option('auto')
+            await select_visible_agent_mode(page, 'auto')
             baseline = None
             for actual in ('codex', 'claude-code', 'grok', 'cursor-cli'):
                 for session in sessions[0]:
@@ -410,12 +411,13 @@ async def check_visual(playwright):
                 field = page.locator('#terminal-composer-text')
                 await field.fill('本地输入，无需等待远端回显。')
                 assert await page.locator('#terminal-composer-dock').evaluate('el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&el.scrollWidth<=el.clientWidth+1;}')
-                geometry = await page.evaluate('''()=>{const field=document.querySelector('#terminal-composer-text'),footer=document.querySelector('main>footer'),send=document.querySelector('#terminal-composer-send'),history=document.querySelector('#journal-history'),rect=el=>{const r=el.getBoundingClientRect();return {height:r.height,width:r.width,left:r.left,center:r.top+r.height/2};};return {inFooter:footer.contains(field),footer:rect(footer),field:rect(field),send:rect(send),history:rect(history),overflow:document.documentElement.scrollWidth>innerWidth};}''')
+                geometry = await page.evaluate('''()=>{const field=document.querySelector('#terminal-composer-text'),footer=document.querySelector('main>footer'),send=document.querySelector('#terminal-composer-send'),history=document.querySelector('#journal-history'),rect=el=>{const r=el.getBoundingClientRect();return {height:r.height,width:r.width,left:r.left,center:r.top+r.height/2};};return {inFooter:footer.contains(field),footer:rect(footer),inset:parseFloat(getComputedStyle(footer).paddingInlineStart),field:rect(field),send:rect(send),history:rect(history),overflow:document.documentElement.scrollWidth>innerWidth};}''')
                 assert geometry['inFooter']
                 assert geometry['footer']['height'] <= 44
                 assert geometry['field']['height'] == geometry['send']['height'] == geometry['history']['height'] == 32
                 assert abs(geometry['field']['center'] - geometry['history']['center']) <= 1
-                assert abs(geometry['field']['left'] - geometry['footer']['left']) <= 1
+                assert geometry['inset'] == 8
+                assert abs(geometry['field']['left'] - geometry['footer']['left'] - geometry['inset']) <= 1
                 if width == 1100:
                     assert geometry['field']['width'] >= 350
                     assert await page.locator('.titlebar').evaluate('el=>el.getBoundingClientRect().height') <= 48

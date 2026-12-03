@@ -4,11 +4,14 @@ import json
 import os
 import stat
 import subprocess
+from unittest.mock import patch
 
 import pytest
 
-from supermonoagent.conversation_contract import JournalError, batch_digest
-from supermonoagent.conversation_store import JournalStore
+from supermonoagent.conversation_contract import JournalError, batch_digest, canonical_json, cockpit_outcome_state
+from supermonoagent.conversation_store import (JournalStore, _COCKPIT_INDEX, _COCKPIT_QUERY,
+                                             _CONVERSATION_INDEX, _CONVERSATION_QUERY)
+from test_managed_store import accept, managed
 
 
 def create(store, **kw):
@@ -63,6 +66,182 @@ def test_source_ids_do_not_deduplicate_deliberate_equal_prompts(tmp_path):
         store.append_event(journal, dict(kind='assistant_candidate', state='unknown'), 'candidate')
         store.append_event(journal, dict(kind='assistant_final', state='confirmed', proof='provider_terminal_result'), 'done\n```py\nx=1\n```')
         assert len(store.read_page('owner', journal, projection='conversation')['events']) == 3
+
+
+def test_large_existing_raw_journal_projects_through_partial_index(tmp_path):
+    raw_count = 30_000
+    with JournalStore(tmp_path) as store:
+        journal = create(store)
+        db = store._dbs[journal]
+        content = db.execute('SELECT id FROM content LIMIT 1').fetchone()[0]
+        manifest = store.status('owner', journal)
+        # Seed a legacy BLOB descriptor table without a projection read or
+        # index. All raw rows can share a fixture body for this read test.
+        with db:
+            db.executemany('INSERT INTO events VALUES(?,?,?,?,?,?)', (
+                (seq, f'raw-{seq}', None, 'fixture', canonical_json(dict(seq=seq, kind='raw_output',
+                    proof=None, state=None, metadata={'sample': 'x' * 420})), content)
+                for seq in range(2, raw_count + 2)))
+            manifest['last_seq'] = raw_count + 1
+            store._save_manifest(db, manifest)
+        final = store.append_event(journal, dict(kind='assistant_final', state='confirmed',
+            proof={'kind': 'provider_terminal_result'}), 'confirmed fixture')
+
+    with JournalStore(tmp_path) as store:
+        db = store._dbs[journal]
+        assert _CONVERSATION_INDEX not in {row[1] for row in db.execute('PRAGMA index_list(events)')}
+        with pytest.raises(JournalError, match='not_found'):
+            store.read_page('foreign', journal, projection='conversation')
+        assert _CONVERSATION_INDEX not in {row[1] for row in db.execute('PRAGMA index_list(events)')}
+
+        assert store.read_page('owner', journal, projection='conversation')['events'] == [final]
+        plan = db.execute('EXPLAIN QUERY PLAN ' + _CONVERSATION_QUERY, (0,)).fetchall()
+        assert any(f'SEARCH events USING INDEX {_CONVERSATION_INDEX}' in row[3] for row in plan)
+        vm_steps = []
+        db.set_progress_handler(lambda: vm_steps.append(None) or 0, 1000)
+        try:
+            with patch('supermonoagent.conversation_store.json.loads', wraps=json.loads) as decoded:
+                cached = store.read_page('owner', journal, projection='conversation')
+            assert cached['events'] == [final]
+            assert decoded.call_count <= 3 and len(vm_steps) < 3
+        finally:
+            db.set_progress_handler(None, 0)
+        assert store.read_page('owner', journal, projection='conversation', include_outcomes=True)['events'] == [final]
+        vm_steps.clear()
+        db.set_progress_handler(lambda: vm_steps.append(None) or 0, 1000)
+        try:
+            with patch('supermonoagent.conversation_store.json.loads', wraps=json.loads) as decoded:
+                cached_cockpit = store.read_page('owner', journal, projection='conversation', include_outcomes=True)
+            assert cached_cockpit['events'] == [final]
+            assert decoded.call_count <= 3 and len(vm_steps) < 3
+        finally:
+            db.set_progress_handler(None, 0)
+        assert store.read_page('owner', journal, limit=2)['events'][1]['kind'] == 'raw_output'
+
+
+def test_projection_resume_cursor_advances_through_filtered_tail_only_at_eof(tmp_path):
+    with JournalStore(tmp_path) as store:
+        journal = create(store)
+        event = dict(kind='assistant_final', state='confirmed', proof='provider_final_phase')
+        first = store.append_event(journal, event, 'first')
+        # JSON path lookup in SQLite may conflate this non-proof key with kind.
+        store.append_event(journal, {**event, 'proof': {'kind\0suffix': 'provider_final_phase'}}, 'exclude')
+        store.append_event(journal, {**event, 'proof': 'provider_final_phase\0suffix'}, 'exclude')
+        store.append_raw(journal, b'between finals')
+        second = store.append_event(journal, event, 'second')
+        tail = store.append_raw(journal, b'trailing raw')
+        page = store.read_page('owner', journal, projection='conversation', limit=1)
+        assert page['events'] == [first] and page['next_cursor'] == page['resume_cursor']
+        page = store.read_page('owner', journal, projection='conversation', cursor=page['next_cursor'], limit=1)
+        assert page['events'] == [second] and page['next_cursor'] is None
+        resume = page['resume_cursor']
+        assert store._read_cursor(resume, journal, 'conversation') == tail['seq']
+        for owner, rooms in [('foreign', None), ('owner', {'different'})]:
+            with pytest.raises(JournalError, match='not_found'):
+                store.read_page(owner, journal, rooms=rooms, projection='conversation', cursor=resume)
+        assert 'resume_cursor' not in store.read_page('owner', journal, projection='history')
+        fresh = store.append_event(journal, event, 'third')
+        page = store.read_page('owner', journal, projection='conversation', cursor=resume)
+        assert page['events'] == [fresh] and page['next_cursor'] is None
+
+
+def test_outcome_projection_is_opt_in_and_reuses_the_legacy_cursor(tmp_path):
+    with JournalStore(tmp_path) as store:
+        journal = create(store)
+        final = dict(kind='assistant_final', state='confirmed', proof='provider_final_phase')
+        first = store.append_event(journal, final, 'First safe message')
+        native = dict(kind='turn_outcome', actor='system', origin='native_cli', state='failed',
+                      binding_id='native-binding', provider_thread_id='native-root', provider_turn_id='native-turn',
+                      proof={'kind': 'provider_terminal_result', 'details': 'hidden-proof-details'},
+                      metadata={'reason': 'hidden-problem-reason'})
+        failed = store.append_event(journal, {**native, 'source_record_id': 'native-failed'}, 'hidden-problem-body')
+        for invalid in ({**native, 'actor': 'human'}, {**native, 'binding_id': None}, {**native, 'provider_thread_id': None},
+                        {**native, 'provider_turn_id': None}, {**native, 'proof': 'provider_stop'},
+                        {**native, 'state': 'blocked'}, {**native, 'state': 'completed'}, {**native, 'state': 'ambiguous'}):
+            assert cockpit_outcome_state(invalid) is None
+            store.append_event(journal, invalid, 'unverified-outcome')
+        store.append_raw(journal, b'hidden-terminal-output')
+        stopped = store.append_event(journal, {**native, 'state': 'interrupted', 'source_record_id': 'native-stopped'})
+        second = store.append_event(journal, final, 'Second safe message')
+        assert cockpit_outcome_state(failed) == 'failed' and cockpit_outcome_state(stopped) == 'interrupted'
+        plain = store.read_page('owner', journal, projection='conversation')
+        assert plain['events'] == [first, second]
+        assert plain == store.read_page('owner', journal, projection='conversation', include_outcomes=False)
+        legacy_page = store.read_page('owner', journal, projection='conversation', limit=1)
+        assert legacy_page['events'] == [first]
+        assert _COCKPIT_INDEX not in {row[1] for row in store._dbs[journal].execute('PRAGMA index_list(events)')}
+        with pytest.raises(JournalError, match='not_found'):
+            store.read_page('other-owner', journal, projection='conversation', include_outcomes=True)
+        assert _COCKPIT_INDEX not in {row[1] for row in store._dbs[journal].execute('PRAGMA index_list(events)')}
+        page = store.read_page('owner', journal, projection='conversation', include_outcomes=True, cursor=legacy_page['next_cursor'])
+        assert [event['event_id'] for event in page['events']] == [failed['event_id'], stopped['event_id'], second['event_id']]
+        result = page['events'][0]
+        assert result['proof'] == 'provider_terminal_result' and cockpit_outcome_state(result) == 'failed'
+        assert set(result) == {'seq','event_id','kind','actor','state','origin','binding_id','provider_thread_id',
+                               'provider_turn_id','source_record_id','observed_at','proof'}
+        assert 'hidden-' not in json.dumps(page)
+        assert page['resume_cursor'] == plain['resume_cursor']
+        recovered = store.read_page('owner', journal, projection='conversation', cursor=plain['resume_cursor'], include_outcomes=True)
+        assert recovered['events'] == []
+        assert any(f'SEARCH events USING INDEX {_COCKPIT_INDEX}' in row[3] for row in
+                   store._dbs[journal].execute('EXPLAIN QUERY PLAN ' + _COCKPIT_QUERY, (0,)))
+        with pytest.raises(JournalError, match='invalid_request'):
+            store.read_page('owner', journal, include_outcomes=True)
+        with pytest.raises(JournalError, match='invalid_request'):
+            store.read_page('owner', journal, projection='conversation', include_outcomes=1)
+
+
+def test_managed_outcome_projection_requires_a_durable_settlement(tmp_path):
+    with JournalStore(tmp_path) as store:
+        journal, target, _ = managed(store, provider='claude', confirmed=False)
+        first = accept(store, journal, target)
+        creation = store.get_managed_creation('owner', journal)
+        blocked = store.settle_managed_submission('owner', journal, target=target,
+            submission_id=first['submission_id'], user_message_uuid=first['user_message_uuid'], provider_root_id=None,
+            outcome='blocked', reason='private_fixture_reason')
+        bogus = dict(kind='turn_outcome', actor='system', origin='managed', state='blocked',
+                     binding_id=creation['binding_id'], source_record_id='managed-outcome:nonexistent',
+                     metadata={'submission_id': 'nonexistent', 'outcome': 'blocked'})
+        assert cockpit_outcome_state(bogus) == 'blocked'
+        assert cockpit_outcome_state({**bogus, 'metadata': {'submission_id': 'nonexistent', 'outcome': 'failed'}}) is None
+        store.append_event(journal, bogus, 'uncommitted-claim')
+        page = store.read_page('owner', journal, projection='conversation', include_outcomes=True)
+        [item] = [event for event in page['events'] if event['kind'] == 'turn_outcome']
+        assert item['event_id'] == blocked['outcome_event_id']
+        assert item['provider_thread_id'] is None and item['provider_turn_id'] is None
+        assert item['metadata'] == {'submission_id': first['submission_id'], 'outcome': 'blocked'}
+        assert cockpit_outcome_state(item) == 'blocked'
+        assert 'private_fixture_reason' not in json.dumps(page) and 'uncommitted-claim' not in json.dumps(page)
+        assert all(event['kind'] != 'turn_outcome' for event in store.read_page('owner', journal, projection='conversation')['events'])
+
+
+def test_archive_catalog_reads_only_requested_page_and_fresh_manifests(tmp_path, monkeypatch):
+    with JournalStore(tmp_path) as store:
+        older = create(store)
+        store.create('foreign', room='room', window_id='window', session_id='session',
+                     source_epoch='epoch', process_generation='generation')
+        store.create('owner', room='different', window_id='window', session_id='session',
+                     source_epoch='epoch', process_generation='generation')
+        newer = create(store)
+
+    with JournalStore(tmp_path) as store:
+        store.terminal_end(newer, outcome='exited')
+        opened = []
+        original = store._open
+
+        def observed(journal_id, **kwargs):
+            opened.append(journal_id)
+            return original(journal_id, **kwargs)
+
+        monkeypatch.setattr(store, '_open', observed)
+        page = store.list_journals('owner', rooms={'room'}, limit=1)
+        assert opened == [newer] and page['journals'][0]['terminal_state'] == 'ended'
+        cursor = page['next_cursor']
+        with pytest.raises(JournalError, match='invalid_cursor'):
+            store.list_journals('owner', rooms={'different'}, cursor=cursor, limit=1)
+        page = store.list_journals('owner', rooms={'room'}, cursor=cursor, limit=1)
+        assert opened == [newer, older] and page['journals'][0]['journal_id'] == older
+        assert page['next_cursor'] is None
 
 
 def test_lifecycle_exports_and_authorization(tmp_path):

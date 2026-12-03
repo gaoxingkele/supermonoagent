@@ -93,8 +93,8 @@
     if(installing)return;await waitForInput();capture();const resume=window.smaWorkspace?.pauseForUIUpdate?.();
     try{const result=await request('rollback');if(result.reload)location.reload();}catch(error){resume?.();show(error.message);}
   }
-  async function check(automatic=false){
-    if(automatic&&(document.visibilityState!=='visible'||Date.now()-lastCheck<interval))return latest;
+  async function check(automatic=false,freshHint=false){
+    if(automatic&&(document.visibilityState!=='visible'||!freshHint&&Date.now()-lastCheck<interval))return latest;
     lastCheck=Date.now();if(!automatic&&panel)panel.hidden=false;
     try{return await request('check',{automatic});}catch(error){show(error.message);return null;}
   }
@@ -123,12 +123,13 @@
   addEventListener('error',fatal,true);addEventListener('unhandledrejection',fatal);
   addEventListener('compositionstart',()=>{composing=true;},true);addEventListener('compositionend',()=>{composing=false;},true);
   if(boot.ticket)setInterval(()=>{if(!acknowledged)request('status').then(checkRollback).catch(()=>{});},1000);
-  Object.defineProperty(window,'NativeUpdates',{value:Object.freeze({uiReady,check:()=>check(false),downloadAndInstall,rollback,revision:boot.revision}),writable:false,configurable:false});
+  Object.defineProperty(window,'NativeUpdates',{value:Object.freeze({uiReady,check:()=>check(false),
+    checkHint:()=>check(true,true),downloadAndInstall,rollback,revision:boot.revision}),writable:false,configurable:false});
   function mount(){
     const host=document.createElement('div');host.id='native-updates-host';
-    Object.assign(host.style,{position:'fixed',right:'12px',top:'48px',zIndex:'2147483647'});document.documentElement.append(host);
+    Object.assign(host.style,{position:'fixed',right:'12px',top:'48px',zIndex:'2147483647',pointerEvents:'none'});document.documentElement.append(host);
     const root=host.attachShadow({mode:'open'});
-    root.innerHTML='<style>:host{font:13px "Segoe UI",sans-serif;color:#e5e5e5}section,aside{width:min(360px,calc(100vw - 24px));box-sizing:border-box;padding:16px;background:#202020;border:1px solid #555;border-radius:8px;box-shadow:0 10px 36px #0008}aside{line-height:1.6}h2{font-size:16px;margin:0 0 10px}p{line-height:1.6;overflow-wrap:anywhere}button{font:inherit;color:inherit;border:1px solid #555;background:#303030;border-radius:5px;padding:7px 10px;cursor:pointer;margin:3px}button:disabled{opacity:.45}button.primary{background:#ddd;color:#111}header{display:flex;justify-content:space-between;align-items:start}[hidden]{display:none!important}</style><aside id="toast" role="status" hidden></aside><section hidden><header><h2>界面更新</h2><button id="close" aria-label="关闭更新菜单">×</button></header><p role="status">正在读取本机更新状态…</p><button id="check">检查更新</button><button id="download" class="primary" disabled>下载并更新</button><button id="restore" disabled>恢复上一版本</button></section>';
+    root.innerHTML='<style>:host{font:13px "Segoe UI",sans-serif;color:#e5e5e5}section,aside{width:min(360px,calc(100vw - 24px));box-sizing:border-box;padding:16px;background:#202020;border:1px solid #555;border-radius:8px;box-shadow:0 10px 36px #0008}section,button{pointer-events:auto}aside{line-height:1.6}h2{font-size:16px;margin:0 0 10px}p{line-height:1.6;overflow-wrap:anywhere}button{font:inherit;color:inherit;border:1px solid #555;background:#303030;border-radius:5px;padding:7px 10px;cursor:pointer;margin:3px}button:disabled{opacity:.45}button.primary{background:#ddd;color:#111}header{display:flex;justify-content:space-between;align-items:start}[hidden]{display:none!important}</style><aside id="toast" role="status" hidden></aside><section hidden><header><h2>界面更新</h2><button id="close" aria-label="关闭更新菜单">×</button></header><p role="status">正在读取本机更新状态…</p><button id="check">检查更新</button><button id="download" class="primary" disabled>下载并更新</button><button id="restore" disabled>恢复上一版本</button></section>';
     panel=root.querySelector('section');message=root.querySelector('p');download=root.querySelector('#download');restore=root.querySelector('#restore');toast=root.querySelector('#toast');
     root.querySelector('#close').onclick=()=>{panel.hidden=true;};root.querySelector('#check').onclick=()=>check(false);download.onclick=downloadAndInstall;restore.onclick=rollback;
     trigger=document.querySelector('#check-updates');

@@ -6,11 +6,24 @@ from supermonoagent.protocol import pack_json, unpack_json, unpack
 from test_workspace_profile_rooms import fixture, run
 
 
-def install_managed_wire(daemon, *, runtime_events=False):
+def install_managed_wire(daemon, *, runtime_events=False, readiness=False):
     original = daemon._op
     original_state = daemon._state
     summary = daemon.hub.summary
     state = dict(target=None, phase='ready', active=None, permissions=[], receipts={}, expose=True, lose=False, lose_create=False, lose_permission=False, calls=[])
+    if readiness:
+        state['provider_report'] = None
+    add_identity = daemon._add_cockpit_identity
+
+    def fixture_catalog(client, value):
+        add_identity(client, value)
+        if not runtime_events:
+            value['capabilities'].pop('managed_events', None)
+        if not readiness:
+            value['capabilities'].pop('managed_provider_readiness', None)
+
+    daemon._add_cockpit_identity = fixture_catalog
+    daemon.hub.decorate_catalog = fixture_catalog
     if runtime_events:
         installation = getattr(getattr(daemon.journals, 'store', None), 'host_installation_id', 'fixture-host')
         state.update(runtime_cursor=dict(host_installation_id=installation, runtime_epoch='fixture-runtime', revision=0),
@@ -24,19 +37,11 @@ def install_managed_wire(daemon, *, runtime_events=False):
             return queued_frame_current(client, frame)
 
         daemon._queued_frame_current = fixture_frame_current
-    else:
-        add_identity = daemon._add_cockpit_identity
-
-        def legacy_catalog(client, value):
-            add_identity(client, value)
-            value['capabilities'].pop('managed_events', None)
-
-        daemon._add_cockpit_identity = legacy_catalog
-        daemon.hub.decorate_catalog = legacy_catalog
-
     def managed_summary(*args, **kwargs):
         result = summary(*args, **kwargs)
         result['capabilities']['managed_conversation'] = 1
+        if readiness:
+            result['capabilities']['managed_provider_readiness'] = 1
         if runtime_events:
             result['capabilities']['managed_events'] = 1
             result['host_installation_id'] = installation
@@ -48,6 +53,8 @@ def install_managed_wire(daemon, *, runtime_events=False):
         opcode, payload = unpack(original_state(client, *args, **kwargs))
         value = unpack_json(payload)
         value['capabilities']['managed_conversation'] = 1
+        if readiness:
+            value['capabilities']['managed_provider_readiness'] = 1
         if runtime_events:
             value['capabilities']['managed_events'] = 1
             value['host_installation_id'] = installation
@@ -70,7 +77,13 @@ def install_managed_wire(daemon, *, runtime_events=False):
         request = unpack_json(payload)
         action, params = request['action'], request['params']
         state['calls'].append((action, params))
-        if action == 'create_managed':
+        if action == 'managed_provider_status' and readiness:
+            if state['provider_report'] is None:
+                return [pack_json(24, {'request_id': request['request_id'], 'ok': False, 'error': 'unavailable'})], None
+            result = {'providers': state['provider_report']}
+            if 'profiles' in state:
+                result['profiles'] = state['profiles']
+        elif action == 'create_managed':
             if state['target'] is None:
                 anchor = daemon.hub.sessions[params['session_id']]
                 state['anchor'] = (anchor.id, anchor.process_generation, anchor.cwd, anchor.window_id)
@@ -90,6 +103,8 @@ def install_managed_wire(daemon, *, runtime_events=False):
                     daemon.hub._catalog = catalog
                 asyncio.get_running_loop().call_later(.2, catalog)
             result = dict(**state['target'], interaction_mode='managed', provider=params['provider'], state=state['phase'], cwd=state['anchor'][2])
+            if 'profile' in params:
+                result['profile'] = params['profile']
             if state['lose_create']:
                 state['lose_create'] = False
                 return [], None
@@ -156,6 +171,57 @@ async def create(page, url, state):
 
 def test_runtime_events_replace_idle_status_poll_and_reconcile_a_gap():
     run(check_runtime_events)
+
+
+def test_new_recorded_window_checks_provider_on_the_target_host_before_creating():
+    run(check_provider_readiness)
+
+
+async def check_provider_readiness(playwright):
+    from playwright.async_api import expect
+
+    async with fixture(playwright) as (browser, url, _endpoint, _trap, _messages, daemons, *_):
+        daemon = daemons[0]
+        state = install_managed_wire(daemon, readiness=True)
+        page = await browser.new_page(viewport={'width': 1100, 'height': 760})
+        await page.goto(url)
+        await page.wait_for_function('smaWorkspace?.activePane?.ready')
+        anchor_id = await page.evaluate('smaWorkspace.activePane.raw')
+        anchor = daemon.hub.sessions[anchor_id]
+        await page.get_by_role('button', name='从此原 CLI 新建独立对话记录模式').click()
+        dialog = page.get_by_role('dialog', name='新建对话记录模式')
+        await expect(dialog.get_by_role('button', name='新建 codex 对话记录模式')).to_be_disabled(timeout=3000)
+        profile_button = dialog.get_by_role('button', name='新建 Claude Code + DeepSeek 对话记录模式')
+        await expect(profile_button).to_have_count(0)
+        glm_button = dialog.get_by_role('button', name='新建 Claude Code + GLM Coding Plan 对话记录模式')
+        await expect(glm_button).to_have_count(0)
+        retry = dialog.get_by_role('button', name='重试检测')
+        await expect(retry).to_be_visible(timeout=4000)
+        state['provider_report'] = [
+            {'provider': 'codex', 'state': 'unsupported'},
+            {'provider': 'claude', 'state': 'available', 'version': '2.1.310'},
+        ]
+        state['profiles'] = [
+            {'profile': 'claude_deepseek', 'provider': 'claude', 'model': 'deepseek-flash',
+             'state': 'available', 'version': '2.1.310'},
+            {'profile': 'claude_glm_coding', 'provider': 'claude', 'model': 'glm-5.3-flash',
+             'state': 'available', 'version': '2.1.310'},
+        ]
+        await retry.click()
+        await expect(dialog.get_by_text('Codex · 版本不受支持')).to_be_visible()
+        await expect(dialog.get_by_text('Claude Code · 版本匹配 2.1.310')).to_be_visible()
+        await expect(dialog.get_by_role('button', name='新建 codex 对话记录模式')).to_be_disabled()
+        await expect(dialog.get_by_role('button', name='新建 claude 对话记录模式')).to_be_enabled()
+        await expect(profile_button).to_be_enabled(timeout=3500)
+        await expect(glm_button).to_be_enabled(timeout=3500)
+        probes = [params for action, params in state['calls'] if action == 'managed_provider_status']
+        assert probes == [dict(session_id=anchor.id, process_generation=anchor.process_generation)] * 2
+        assert not any(action == 'create_managed' for action, _ in state['calls'])
+        await glm_button.click()
+        await expect(dialog).to_have_count(0)
+        created = [params for action, params in state['calls'] if action == 'create_managed']
+        assert len(created) == 1 and created[0]['provider'] == 'claude' and created[0]['profile'] == 'claude_glm_coding'
+        assert daemon.hub.sessions[anchor_id] is anchor and not anchor.pty.written
 
 
 async def check_runtime_events(playwright):

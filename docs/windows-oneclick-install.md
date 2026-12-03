@@ -68,11 +68,28 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Progr
 
 管理员隔离验证可运行 `Install.ps1 -InstallRoot ... -StateDir ... -NoLaunch -NoShortcuts -NoRegistry`；普通安装直接双击 `Install.cmd` 即可。
 
+### 日常启动驾驶舱
+
+本机已配置驾驶舱时，安装可使用 `Install.ps1 -CockpitProfile <本机配置文件的绝对路径>` 将配置关联到普通「SuperMonoAgent」快捷方式。安装目录的 `cockpit.json` 只记录配置路径，配置内容仍保存在原位置。常规升级保留该关联。采用此选项需要可用的 WebView2 运行时。加入 `-NoLaunch` 可先完成安装，再从桌面快捷方式启动。
+
+从 Windows 0.2.101 起，已有私有配置的驾驶舱可在当前 Windows 用户登录时自动恢复采集。在调用安装脚本时可同时传入 `-CockpitProfile` 和 `-CockpitAtLogon`。已安装的驾驶舱可以通过以下命令启用、立即启动或停用。登录启动只运行配置列出的会话源和收集器，日常桌面快捷方式用于打开界面。
+
+```powershell
+$launcher = Join-Path $env:LOCALAPPDATA 'Programs/SuperMonoAgent/Launch.ps1'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $launcher -EnableCockpitStartup
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $launcher -CockpitBackground
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $launcher -DisableCockpitStartup
+```
+
+关闭登录启动后，正在运行的会话源和收集器会继续运行。常规升级沿用已启用的登录设置。回退到 0.2.100 等早期版本时，当前用户的 Startup 快捷方式会跳过启动。
+
 ### 可选 WebRTC 直连
 
-含 WebRTC 响应器的完整安装包支持主机管理员手动启用直连。默认使用中继。需要启用时，在安装目录的 `config.json` 中保留现有配置，添加 `"direct_webrtc": true`。如需 STUN，在同一文件添加 `direct_stun_servers` 字符串数组，可配置至多四条 `stun:` 地址。省略该数组时使用本地 ICE 候选地址。
+从 Windows 0.2.105 起，打开「菜单 → 直连设置」可查看当前电脑的连接方式和直连能力。含 WebRTC 响应器的安装版可勾选「允许这台电脑的后台被直连」并保存。设置在本机后台下次启动时生效。默认使用中继。此处保存的选项仅属于当前安装，在 `direct.json` 中记录开关。
 
-通过普通 SuperMonoAgent 快捷方式启动一个新的本机后台后，获得授权的新版查看端可以对经中继连接的房间点击「尝试直连」。已有后台与终端继续运行，等后台可正常结束后再启动以应用设置。实际 WebRTC 协商只在查看端主动尝试时开始。配置 `"direct_webrtc": false` 可恢复默认设置。如果响应器缺失或配置无效，后台仍可通过中继连接。
+启用后的新版后台会向通过房间 Token 授权的查看端提供「尝试直连」。用户可先探测，确认后切换，也可随时切回中继。保存本机设置时，已有后台和终端继续运行。
+
+未在界面保存设置的安装仍读取 `config.json` 中的 `direct_webrtc`。需要 STUN 时，在同一文件添加 `direct_stun_servers` 字符串数组，可配置至多四条 `stun:` 地址。省略该数组时使用本地 ICE 候选地址。如果响应器缺失或配置无效，后台继续使用中继。
 
 ## 开发者打包
 
