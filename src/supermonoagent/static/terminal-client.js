@@ -1381,6 +1381,54 @@
         (opener?.getClientRects().length?opener:fallback)?.focus();
       });
     }
+    async function connectSaved() {
+      const api = native();
+      if (live || reader || typeof api?.cockpit_hub_load !== 'function') return false;
+      let saved;
+      try { saved = await api.cockpit_hub_load(); } catch { return false; }
+      if (!saved?.ok || !saved.saved || !saved.endpoint || !saved.project || !saved.token) return false;
+      let address;
+      try { address = cockpitEndpoint(saved.endpoint); } catch { return false; }
+      preferences = {endpoint: address, project: saved.project};
+      shortcut.hidden = false;
+      if (!dialog?.open || live || reader) return true;
+      await connectWith({address, selectedProject: saved.project, credential: saved.token, persist: false});
+      return true;
+    }
+    async function connectWith({address, selectedProject, credential, persist = true}) {
+      const previous = reader;
+      reader = null;
+      previous?.close();
+      live = false;
+      wipeSession();
+      const version = revision;
+      info('正在连接…');
+      try {
+        const next = createCockpitReader({endpoint:address,project:selectedProject,token:credential,
+          onClose:reason => {if (reader===next) disconnect(reason);}});
+        reader = next;
+        await next.ready;
+        if (reader !== next) return;
+        preferences = {endpoint:address, project:selectedProject};
+        live = true;
+        scopeProject=next.projects.length>1?'*':next.projects[0];
+        clearInterval(authorizationTimer);
+        authorizationTimer=setInterval(()=>{
+          if (next===reader && next.idle && dialog.open && !doc.hidden)
+            next.request('list_tasks',{limit:1},scopeProject).catch(()=>{
+              if(next===reader)disconnect('访问状态已变化，请重新连接');
+            });
+        },15000);
+        try { root.localStorage.setItem(key, JSON.stringify(preferences)); } catch {}
+        if (persist && typeof native()?.cockpit_hub_save === 'function') {
+          try { await native().cockpit_hub_save({endpoint:address, project:selectedProject, token:credential}); } catch {}
+        }
+        shortcut.hidden = false;
+        if (dialog.open) render();
+      } catch (error) {
+        if (valid(version)) { settings(); info(error.message); }
+      }
+    }
     function open(trigger) {
       if (!dialog) build();
       if (dialog.open) return;
@@ -1388,6 +1436,7 @@
       opener = trigger;
       dialog.showModal();
       render();
+      if (!live && !reader) void connectSaved();
     }
     function close() { if (dialog?.open) dialog.close(); }
     function back() {
@@ -1415,10 +1464,13 @@
       for (const f of [endpoint,project,secret]) f.input.required = true;
       const connect = element('button', '连接项目');
       connect.type = 'submit';
-      form.append(element('p','地址和项目已预填；只需填写运维签发的只读凭据。','hub-meta'),endpoint.el, project.el, secret.el, connect);
+      form.append(element('p','地址和项目已预填；只需填写一次只读凭据，桌面版会自动保存在本机私有目录并在下次打开时自动连接。','hub-meta'),endpoint.el, project.el, secret.el, connect);
       const forget = button('清除连接设置', () => {
         preferences = {...defaults};
         try { root.localStorage.removeItem(key); } catch {}
+        if (typeof native()?.cockpit_hub_clear === 'function') {
+          try { void native().cockpit_hub_clear(); } catch {}
+        }
         shortcut.hidden = true;
         disconnect('已清除驾驶舱连接设置');
       });
@@ -1430,35 +1482,7 @@
         catch (error) { info(error.message); return; }
         const selectedProject = project.input.value.trim(), credential = secret.input.value;
         secret.input.value = '';
-        const previous = reader;
-        reader = null;
-        previous?.close();
-        live = false;
-        wipeSession();
-        const version = revision;
-        info('正在连接…');
-        try {
-          const next = createCockpitReader({endpoint:address,project:selectedProject,token:credential,
-            onClose:reason => {if (reader===next) disconnect(reason);}});
-          reader = next;
-          await next.ready;
-          if (reader !== next) return;
-          preferences = {endpoint:address, project:selectedProject};
-          live = true;
-          scopeProject=next.projects.length>1?'*':next.projects[0];
-          clearInterval(authorizationTimer);
-          authorizationTimer=setInterval(()=>{
-            if (next===reader && next.idle && dialog.open && !doc.hidden)
-              next.request('list_tasks',{limit:1},scopeProject).catch(()=>{
-                if(next===reader)disconnect('访问状态已变化，请重新连接');
-              });
-          },15000);
-          try { root.localStorage.setItem(key, JSON.stringify(preferences)); } catch {}
-          shortcut.hidden = false;
-          if (dialog.open) render();
-        } catch (error) {
-          if (valid(version)) { settings(); info(error.message); }
-        }
+        await connectWith({address, selectedProject, credential, persist: true});
       };
       main.append(form);
     }
@@ -1797,6 +1821,20 @@
       else if(tab==='tasks')tasks(revision);
       else quota(revision);
     }
+    const checkSavedShortcut = async () => {
+      if (preferences.endpoint) return;
+      const api = native();
+      if (typeof api?.cockpit_hub_load !== 'function') return;
+      try {
+        const saved = await api.cockpit_hub_load();
+        if (saved?.ok && saved.saved && saved.endpoint && saved.project) {
+          preferences = {endpoint: cockpitEndpoint(saved.endpoint), project: saved.project};
+          shortcut.hidden = false;
+        }
+      } catch {}
+    };
+    root.addEventListener('pywebviewready', () => { void checkSavedShortcut(); });
+    void checkSavedShortcut();
     root.addEventListener('pagehide',()=>disconnect('页面连接已关闭'));
     return {open:()=>open(shortcut.hidden?menuEntry:shortcut), back, close, disconnect};
   }

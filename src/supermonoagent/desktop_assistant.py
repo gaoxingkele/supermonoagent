@@ -1,5 +1,6 @@
 """Optional desktop-only assistant, isolated from terminal transport."""
 from pathlib import Path
+import json
 from socket import gethostname
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,10 +27,7 @@ class DesktopAssistant:
             self._index = CentralSkillIndex(self._index, remote_client)
         self._models = AssistantService(self._preferences, self._index)
         self._library = LocalLibrary(self._library_root, self._preferences.path.parent / 'mylib-local')
-        static = Path(__file__).parent / 'static'
-        self._script = (static / 'mylib-assistant.js').read_text(encoding='utf-8')
-        if (static / 'assistant-chat.js').is_file():
-            self._script += '\n;\n' + (static / 'assistant-chat.js').read_text(encoding='utf-8')
+        self._script = ''
         window.expose(self.recommend_skills, self.get_assistant_preferences, self.save_assistant_preferences,
             self.set_assistant_api_key, self.assistant_chat, self.cancel_assistant_chat, self.read_assistant_skill,
             self.library_status, self.pull_library, self.commit_library_preview, self.commit_library,
@@ -41,6 +39,7 @@ class DesktopAssistant:
             self.cockpit_feed_ask_history, self.cockpit_feed_ask_clear,
             self.cockpit_feed_enroll_source, self.cockpit_feed_remove_source,
             self.workspace_connections_load, self.workspace_connections_update,
+            self.cockpit_hub_load, self.cockpit_hub_save, self.cockpit_hub_clear,
             self.cockpit_feed_inspect, self.cockpit_feed_read, self.cockpit_feed_suggest,
             self.cockpit_feed_set_automatic)
         window.events.loaded += self._loaded
@@ -126,6 +125,70 @@ class DesktopAssistant:
         if not self._native_workspace_allowed():
             return {'ok': False, 'error': 'permission_denied'}
         return self._workspace_connections.update(params)
+
+    def _cockpit_hub_path(self):
+        return self._preferences.path.parent / 'cockpit-hub.json'
+
+    def cockpit_hub_load(self):
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        path = self._cockpit_hub_path()
+        if not path.is_file():
+            return {'ok': True, 'saved': False}
+        try:
+            data = json.loads(path.read_text(encoding='utf-8-sig'))
+            if (not isinstance(data, dict)
+                    or not isinstance(data.get('endpoint'), str) or not data['endpoint'].strip()
+                    or not isinstance(data.get('project'), str) or not data['project'].strip()
+                    or not isinstance(data.get('token'), str) or not data['token'].strip()):
+                return {'ok': True, 'saved': False}
+            result = {
+                'ok': True,
+                'saved': True,
+                'endpoint': data['endpoint'].strip(),
+                'project': data['project'].strip(),
+                'token': data['token'].strip(),
+            }
+        except (OSError, ValueError):
+            return {'ok': True, 'saved': False}
+        return result if self._native_workspace_allowed() else {'ok': False, 'error': 'permission_denied'}
+
+    def cockpit_hub_save(self, params):
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        if not isinstance(params, dict):
+            return {'ok': False, 'error': 'invalid_input'}
+        endpoint = params.get('endpoint')
+        project = params.get('project')
+        token = params.get('token')
+        if (not isinstance(endpoint, str) or not 0 < len(endpoint.strip()) <= 1024
+                or not isinstance(project, str) or not 0 < len(project.strip()) <= 128
+                or not isinstance(token, str) or not 0 < len(token.strip()) <= 8192):
+            return {'ok': False, 'error': 'invalid_input'}
+        path = self._cockpit_hub_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({
+                'schema': 1,
+                'endpoint': endpoint.strip(),
+                'project': project.strip(),
+                'token': token.strip(),
+            }, ensure_ascii=False, indent=2)
+            path.write_text(payload, encoding='utf-8')
+        except OSError:
+            return {'ok': False, 'error': 'save_failed'}
+        return {'ok': True}
+
+    def cockpit_hub_clear(self):
+        if not self._native_workspace_allowed():
+            return {'ok': False, 'error': 'permission_denied'}
+        path = self._cockpit_hub_path()
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            return {'ok': False, 'error': 'clear_failed'}
+        return {'ok': True}
 
     def cockpit_feed_inspect(self):
         return self._feed_request('cockpit_feed_inspect', {})
@@ -288,5 +351,5 @@ class DesktopAssistant:
         self._models.close()
 
     def _loaded(self, *_):
-        if self._allowed():
+        if self._allowed() and self._script:
             self._window.run_js(self._script)

@@ -361,6 +361,23 @@
     if(current?.draft===draft)textarea.value=combined;
     open();return true;
   }
-  window.SuperMonoTerminalComposer={open,close:dismiss,destroy,pasteClipboard,addFiles,appendQuote,appendFeedbackDraft,acceptManaged,bindActive,focusDraft,rawEscape,submit,output,abortNativeInput,get isComposing(){return composing;},get busy(){return transfers.size>0||W.managed?.pending===true||drafts.some(draft=>draft.submitter?.pending);}};
+  function fillPromptAndExpand(text){
+    if(destroyed||typeof text!=='string'||!text.trim())return false;
+    const clean=text.trim();
+    if(new TextEncoder().encode(clean).length>65536)return false;
+    bindActive({focus:false});
+    let target;try{target=capture();}catch{return false;}
+    if(!active(target))return false;
+    remember();
+    let draft;try{draft=draftFor(target);}catch{return false;}
+    if(draft.submitter?.pending)return false;
+    draft.text=clean;draft.revision++;draft.inserted=-1;
+    saveManagedDraft(draft);
+    draft.message='已填入智能建议提示词，请确认后发送。';
+    if(current?.draft===draft)textarea.value=clean;
+    open();
+    return true;
+  }
+  window.SuperMonoTerminalComposer={open,close:dismiss,destroy,pasteClipboard,addFiles,appendQuote,appendFeedbackDraft,fillPromptAndExpand,acceptManaged,bindActive,focusDraft,rawEscape,submit,output,abortNativeInput,get isComposing(){return composing;},get busy(){return transfers.size>0||W.managed?.pending===true||drafts.some(draft=>draft.submitter?.pending);}};
   window.addEventListener('beforeunload',destroy,{once:true});bindActive({focus:false});
 })();

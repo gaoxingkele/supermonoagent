@@ -1070,4 +1070,98 @@ test('live windows preserve open details, filter by status, track unread, and re
   await drainShortTimers();
 });
 
+test('live windows hide feed/assistant tabs and completed cards offer 智能建议 that switches window and fetches next-step advice',async()=>{
+  const opened=[],copied=[],filled=[],askedProviders=[];
+  const liveRows=[
+    {sid:'local:done',machine:'redmi-16-2026',hostName:'redmi-16-2026',isLocal:true,window:'窗口 1',agent:'Claude Code',
+      connected:true,active:false,streaming:false,replaying:false,timestamp:1764700100000,screenText:'All 12 tests passed.\n> '},
+    {sid:'local:busy',machine:'redmi-16-2026',hostName:'redmi-16-2026',isLocal:true,window:'窗口 2',agent:'Codex',
+      connected:true,active:true,streaming:true,replaying:false,timestamp:1764700200000,screenText:'Compiling project...'},
+  ];
+  const head=new Element('head'),main=new Element('main'),menu=new Element('nav');
+  const stage=new Element('section'),toolbar=new Element('div'),footer=new Element('footer'),composer=new Element('div');
+  main.append(toolbar,stage,composer,footer);
+  const doc={head,createElement:tag=>new Element(tag),getElementById:id=>({'stage':stage,'app-menu':menu})[id],addEventListener(){}};
+  const api={
+    cockpit_feed_snapshot:async()=>({enabled:true,sources:[],messages:[],providers:[
+      {provider:'deepseek_api',model:'deepseek-flash'},
+      {provider:'glm_api',model:'glm-5.3'},
+    ]}),
+    cockpit_feed_read:async()=>({ok:true}),
+    cockpit_feed_ask:async params=>{
+      askedProviders.push(params.provider);
+      if(params.approve===false)return {ok:true,revision:9};
+      if(String(params.question).includes('metaRSI')){
+        return {ok:true,answer:'请先运行 git diff 核对改动，再用独立用例证伪边界条件后再提交。',provider:{provider:'glm_api',model:'glm-5.3'}};
+      }
+      return {ok:true,answer:'当前状态：已完成等待指令\n情况总结：全部 12 项测试已通过，等待下一步指令。',provider:{provider:'glm_api',model:'glm-5.3'}};
+    },
+  };
+  const liveTimers=new Map();let nextTid=0;
+  const drainShortTimers=async()=>{
+    for(let round=0;round<8;round++){
+      await flush();
+      for(const [id,{cb,ms}] of [...liveTimers])if(ms<1000){liveTimers.delete(id);cb();}
+    }
+    await flush();
+  };
+  const root={
+    document:doc,AbortController,URL,addEventListener(){},removeEventListener(){},
+    setTimeout:(cb,ms=0)=>{const id=++nextTid;liveTimers.set(id,{cb,ms});return id;},
+    clearTimeout:id=>liveTimers.delete(id),
+    SuperMonoTerminalComposer:{fillPromptAndExpand:t=>{filled.push(t);return true;}},
+    smaWorkspace:{cockpitFeed:{
+      initiallyOpen:true,fit(){},openTarget:async()=>false,copy:async t=>{copied.push(t);return true;},
+      liveWindows:()=>liveRows,openLiveWindow:sid=>{opened.push(sid);return true;},
+      setLiveMonitoring(){},refreshLiveWindows(){},
+    }},
+    pywebview:{api},
+  };
+  runInNewContext(script,root);
+  await drainShortTimers();
+  const [dock]=main.all('aside');
+  const modesDiv=dock.all('div').find(d=>d.className==='cockpit-feed-modes');
+  assert.equal(modesDiv.hidden,true);
+  const liveSection=dock.all('section').find(s=>s.attributes['aria-label']==='实时窗口状态');
+  assert.equal(liveSection.hidden,false);
+  const cards=liveSection.all('article');
+  assert.equal(cards.length,2);
+  const doneSuggest=cards[0].all('button').find(b=>b.className==='cockpit-live-suggest');
+  const busySuggest=cards[1].all('button').find(b=>b.className==='cockpit-live-suggest');
+  assert.equal(doneSuggest.hidden,false);
+  assert.equal(doneSuggest.textContent,'智能建议');
+  assert.equal(busySuggest.hidden,true);
+
+  doneSuggest.dispatch('click');
+  await drainShortTimers();
+  assert.deepEqual(opened,['local:done']);
+  assert.match(cards[0].text,/下一步智能建议/u);
+  assert.match(cards[0].text,/请先运行 git diff 核对改动/u);
+
+  const copyBtn=cards[0].all('button').find(b=>b.textContent==='复制建议');
+  copyBtn.dispatch('click');
+  await drainShortTimers();
+  assert.deepEqual(opened,['local:done','local:done']);
+  assert.deepEqual(copied,['请先运行 git diff 核对改动，再用独立用例证伪边界条件后再提交。']);
+  assert.deepEqual(filled,['请先运行 git diff 核对改动，再用独立用例证伪边界条件后再提交。']);
+  assert.match(cards[0].text,/已复制提示词并展开确认框/u);
+  assert.equal(askedProviders.every(p=>p==='glm_api'),true);
+  assert.ok(dock.all('div').find(d=>d.className==='cockpit-feed-resizer'));
+
+  // Settled summary vs updating summary & tone-colored subtitle
+  assert.equal(cards[0].attributes['data-live-tone'],'ok');
+  assert.equal(cards[1].attributes['data-live-tone'],'warn');
+  const doneBody=cards[0].all('span').find(s=>s.className==='cockpit-feed-text');
+  const busyBody=cards[1].all('span').find(s=>s.className==='cockpit-feed-text');
+  assert.equal(doneBody.attributes['data-summary-state'],'settled');
+  assert.equal(busyBody.attributes['data-summary-state'],'updating');
+
+  // Top-right × close button hides the suggestion box
+  const closeBtn=cards[0].all('button').find(b=>b.className==='cockpit-live-advice-close');
+  assert.equal(closeBtn.textContent,'×');
+  closeBtn.dispatch('click');
+  const adviceBox=cards[0].all('div').find(d=>d.className==='cockpit-live-advice');
+  assert.equal(adviceBox.hidden,true);
+});
+
 

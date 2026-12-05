@@ -13,7 +13,7 @@ from test_gemini_api import REQUEST, RESULT, _https_server
 KEY = 'synthetic-id.secret'
 ROUTES = [
     ('kimi_api', 'kimi-k2.6', 'api.moonshot.cn', '/v1/chat/completions'),
-    ('glm_api', 'glm-5.3-flash', 'open.bigmodel.cn', '/api/paas/v4/chat/completions'),
+    ('glm_api', 'glm-5.3', 'open.bigmodel.cn', '/api/paas/v4/chat/completions'),
     ('doubao_api', 'doubao-seed-2-1-pro-260915', 'ark.cn-beijing.volces.com', '/api/v3/chat/completions'),
 ]
 

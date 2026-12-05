@@ -20,7 +20,7 @@ _API_URLS = {
 }
 DEFAULT_MODELS = {
     'kimi_api': 'kimi-k2.6',
-    'glm_api': 'glm-5.3-flash',
+    'glm_api': 'glm-5.3',
     'doubao_api': 'doubao-seed-2-1-pro-260915',
 }
 ALLOWED_MODELS = {
