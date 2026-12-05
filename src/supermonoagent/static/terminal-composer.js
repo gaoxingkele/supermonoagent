@@ -25,11 +25,11 @@
   const state=node('p');state.id='terminal-composer-state';state.setAttribute('role','status');state.setAttribute('aria-live','polite');
   const upload=button('terminal-composer-upload','上传附件'),cancel=button('terminal-composer-cancel','取消上传'),insert=button('terminal-composer-insert','插入输入行'),close=button('terminal-composer-close','关闭');
   const copyPaths=button('terminal-composer-copy-paths','复制全部路径');
-  const send=button('terminal-composer-send','发送'),expand=button('terminal-composer-expand','展开'),raw=button('terminal-composer-raw','原始输入');
-  send.className='primary';send.title='确认实时终端回显后发送一次回车';expand.title='展开原多行编辑器';raw.title='明确切换到原始终端输入';
+  const send=button('terminal-composer-send','发送'),clearDraft=button('terminal-composer-clear','×'),expand=button('terminal-composer-expand','展开'),raw=button('terminal-composer-raw','原始输入');
+  send.className='primary';send.title='确认实时终端回显后发送一次回车';clearDraft.setAttribute('aria-label','清空输入框');clearDraft.title='一键清空当前输入框草稿（在底栏输入框按 Esc 也可清空）';expand.title='展开原多行编辑器';raw.title='明确切换到原始终端输入';
   const dock=node('section');dock.id='terminal-composer-dock';dock.setAttribute('aria-label','本地草稿输入');
   const editor=node('div');editor.id='terminal-composer-editor';const targetLabel=node('div');targetLabel.id='terminal-composer-target';
-  const inputRow=node('div');inputRow.className='composer-input-row';inputRow.append(textarea,send,expand,raw);
+  const inputRow=node('div');inputRow.className='composer-input-row';inputRow.append(textarea,clearDraft,send,expand,raw);
   insert.className='primary';
   const actions=node('div');actions.className='composer-actions';actions.append(paste,chooseFiles,chooseImages,upload,cancel,copyPaths,insert,close);
   editor.append(targetLabel,heading,label,inputRow,hint,fileLabel,picker,files,receipts,capability,progress,state,actions);dock.append(editor);document.body.append(dialog);toolbar.prepend(dock);
@@ -103,6 +103,7 @@
     insert.title='附件必须先收到目标电脑的保存回执；文本通过终端粘贴提交，不额外按 Enter。';
     if(target?.managed){insert.textContent='发送记录消息';insert.title='通过结构化对话发送；只有保存接受回执后才清空对应草稿。未知回执保留原提交标识。';}
     send.disabled=insert.disabled||(!target?.managed&&typeof window.TerminalClient?.createComposerSubmitter!=='function');
+    clearDraft.disabled=!ctx||pending||(!draft.text&&!textarea.value&&draft.uncertain===null);
     send.hidden=!!target?.managed&&dialog.open;insert.hidden=!!target?.managed&&!dialog.open;
     expand.hidden=dialog.open;raw.hidden=dialog.open;raw.disabled=!target||!!target.managed;
     raw.textContent=target?.managed?'只读输出':target?.pane.localDraftRaw?'原始输入':'本地草稿';
@@ -308,11 +309,23 @@
     });if(!accepted)draft.message='未完成粘贴，未发送回车；草稿保留。';render();return accepted;}
     catch{if(draft.uncertain!==text)draft.message='粘贴失败，未发送回车；草稿保留。';draft.sendJob=null;render();return false;}
   }
-  send.onclick=submit;
+  function clearText(){
+    const ctx=current;if(!ctx||ctx.draft.submitter?.pending)return false;
+    const draft=ctx.draft;
+    if(!draft.text&&!textarea.value&&draft.uncertain===null)return false;
+    draft.text='';draft.revision++;draft.inserted=-1;draft.uncertain=null;
+    saveManagedDraft(draft);
+    textarea.value='';
+    draft.message='已清空输入框。';
+    render();textarea.focus();
+    return true;
+  }
+  send.onclick=submit;clearDraft.onclick=clearText;
   textarea.addEventListener('focus',()=>{if(current&&!dialog.open&&current.target.pane.localDraftRaw){current.target.pane.localDraftRaw=false;render();}});
   textarea.addEventListener('compositionstart',()=>{composing=true;});textarea.addEventListener('compositionend',()=>{composing=false;});
   textarea.addEventListener('keydown',event=>{
     if(dialog.open){if(event.ctrlKey&&event.key==='Enter'&&!composing&&!event.isComposing){event.preventDefault();submit();}return;}
+    if(event.key==='Escape'&&!composing&&!event.isComposing&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&(textarea.value||current?.draft?.text||current?.draft?.uncertain!==null)){event.preventDefault();clearText();return;}
     const action=window.TerminalClient?.composerAction(event,composing);newline=action==='newline';if(action==='send'){event.preventDefault();submit();}
   });
   textarea.addEventListener('beforeinput',event=>{if(dialog.open)return;if(newline){newline=false;return;}if(window.TerminalClient?.composerAction(event,composing)==='send'){event.preventDefault();submit();}});
@@ -378,6 +391,6 @@
     open();
     return true;
   }
-  window.SuperMonoTerminalComposer={open,close:dismiss,destroy,pasteClipboard,addFiles,appendQuote,appendFeedbackDraft,fillPromptAndExpand,acceptManaged,bindActive,focusDraft,rawEscape,submit,output,abortNativeInput,get isComposing(){return composing;},get busy(){return transfers.size>0||W.managed?.pending===true||drafts.some(draft=>draft.submitter?.pending);}};
+  window.SuperMonoTerminalComposer={open,close:dismiss,destroy,pasteClipboard,addFiles,appendQuote,appendFeedbackDraft,fillPromptAndExpand,acceptManaged,bindActive,focusDraft,rawEscape,submit,clear:clearText,output,abortNativeInput,get isComposing(){return composing;},get busy(){return transfers.size>0||W.managed?.pending===true||drafts.some(draft=>draft.submitter?.pending);}};
   window.addEventListener('beforeunload',destroy,{once:true});bindActive({focus:false});
 })();

@@ -336,7 +336,8 @@ def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
         print(url)
         return
     if browser:
-        if not webbrowser.open(url):
+        from .desktop_shell import open_in_browser
+        if not open_in_browser(url, browser_module=webbrowser):
             raise SystemExit("No default browser could be opened")
         return
     if sys.platform != "win32":

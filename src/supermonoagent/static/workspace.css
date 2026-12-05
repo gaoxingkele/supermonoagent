@@ -73,6 +73,7 @@ main>footer>.footer-spacer{flex:0 1 0}
 #terminal-composer-raw[aria-pressed=true]{color:#82cfff;border-color:#82cfff}
 #terminal-composer .composer-input-row{display:block}
 #terminal-composer .composer-input-row>#terminal-composer-text{width:100%}
+#terminal-composer .composer-input-row>#terminal-composer-clear{margin:5px 6px 0 0}
 #terminal-composer .composer-input-row>#terminal-composer-send{margin-top:5px}
 #terminal-composer #terminal-composer-target{font-size:11px;color:#aeb8c4;white-space:normal}
 .journal-source-project{margin-top:10px}

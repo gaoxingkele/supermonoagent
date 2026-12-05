@@ -40,3 +40,19 @@ def test_open_external_checks_page_origin_and_path(window):
     window.url='http://127.0.0.1:1234/other'
     with pytest.raises(ValueError):item.open_external('https://example.com/')
     assert window.opened==[]
+
+
+def test_open_in_browser_prefers_windows_browser_exe(monkeypatch, tmp_path):
+    fake_edge = tmp_path / 'msedge.exe'
+    fake_edge.write_bytes(b'MZ')
+    fake_store = tmp_path / 'OpenWith.exe'
+    fake_store.write_bytes(b'MZ')
+    assert S._extract_windows_exe(f'"{fake_edge}" --single-argument %1') == str(fake_edge)
+    assert S._extract_windows_exe(f'"{fake_store}" %1') is None
+
+    launched = []
+    monkeypatch.setattr(S.sys, 'platform', 'win32')
+    monkeypatch.setattr(S, '_windows_browser_executable', lambda scheme='https': str(fake_edge))
+    monkeypatch.setattr(S.subprocess, 'Popen', lambda argv, **kw: launched.append((argv, kw)))
+    assert S.open_in_browser('https://example.com/a?b=1') is True
+    assert launched and launched[0][0] == [str(fake_edge), 'https://example.com/a?b=1']

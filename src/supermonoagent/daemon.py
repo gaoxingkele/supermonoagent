@@ -1159,7 +1159,8 @@ class Daemon:
             parsed = urlsplit(url.strip())
             if parsed.scheme not in ('http', 'https') or not parsed.netloc:
                 return [pack_json(OP_URL_OPEN, {'request': request, 'ok': False, 'error': '仅支持完整的 http(s) 链接。'})], None
-            opened = await asyncio.to_thread(webbrowser.open, parsed.geturl(), new=2)
+            from .desktop_shell import open_in_browser
+            opened = await asyncio.to_thread(open_in_browser, parsed.geturl(), browser_module=webbrowser)
             if not self.client_authorized(client):
                 return [], 4001
             return [pack_json(OP_URL_OPEN, {'request': request, 'ok': bool(opened),
