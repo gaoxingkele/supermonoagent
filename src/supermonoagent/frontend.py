@@ -532,7 +532,9 @@ class Frontend:
                 status = await asyncio.to_thread(health, self.backend)
             except (OSError, ValueError):
                 return web.text_response(connection, 503, '{"ok":false}', "application/json")
+            from . import __version__
             status = {"ok": bool(status.get("ok")), "role": "frontend", "backend": self.backend, "revision": self.version,
+                      "app_version": self.bundled_version or __version__,
                       "update_feed": self.update_feed, "update_root_id": _path_id(self.update_root),
                       "owner_token_file_id": _path_id(self.owner_token_file),
                       "local_workspaces_id": self.local_workspaces_id}

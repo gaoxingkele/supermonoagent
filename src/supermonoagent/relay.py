@@ -468,7 +468,8 @@ class Relay:
         room.host = ws
         self._publish()
         try:
-            await ws.send(json.dumps({"op": "ready", "flow_control": 1 if room.flow_control else 0}))
+            from . import __version__
+            await ws.send(json.dumps({"op": "ready", "version": __version__, "flow_control": 1 if room.flow_control else 0}))
             async for message in ws:
                 if isinstance(message, str):
                     try:
@@ -567,7 +568,8 @@ class Relay:
                     return
             else:
                 await room.host.send(json.dumps({'op':'join','id':phone_id,'token':token,'reliable':reliable}))
-            await ws.send(json.dumps({'op':'ready'}))
+            from . import __version__
+            await ws.send(json.dumps({'op':'ready','version':__version__}))
             await self.release_notifier.send_current(ws)
             sender = asyncio.create_task(self._drain(
                 ws, queue, lambda: self._phone_sent(room, phone_id)))

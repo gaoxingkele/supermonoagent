@@ -91,7 +91,7 @@
       Object.assign(this,{id,name,config:{...settings},ws:null,generation:0,retry:0,retryTimer:0,pingTimer:0,
         connected:false,supported:false,helloSent:false,catalog:[],groups:[],controls:{},capabilities:{},identity:{},activity:new Map(),agents:new Map(),
         selectedGroup:'',collapsed:read(sessionStorage,'sma.workspace.collapsed.'+id)==='true',initialCatalog:true,pendingNewSession:null,subscriptionSignature:'',
-        phase:'offline',error:'',pingSentAt:null,daemonInfo:null,meter:new C.ConnectionMeter(performance.now()),rates:{tx:0,rx:0},
+        phase:'offline',error:'',pingSentAt:null,daemonInfo:null,relayVersion:null,meter:new C.ConnectionMeter(performance.now()),rates:{tx:0,rx:0},
         managedCalibrationTail:Promise.resolve()});
     }
   }
@@ -1342,7 +1342,7 @@
       try{
         metrics.receivedBytes+=host.meter.received(event.data);
         if(typeof event.data==='string'){
-          const message=JSON.parse(event.data);if(message.op==='ready')handshake(host);else if(message.op==='ui_update')receiveUpdateHint(message);else if(message.error){host.error=String(message.error);updateConnection();}return;
+          const message=JSON.parse(event.data);if(message.op==='ready'){if(typeof message.version==='string'&&message.version)host.relayVersion=message.version;else if(!host.relayVersion)host.relayVersion=message.flow_control!==undefined?'v2 (flow-control)':'未知';handshake(host);}else if(message.op==='ui_update')receiveUpdateHint(message);else if(message.error){host.error=String(message.error);updateConnection();}return;
         }
         const {op,payload}=C.unpack(new Uint8Array(event.data));
         if(op===2||op===7){
@@ -2460,7 +2460,8 @@
   function updateDaemonInfo(host,info){
     const pid=Number.isInteger(info.pid)&&info.pid>0&&info.pid<=2147483647?info.pid:null;
     const uptime=typeof info.uptime_seconds==='number'&&Number.isFinite(info.uptime_seconds)&&info.uptime_seconds>=0&&info.uptime_seconds<=Number.MAX_SAFE_INTEGER?info.uptime_seconds:null;
-    host.daemonInfo={pid,uptime,receivedAt:performance.now()};
+    const version=typeof info.version==='string'&&info.version.trim()?info.version.trim():(host.daemonInfo?.version||null);
+    host.daemonInfo={pid,uptime,version,receivedAt:performance.now()};
   }
   function invalidateDaemonMonitorHost(host){
     if(daemonMonitor.pending?.context.host===host)daemonMonitor.pending=null;
@@ -2843,6 +2844,42 @@
   addEventListener('pywebviewready',()=>{refreshDirectControl();maybeProbeDirect(currentHost());});
   $('menu-connect').onclick=()=>showRelayProfiles();
   $('menu-daemon-monitor').onclick=showDaemonMonitor;
+  async function showAbout(){
+    closeAppMenu();
+    const dlg=$('about-dialog');if(!dlg)return;
+    let desktopVer=document.documentElement.dataset.appVersion||'未知';
+    let uiRev='';
+    try{
+      const r=await fetch('/__frontend-info',{cache:'no-store'});
+      if(r.ok){
+        const info=await r.json();
+        if(typeof info.app_version==='string'&&info.app_version)desktopVer=info.app_version;
+        if(typeof info.revision==='string'&&info.revision)uiRev=info.revision;
+      }
+    }catch{}
+    $('about-desktop-version').textContent='v'+desktopVer.replace(/^v/,'')+(uiRev?' ('+uiRev+')':'');
+    const localHost=hosts.get('local');
+    const localVer=localHost?.daemonInfo?.version;
+    const localPid=localHost?.daemonInfo?.pid;
+    $('about-daemon-version').textContent=localVer?('v'+localVer.replace(/^v/,'')+(localPid?' · PID '+localPid:'')):(localHost?.connected?(localPid?'旧版后台 · PID '+localPid:'已连接（旧版未上报版本号）'):'未连接');
+    const relayHosts=[...hosts.values()].filter(h=>h.config?.relay);
+    const knownRelay=relayHosts.find(h=>h.relayVersion)?.relayVersion;
+    const relayUrl=relayHosts[0]?.config?.relay||'';
+    $('about-relay-version').textContent=knownRelay?(knownRelay+(relayUrl?' · '+relayUrl:'')):(relayHosts.length?('已配置 ('+relayUrl+') · 旧版中继未上报版本号'):'未连接中继');
+    const list=$('about-hosts-list');list.replaceChildren();
+    for(const host of hosts.values()){
+      const label=host.identity.machine||host.name,room=host.config.code||'本机直连';
+      const dVer=host.daemonInfo?.version?('v'+host.daemonInfo.version.replace(/^v/,'')):(host.connected?'旧版后台（未上报）':'未连接');
+      const pidText=host.daemonInfo?.pid?' · PID '+host.daemonInfo.pid:'';
+      const row=node('div','daemon-monitor-row');row.setAttribute('role','listitem');
+      row.append(node('strong','',label+' · '+room),node('span','',dVer+pidText));
+      list.append(row);
+    }
+    if(!dlg.open)dlg.showModal();
+  }
+  if($('menu-about'))$('menu-about').onclick=()=>{void showAbout();};
+  if($('about-close'))$('about-close').onclick=()=>$('about-dialog')?.close();
+  if($('about-ok'))$('about-ok').onclick=()=>$('about-dialog')?.close();
   $('daemon-monitor-close').onclick=()=>$('daemon-monitor-dialog').close();
   $('daemon-monitor-dialog').addEventListener('close',closeDaemonMonitor);
   $('daemon-monitor-select').onchange=()=>{daemonMonitor.hostID=$('daemon-monitor-select').value;daemonMonitor.pending=null;daemonMonitor.denied=null;$('daemon-monitor-log').textContent='';requestDaemonLogs();};

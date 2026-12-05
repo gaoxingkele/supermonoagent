@@ -1212,7 +1212,8 @@ class Daemon:
             lines = body.get('lines', 80)
             if not isinstance(request, str) or len(request) > 64 or type(lines) is not int or lines < 0:
                 raise ProtocolError('Invalid daemon log request')
-            reply = {'request': request, 'pid': os.getpid(), 'uptime_seconds': int(time.monotonic()-self.started_at)}
+            from . import __version__
+            reply = {'request': request, 'pid': os.getpid(), 'uptime_seconds': int(time.monotonic()-self.started_at), 'version': __version__}
             if client.delegated or client.token != self.token:
                 return [pack_json(OP_DAEMON_LOGS, {**reply, 'error_code': 'owner_required', 'error': '运行日志仅对后台所有者开放。'})], None
             from .daemon_logs import read_log_tail
@@ -1554,9 +1555,11 @@ class Daemon:
         relays = []
         for item in self.relay_targets:
             relays.append({"name": item.get("name") or item["url"], "url": item["url"], "up": item["url"] in self.relay_live})
+        from . import __version__
         return {
             "ok": True,
             "pid": os.getpid(),
+            "version": __version__,
             "uptime_seconds": int(time.monotonic()-self.started_at),
             "accounts": len(self.accounts.users),
             "windows": len(self.hub.windows),
