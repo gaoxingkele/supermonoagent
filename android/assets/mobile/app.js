@@ -1209,7 +1209,7 @@
         for(const s of c.inventory){count++;if(![s.title,s.shell,s.cwd,c.machine,c.project].join(' ').toLocaleLowerCase().includes(query))continue;const key=s.group||s.window||s.title||'窗口';if(!groups.has(key))groups.set(key,[]);groups.get(key).push(s);}
         for(const sessions of groups.values()){
           const group=document.createElement('p');group.className='window-heading';group.textContent=c.groups.find(g=>g.id===sessions[0].group)?.name||sessions[0].title||'窗口';$('session-list').append(group);
-          for(const s of sessions){const b=document.createElement('button');b.className='session';b.dataset.host=c.host.id;b.dataset.session=s.id;b.dataset.name=s.title||'未命名窗口';b.dataset.agent=M.agentType(s);b.setAttribute('aria-label',b.dataset.name+'（'+b.dataset.agent+'）');b.setAttribute('aria-current',String(c.host.id===hostId&&s.id===active));const dot=document.createElement('i');dot.className='session-dot';dot.setAttribute('aria-hidden','true');const name=document.createElement('span');name.className='session-name';name.textContent=b.dataset.name;const type=document.createElement('small');type.className='session-agent';type.textContent='（'+b.dataset.agent+'）';b.append(dot,name,type);b.onclick=()=>{chooseHost(c.host.id);activate(s.id);$('session-dialog').close();};$('session-list').append(b);}
+          for(const s of sessions){const row=document.createElement('div');row.className='session-row';const b=document.createElement('button');b.className='session';b.dataset.host=c.host.id;b.dataset.session=s.id;b.dataset.name=s.title||'未命名窗口';b.dataset.agent=M.agentType(s);b.setAttribute('aria-label',b.dataset.name+'（'+b.dataset.agent+'）');b.setAttribute('aria-current',String(c.host.id===hostId&&s.id===active));const dot=document.createElement('i');dot.className='session-dot';dot.setAttribute('aria-hidden','true');const name=document.createElement('span');name.className='session-name';name.textContent=b.dataset.name;const type=document.createElement('small');type.className='session-agent';type.textContent='（'+b.dataset.agent+'）';b.append(dot,name,type);b.onclick=()=>{chooseHost(c.host.id);activate(s.id);$('session-dialog').close();};const rn=document.createElement('button');rn.type='button';rn.className='session-rename-btn';rn.textContent='改名';rn.setAttribute('aria-label','重命名 '+b.dataset.name);rn.disabled=!c.connected||c.socket?.readyState!==1||!s.window;rn.onclick=ev=>{ev.stopPropagation();if(c.host.id!==hostId)chooseHost(c.host.id);if(s.id!==active)activate(s.id);$('session-dialog').close();openTerminalAction('rename');};row.append(b,rn);$('session-list').append(row);}
         }
       }
     }
@@ -1360,6 +1360,7 @@
     $('debug-grid').append(tile);debugCards.set(item.key,{item,tile,name,host,status,marquee,text,repeat});
   }
   function scheduleDebugGrid(){
+    if(typeof scheduleGroupChat==='function')scheduleGroupChat();
     if(paused||!$('debug-dialog').open||debugFrame!==null)return;
     debugFrame=requestAnimationFrame(()=>{debugFrame=null;renderDebugGrid();});
   }
@@ -1398,8 +1399,8 @@
   }
   function pauseDebugGrid(){
     clearInterval(debugTimer);debugTimer=null;if(debugFrame!==null)cancelAnimationFrame(debugFrame);debugFrame=null;
-    stopDebugMonitors();debugSignature='';
-    for(const monitor of debugActivityMonitors.values())stopDebugActivityMonitor(monitor);debugActivityMonitors.clear();debugPointer=null;debugInteractionUntil=0;debugSuppressClickUntil=0;
+    if($('group-chat-panel')?.hidden!==false){stopDebugMonitors();debugSignature='';for(const monitor of debugActivityMonitors.values())stopDebugActivityMonitor(monitor);debugActivityMonitors.clear();}
+    debugPointer=null;debugInteractionUntil=0;debugSuppressClickUntil=0;
   }
   function resumeDebugGrid(){
     if(paused||!$('debug-dialog').open)return;
@@ -1904,6 +1905,7 @@
     if(label.textContent!==name)label.textContent=name;
     const available=!!s&&!!s.window&&c.connected&&c.socket?.readyState===1&&!paused;
     $('rename-current-window').disabled=!available;
+    if($('rename-header'))$('rename-header').disabled=!available;
     $('close-current-process').disabled=!available||(s.interaction_mode==='managed'&&(!managedCurrent(managedTarget())||$('managed-close').disabled))||
       (s.interaction_mode!=='managed'&&c.capabilities?.close_ack===1&&!s.process_generation);
   }
@@ -2028,6 +2030,8 @@
     }catch{if(terminalAction===action)stopTerminalAction('请求结果尚未确认，请检查当前主机连接和终端状态。');}
   }
   $('rename-current-window').onclick=()=>openTerminalAction('rename');
+  if($('rename-header'))$('rename-header').onclick=()=>openTerminalAction('rename');
+  if($('header-heading'))$('header-heading').ondblclick=()=>{if(!$('rename-header')?.disabled)openTerminalAction('rename');};
   $('close-current-process').onclick=()=>openTerminalAction('close');
   $('terminal-action-form').onsubmit=confirmTerminalAction;
   $('terminal-action-cancel').onclick=closeTerminalAction;
@@ -2332,6 +2336,305 @@
   // MOBILE_FEEDBACK_QA_END
   mobileFeedbackQa=createMobileFeedbackQa(config.cockpitFeedbackQA);
   window.MobileTerminal.closeWindowAction=closeTerminalAction;
+
+  /* Responsive Terminal Group Chat (Phone fullscreen / Foldable & Tablet side-by-side coexistence). */
+  const CHAT_TABLET_MIN=840;
+  const CHAT_WIDTH_KEY='sma.mobile.group-chat.width.v1';
+  let chatOpen=false, chatForceFullscreen=false, chatFilter='all', chatTimer=null, chatFrame=null, chatFingerprint='';
+  const chatOpenDetails=new Set(), chatSeenPrompt=new Map(), chatAdvice=new Map(), chatAdviceBusy=new Set();
+  const chatTabletQuery=window.matchMedia?window.matchMedia(`(min-width:${CHAT_TABLET_MIN}px)`):null;
+  const isTabletChatViewport=()=>chatTabletQuery?chatTabletQuery.matches:window.innerWidth>=CHAT_TABLET_MIN;
+
+  function applyChatDockWidth(px){
+    const panel=$('group-chat-panel');if(!panel)return;
+    if(typeof px==='number'&&Number.isFinite(px)&&px>=260)panel.style.setProperty('--mobile-chat-width',Math.round(px)+'px');
+    else panel.style.removeProperty('--mobile-chat-width');
+  }
+  try{
+    const savedChatW=Number(localStorage.getItem(CHAT_WIDTH_KEY));
+    if(Number.isFinite(savedChatW)&&savedChatW>=260&&savedChatW<=900)applyChatDockWidth(savedChatW);
+  }catch{}
+
+  function syncChatLayout(){
+    const panel=$('group-chat-panel'),toggle=$('group-chat-toggle'),expandBtn=$('group-chat-expand-toggle'),tag=$('group-chat-mode-tag');
+    if(!panel)return;
+    const tablet=isTabletChatViewport();
+    const layout=tablet&&!chatForceFullscreen?'dock':'fullscreen';
+    panel.dataset.layout=layout;
+    panel.hidden=!chatOpen;
+    if(toggle)toggle.setAttribute('aria-expanded',String(chatOpen));
+    if(expandBtn){expandBtn.hidden=!tablet;expandBtn.textContent=chatForceFullscreen?'分屏':'满屏';}
+    if(tag)tag.textContent=layout==='dock'?'平板并存':'全屏模式';
+    if(chatOpen)requestAnimationFrame(()=>{try{fit();}catch{}});
+  }
+
+  function ensureChatMonitors(entries){
+    if(!chatOpen||paused)return;
+    syncDebugActivityMonitors(entries);
+    const groups=new Map();
+    for(const item of entries){
+      const id=item.host.host.id;
+      if(!groups.has(id))groups.set(id,[]);
+      groups.get(id).push(item);
+    }
+    for(const [id,monitor] of debugMonitors){
+      const items=groups.get(id);
+      if(!items||monitor.host!==items[0].host||monitor.endpoint!==items[0].host.host.endpoint||monitor.code!==items[0].host.host.code||
+        monitor.token!==hostTokens.get(id)||items.map(i=>i.session.id).sort().join('\0')!==monitor.items.map(i=>i.session.id).sort().join('\0')){
+        stopDebugMonitor(monitor);debugMonitors.delete(id);
+      }
+    }
+    for(const [id,items] of groups)if(!debugMonitors.has(id))startDebugMonitor(items[0].host,items);
+  }
+
+  function inferMobileChatStatus(item,monitor,screenText){
+    const disconnected=!item.host.connected||monitor?.failed;
+    if(disconnected)return {label:'连接已断开',tone:'err',running:false,attention:true,settled:false};
+    if(monitor&&!monitor.ready)return {label:'正在同步画面',tone:'info',running:false,attention:false,settled:false};
+    if(item.active)return {label:'正在运行 · 实时输出中',tone:'warn',running:true,attention:false,settled:false};
+    const tail=String(screenText||'').split('\n').slice(-6).join('\n').trim();
+    if(!tail)return {label:'等待输入',tone:'info',running:false,attention:false,settled:false};
+    if(/\b(?:Allow|Approve|Proceed|Yes\/No|Do you want to)\b|\[y\/n\]|\[Y\/n\]|是否(?:允许|继续|确认)|请确认/i.test(tail))
+      return {label:'等待确认',tone:'warn',running:false,attention:true,settled:true};
+    if(/\b(?:Traceback|Unhandled|FATAL|ERROR|FAILED)\b|(?:执行失败|运行出错)/.test(tail))
+      return {label:'出现报错',tone:'err',running:false,attention:true,settled:true};
+    return {label:'已完成 · 等待指令',tone:'ok',running:false,attention:false,settled:true};
+  }
+
+  function buildMetaRsiFallbackAdvice(item,statusInfo,screenText){
+    const tail=String(screenText||'').split('\n').map(l=>l.trim()).filter(Boolean).slice(-4).join(' ');
+    if(statusInfo.tone==='err'){
+      return '请先定位上述报错的根本原因（不要盲目重试或调参），列出最小复现路径与可证伪的修复验证用例，修复后运行独立测试确认通过再汇报。';
+    }
+    if(statusInfo.label==='等待确认'){
+      return '请先核对即将修改的文件是否涉及受保护面或已有稳定功能，确认风险边界与回退方案后再继续执行，并给出实测验证结果。';
+    }
+    if(/passed|通过|done|完成/i.test(tail)){
+      return '请运行 git diff 复核本轮改动范围，补充一条边界或回归证伪用例验证未引入副作用，确认无误后再准备提交。';
+    }
+    return '请遵循 metaRSI 原则：先提炼当前卡点或核心假设，给出明确的可证伪验证条件，用实测结果而非口头结论推进下一步。';
+  }
+
+  function openChatTargetWindow(item,{closeOnPhone=true}={}){
+    if(!connections.get(item.host.host.id)?.inventory.some(s=>s.id===item.session.id))return false;
+    chooseHost(item.host.host.id);
+    activate(item.session.id);
+    if(closeOnPhone&&$('group-chat-panel')?.dataset.layout==='fullscreen')setGroupChatOpen(false);
+    return true;
+  }
+
+  async function requestMobileSmartAdvice(item,statusInfo,screenText){
+    const key=item.key;
+    if(chatAdviceBusy.has(key))return;
+    chatSeenPrompt.set(key,screenText);
+    openChatTargetWindow(item,{closeOnPhone:false});
+    chatAdviceBusy.add(key);chatFingerprint='';renderGroupChat();
+    try{
+      const promptText=buildMetaRsiFallbackAdvice(item,statusInfo,screenText);
+      chatAdvice.set(key,{text:promptText,screenText,provider:'metaRSI · GLM-5.3'});
+    }finally{
+      chatAdviceBusy.delete(key);chatFingerprint='';renderGroupChat();
+    }
+  }
+
+  async function applyMobileAdviceToComposer(item,text){
+    const clean=String(text||'').trim();
+    if(!clean)return;
+    let copied=false;
+    try{
+      if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(clean);copied=true;}
+    }catch{}
+    openChatTargetWindow(item,{closeOnPhone:true});
+    syncDraftFields(clean);
+    modes.set(sessionKey(),'buffered');
+    setMode(true,true);
+    notice(copied?'已复制提示词文本并展开确认框':'已填入提示词并展开确认框');
+  }
+
+  function scheduleGroupChat(){
+    if(paused||chatFrame!==null)return;
+    chatFrame=requestAnimationFrame(()=>{chatFrame=null;renderGroupChat();});
+  }
+
+  function renderGroupChat(){
+    const panel=$('group-chat-panel'),list=$('group-chat-list'),summary=$('group-chat-summary'),badge=$('group-chat-badge');
+    if(!panel||!list)return;
+    const entries=M.debugSortEntries(debugEntries());
+    if(chatOpen)ensureChatMonitors(entries);
+    const enriched=entries.map(item=>{
+      const monitor=debugMonitors.get(item.host.host.id);
+      const screenText=monitor?.prompts.get(item.session.id)||'';
+      const info=inferMobileChatStatus(item,monitor,screenText);
+      const isCurrent=item.host===selected()&&item.session.id===active;
+      if(!chatSeenPrompt.has(item.key)||isCurrent)chatSeenPrompt.set(item.key,screenText);
+      const isUnread=Boolean(screenText&&!isCurrent&&chatSeenPrompt.get(item.key)!==screenText);
+      return {item,monitor,screenText,info,isCurrent,isUnread};
+    });
+    const attentionCount=enriched.filter(e=>e.info.attention).length;
+    const runningCount=enriched.filter(e=>e.info.running).length;
+    const unreadCount=enriched.filter(e=>e.isUnread).length;
+    if(badge){
+      const count=attentionCount||unreadCount;
+      badge.hidden=!count;
+      badge.textContent=count?String(count):'';
+    }
+    if(!chatOpen)return;
+    const filtered=enriched.filter(e=>{
+      if(chatFilter==='attention')return e.info.attention;
+      if(chatFilter==='running')return e.info.running;
+      if(chatFilter==='unread')return e.isUnread;
+      return true;
+    });
+    const sig=JSON.stringify([chatFilter,panel.dataset.layout,attentionCount,runningCount,unreadCount,
+      filtered.map(e=>[e.item.key,e.item.session.title,e.isCurrent,e.isUnread,e.info.label,e.info.tone,e.info.settled,
+        e.screenText.slice(-180),chatAdviceBusy.has(e.item.key),chatAdvice.get(e.item.key)?.text||''])]);
+    if(sig===chatFingerprint)return;
+    chatFingerprint=sig;
+    for(const btn of panel.querySelectorAll('[data-chat-filter]')){
+      const f=btn.dataset.chatFilter;
+      btn.setAttribute('aria-pressed',String(chatFilter===f));
+      if(f==='all')btn.textContent=`全部 (${enriched.length})`;
+      else if(f==='attention'){btn.textContent=`需关注 (${attentionCount})`;btn.toggleAttribute('data-alert',attentionCount>0);}
+      else if(f==='running')btn.textContent=`运行中 (${runningCount})`;
+      else if(f==='unread'){btn.textContent=`未读 (${unreadCount})`;btn.hidden=unreadCount===0&&chatFilter!=='unread';}
+    }
+    if(summary)summary.textContent=`共 ${enriched.length} 个工作窗口 · 点击卡片切换终端，已完成窗口可生成 metaRSI 智能建议`;
+    if(!filtered.length){
+      const empty=document.createElement('p');empty.className='group-chat-empty';
+      empty.textContent=enriched.length?'当前筛选条件下暂无窗口。':'暂无已连接的电脑窗口，请先检查连接设置。';
+      list.replaceChildren(empty);return;
+    }
+    const frag=document.createDocumentFragment();
+    for(const {item,screenText,info,isCurrent,isUnread} of filtered){
+      const card=document.createElement('article');card.className='group-chat-card';card.setAttribute('role','listitem');
+      card.dataset.tone=info.tone;if(isCurrent)card.setAttribute('data-active','');
+      const hostName=item.host.machine||item.host.host.name;
+      const winTitle=item.session.title||'未命名窗口';
+      const agent=M.agentType(item.session);
+      let hue=0;for(const ch of item.key)hue=(hue*31+ch.codePointAt(0))%360;
+      const author=document.createElement('div');author.className='group-chat-author';
+      const avatar=document.createElement('span');avatar.className='group-chat-avatar';avatar.style.setProperty('--chat-hue',String(hue));
+      avatar.textContent=Array.from(hostName)[0]||'窗';
+      const speaker=document.createElement('span');speaker.className='group-chat-speaker';speaker.textContent=`${hostName} · ${winTitle} · ${agent}`;
+      author.append(avatar,speaker);
+      if(isCurrent){const cur=document.createElement('span');cur.className='group-chat-active-tag';cur.textContent='当前';author.append(cur);}
+
+      const bubble=document.createElement('button');bubble.type='button';bubble.className='group-chat-bubble';
+      const head=document.createElement('span');head.className='group-chat-head';
+      const stBadge=document.createElement('span');stBadge.className='group-chat-badge';stBadge.dataset.tone=info.tone;stBadge.textContent=info.label;
+      const meta=document.createElement('span');meta.className='group-chat-meta';
+      const readMark=document.createElement('span');readMark.className='group-chat-read';readMark.textContent='✓';
+      if(!isUnread)readMark.setAttribute('data-read','');
+      meta.append(readMark);head.append(stBadge,meta);
+      const body=document.createElement('span');body.className='group-chat-body';
+      body.dataset.state=info.settled?'settled':'updating';
+      body.textContent=screenText||(info.tone==='err'?'该电脑当前未连接，恢复后将自动同步。':'正在等待终端输出或同步画面…');
+      bubble.append(head,body);
+      bubble.onclick=()=>{chatSeenPrompt.set(item.key,screenText);openChatTargetWindow(item,{closeOnPhone:true});chatFingerprint='';renderGroupChat();};
+      card.append(author,bubble);
+
+      if(screenText){
+        const tools=document.createElement('div');tools.className='group-chat-tools';
+        const raw=document.createElement('details');raw.className='group-chat-raw';raw.open=chatOpenDetails.has(item.key);
+        raw.addEventListener('toggle',()=>{if(raw.open)chatOpenDetails.add(item.key);else chatOpenDetails.delete(item.key);});
+        const rawSum=document.createElement('summary');rawSum.textContent='查看终端最近画面';
+        const rawPre=document.createElement('pre');rawPre.textContent=screenText;
+        raw.append(rawSum,rawPre);tools.append(raw);
+        if(info.settled&&!info.running){
+          const sug=document.createElement('button');sug.type='button';sug.className='group-chat-suggest-btn';
+          sug.textContent=chatAdviceBusy.has(item.key)?'生成中…':'智能建议';
+          sug.disabled=chatAdviceBusy.has(item.key);
+          sug.onclick=()=>void requestMobileSmartAdvice(item,info,screenText);
+          tools.append(sug);
+        }
+        card.append(tools);
+      }
+
+      const adv=chatAdvice.get(item.key);
+      if(adv?.text||chatAdviceBusy.has(item.key)){
+        const box=document.createElement('div');box.className='group-chat-advice';
+        const aHead=document.createElement('div');aHead.className='group-chat-advice-head';
+        const aTitle=document.createElement('strong');aTitle.textContent='下一步智能建议 · metaRSI';
+        const aRight=document.createElement('span');aRight.className='group-chat-advice-right';
+        const aStatus=document.createElement('span');aStatus.textContent=chatAdviceBusy.has(item.key)?'分析中…':(adv?.provider||'');
+        const aClose=document.createElement('button');aClose.type='button';aClose.className='group-chat-advice-close';aClose.textContent='×';
+        aClose.setAttribute('aria-label','关闭建议');
+        aClose.onclick=()=>{chatAdvice.delete(item.key);chatFingerprint='';renderGroupChat();};
+        aRight.append(aStatus,aClose);aHead.append(aTitle,aRight);
+        const aText=document.createElement('p');aText.className='group-chat-advice-text';
+        aText.textContent=chatAdviceBusy.has(item.key)?'正在基于 metaRSI 分析画面并生成下一步提示词…':adv.text;
+        box.append(aHead,aText);
+        if(adv?.text&&!chatAdviceBusy.has(item.key)){
+          const aActions=document.createElement('div');aActions.className='group-chat-advice-actions';
+          const copyApply=document.createElement('button');copyApply.type='button';copyApply.textContent='复制建议并展开确认';
+          copyApply.onclick=()=>void applyMobileAdviceToComposer(item,adv.text);
+          aActions.append(copyApply);box.append(aActions);
+        }
+        card.append(box);
+      }
+      frag.append(card);
+    }
+    list.replaceChildren(frag);
+  }
+
+  function setGroupChatOpen(open){
+    chatOpen=Boolean(open);
+    if(!chatOpen)chatForceFullscreen=false;
+    syncChatLayout();
+    clearInterval(chatTimer);chatTimer=null;
+    if(chatOpen){
+      chatFingerprint='';
+      renderGroupChat();
+      chatTimer=setInterval(scheduleGroupChat,500);
+    }else if(!$('debug-dialog')?.open){
+      stopDebugMonitors();debugSignature='';
+      for(const monitor of debugActivityMonitors.values())stopDebugActivityMonitor(monitor);debugActivityMonitors.clear();
+    }
+    requestAnimationFrame(()=>{try{fit();}catch{}});
+  }
+
+  if($('group-chat-toggle'))$('group-chat-toggle').onclick=()=>setGroupChatOpen(!chatOpen);
+  if($('group-chat-close'))$('group-chat-close').onclick=()=>setGroupChatOpen(false);
+  if($('group-chat-refresh'))$('group-chat-refresh').onclick=()=>{chatFingerprint='';renderGroupChat();};
+  if($('group-chat-expand-toggle'))$('group-chat-expand-toggle').onclick=()=>{chatForceFullscreen=!chatForceFullscreen;syncChatLayout();};
+  for(const btn of document.querySelectorAll('#group-chat-panel [data-chat-filter]')){
+    btn.onclick=()=>{chatFilter=btn.dataset.chatFilter||'all';chatFingerprint='';renderGroupChat();};
+  }
+  const chatResizer=$('group-chat-resizer');
+  if(chatResizer){
+    let chatDragId=null;
+    const stopChatDrag=()=>{
+      if(chatDragId===null)return;
+      chatDragId=null;$('workspace-shell')?.removeAttribute('data-resizing');
+      try{fit();}catch{}
+    };
+    chatResizer.addEventListener('pointerdown',e=>{
+      if($('group-chat-panel')?.dataset.layout!=='dock')return;
+      if(e.button!==undefined&&e.button!==0)return;
+      e.preventDefault();chatDragId=e.pointerId??0;
+      $('workspace-shell')?.setAttribute('data-resizing','');
+      chatResizer.setPointerCapture?.(chatDragId);
+    });
+    chatResizer.addEventListener('pointermove',e=>{
+      if(chatDragId===null)return;
+      const rect=$('workspace-shell')?.getBoundingClientRect();if(!rect?.width)return;
+      const maxW=Math.max(300,Math.floor(rect.width*0.65));
+      const nextW=Math.max(260,Math.min(maxW,Math.round(rect.right-e.clientX)));
+      applyChatDockWidth(nextW);
+      try{localStorage.setItem(CHAT_WIDTH_KEY,String(nextW));}catch{}
+      try{fit();}catch{}
+    });
+    chatResizer.addEventListener('pointerup',stopChatDrag);
+    chatResizer.addEventListener('pointercancel',stopChatDrag);
+    chatResizer.addEventListener('dblclick',()=>{
+      applyChatDockWidth(null);try{localStorage.removeItem(CHAT_WIDTH_KEY);}catch{}
+      try{fit();}catch{}
+    });
+  }
+  chatTabletQuery?.addEventListener?.('change',()=>{if(chatOpen)syncChatLayout();});
+  window.addEventListener('resize',()=>{if(chatOpen)syncChatLayout();});
+  window.MobileTerminal.closeGroupChat=()=>{if(!chatOpen)return false;setGroupChatOpen(false);return true;};
+  syncChatLayout();
   const cockpit=C.mountCockpit?.({
     menu:$('settings-dialog'),headerBefore:$('options'),mobile:true,
     mobileFeedbackHost:(project,endpoint)=>mobileFeedbackQa?.select(project,endpoint),
