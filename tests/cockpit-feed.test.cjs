@@ -951,10 +951,12 @@ test('live windows mode lists working left-sidebar windows chronologically with 
   const cards=liveSection.all('article');
   assert.equal(cards.length,2);
   // Chronological order: local:s2 (earlier timestamp) first, ewan:s1 (later timestamp) second!
-  assert.match(cards[0].text,/redmi-16-2026 \(本机\) · 项目申报 · AGY/u);
+  assert.match(cards[0].text,/redmi-16-2026 \(本机\) · 项目申报/u);
+  assert.equal(cards[0].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'gemini');
   assert.match(cards[0].text,/初稿已完成/u);
   assert.match(cards[0].text,/已完成项目申报书预算章节初稿编写/u);
-  assert.match(cards[1].text,/Ewan \(804e8e\) · 窗口 1 · Claude Code/u);
+  assert.match(cards[1].text,/Ewan \(804e8e\) · 窗口 1/u);
+  assert.equal(cards[1].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'claude');
   assert.match(cards[1].text,/已完成等待指令/u);
   assert.match(cards[1].text,/已完成鉴权缺陷修复并通过全部测试/u);
   // Ensure history_question was never sent (assistant history remains clean)
@@ -1023,8 +1025,9 @@ test('live windows preserve open details, filter by status, track unread, and re
   const liveSection=dock.all('section').find(s=>s.attributes['aria-label']==='实时窗口状态');
   const cards=liveSection.all('article');
   assert.equal(cards.length,2);
-  // Distinct local workspace name & active highlight on codex:s1
-  assert.match(cards[0].text,/Local Codex \(本机\) · 窗口 1 · Codex/u);
+  // Distinct local workspace name & active highlight on codex:s1 (title shows machine + window only, tool is icon)
+  assert.match(cards[0].text,/Local Codex \(本机\) · 窗口 1/u);
+  assert.equal(cards[0].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'codex');
   assert.equal('data-live-active' in cards[0].attributes,true);
   assert.equal('data-live-active' in cards[1].attributes,false);
 

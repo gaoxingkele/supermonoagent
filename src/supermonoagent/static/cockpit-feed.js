@@ -80,10 +80,19 @@
 .cockpit-feed-history:hover{background:#263851}
 .cockpit-feed article{display:grid;gap:3px;margin:12px 0 0;overflow-wrap:anywhere}
 .cockpit-feed article[data-continuation]{margin-top:5px}
-.cockpit-feed-author{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--chat-muted)}
-.cockpit-feed-author strong{color:var(--chat-ink);font-weight:620}
-.cockpit-feed-sender-label{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;min-width:0}
-.cockpit-feed-avatar{flex:0 0 25px;height:25px;display:grid;place-items:center;border:1px solid hsl(var(--chat-sender-hue) 27% 44%);border-radius:8px;background:hsl(var(--chat-sender-hue) 27% 29%);color:#f0f5ff;font-size:12px;font-weight:700}
+.cockpit-feed-author{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--chat-muted)}
+.cockpit-feed-author strong{color:var(--chat-ink);font-weight:620;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cockpit-feed-sender-label{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0;flex:1}
+.cockpit-feed-avatar{flex:0 0 24px;height:24px;display:grid;place-items:center;border:1px solid hsl(var(--chat-sender-hue) 27% 44%);border-radius:7px;background:hsl(var(--chat-sender-hue) 27% 29%);color:#f0f5ff;font-size:12px;font-weight:700}
+.cockpit-feed-avatar svg{width:15px;height:15px;display:block}
+.cockpit-feed-avatar[data-tool=claude]{background:#3a241d;border-color:#9e5940;color:#f3a384}
+.cockpit-feed-avatar[data-tool=codex]{background:#18332c;border-color:#2c7a63;color:#6ce0b8}
+.cockpit-feed-avatar[data-tool=gemini]{background:#1d2c46;border-color:#446db0;color:#8bbcff}
+.cockpit-feed-avatar[data-tool=deepseek]{background:#1b2b4a;border-color:#3f6cc2;color:#7fb0ff}
+.cockpit-feed-avatar[data-tool=grok]{background:#252a33;border-color:#5a6578;color:#e2e8f0}
+.cockpit-feed-avatar[data-tool=kimi]{background:#242646;border-color:#565cb0;color:#a9b0ff}
+.cockpit-feed-avatar[data-tool=cursor]{background:#232c38;border-color:#546782;color:#cfe0f5}
+.cockpit-feed-avatar[data-tool=terminal]{background:#1e2631;border-color:#425268;color:#b8c7dc}
 .cockpit-feed-message{justify-self:start;max-width:calc(100% - 33px);margin-inline-start:33px;min-width:min(155px,calc(100% - 33px));border:1px solid var(--chat-border);border-radius:5px 12px 12px 12px;background:var(--chat-bubble);padding:8px 10px 6px;text-align:start;display:grid;gap:5px;white-space:normal;color:var(--chat-ink)}
 .cockpit-feed-message:hover{background:#303e50;border-color:#627794}
 .cockpit-feed-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
@@ -621,7 +630,48 @@
     }
 
     function liveSpeakerTitle(item){
-      return [liveHostLabel(item),(item.window||'').trim()||'未命名窗口',(item.agent||'').trim()].filter(Boolean).join(' · ');
+      return [liveHostLabel(item),(item.window||'').trim()||'未命名窗口'].filter(Boolean).join(' · ');
+    }
+
+    function detectToolBrand(agentText){
+      const a=String(agentText||'').toLowerCase();
+      if(/claude|anthropic/.test(a))return 'claude';
+      if(/codex|openai|chatgpt/.test(a))return 'codex';
+      if(/gemini|antigravity|\bagy\b/.test(a))return 'gemini';
+      if(/deepseek/.test(a))return 'deepseek';
+      if(/grok/.test(a))return 'grok';
+      if(/kimi/.test(a))return 'kimi';
+      if(/cursor/.test(a))return 'cursor';
+      return 'terminal';
+    }
+
+    const toolIconPaths={
+      // Anthropic / Claude 8-ray sunburst
+      claude:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/></svg>',
+      // OpenAI / ChatGPT interlocking hex-knot
+      codex:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a4.2 4.2 0 0 1 3.7 2.2l2.9 5a4.2 4.2 0 0 1 0 4.2l-2.9 5a4.2 4.2 0 0 1-3.7 2.1 4.2 4.2 0 0 1-3.7-2.1l-2.9-5a4.2 4.2 0 0 1 0-4.2l2.9-5A4.2 4.2 0 0 1 12 3.5Z"/><circle cx="12" cy="12" r="2.7"/></svg>',
+      // Gemini / Antigravity 4-point star
+      gemini:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5c1.2 5.4 4.1 8.3 9.5 9.5-5.4 1.2-8.3 4.1-9.5 9.5-1.2-5.4-4.1-8.3-9.5-9.5 5.4-1.2 8.3-4.1 9.5-9.5Z"/></svg>',
+      // DeepSeek wave/spark
+      deepseek:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3.5 14.5c2.2-4.5 5.2-7 8.5-7 3.8 0 6.5 2.4 8.5 5.5-2.5 3.6-5.5 5.5-9 5.5-3.2 0-5.8-1.4-8-4Z"/><circle cx="14.5" cy="11.5" r="1.2" fill="currentColor" stroke="none"/></svg>',
+      // Grok diagonal ring
+      grok:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M6.5 17.5L18 6"/></svg>',
+      // Kimi K-star
+      kimi:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5v14M17 5l-7 7 7 7"/></svg>',
+      // Cursor cube
+      cursor:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>',
+      // Generic terminal prompt >_
+      terminal:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l5 5-5 5M12.5 17H19"/></svg>',
+    };
+
+    function applyToolAvatar(el,agentText){
+      const tool=detectToolBrand(agentText);
+      el.setAttribute('data-tool',tool);
+      el.title=String(agentText||'终端').trim()||'终端';
+      if(el.dataset?.renderedTool!==tool){
+        if(el.dataset)el.dataset.renderedTool=tool;
+        el.innerHTML=toolIconPaths[tool]||toolIconPaths.terminal;
+      }
     }
 
     function fallbackLivePreview(text){
@@ -771,14 +821,13 @@
       const article=node('article');article.setAttribute('role','listitem');
       const avatar=node('span','窗','cockpit-feed-avatar');avatar.setAttribute('aria-hidden','true');
       const speakerStrong=node('strong','');
-      const activeTag=node('span','当前','cockpit-live-active-tag');activeTag.hidden=true;
-      const name=node('span',undefined,'cockpit-feed-sender-label');name.append(speakerStrong,activeTag);
-      const authorLine=node('div',undefined,'cockpit-feed-author');authorLine.append(avatar,name);
       const badge=node('span','','cockpit-feed-state-badge');
+      const activeTag=node('span','当前','cockpit-live-active-tag');activeTag.hidden=true;
+      const name=node('span',undefined,'cockpit-feed-sender-label');name.append(speakerStrong,badge,activeTag);
       const timeNode=node('time','');
       const readMark=node('span','✓','cockpit-feed-read');
       const meta=node('span',undefined,'cockpit-feed-meta');meta.append(timeNode,readMark);
-      const head=node('span',undefined,'cockpit-feed-head');head.append(badge,meta);
+      const authorLine=node('div',undefined,'cockpit-feed-author');authorLine.append(avatar,name,meta);
       const bodyNode=node('span','','cockpit-feed-text');
       const jump=button('',()=>{
         if(card.cKey)liveSeenHash.set(sid,card.cKey);
@@ -787,7 +836,7 @@
         if(ok){liveFingerprint='';renderLivePanel();}
       });
       jump.className='cockpit-feed-message';
-      jump.append(head,bodyNode);
+      jump.append(bodyNode);
       const rawSummary=node('summary','查看终端最近画面');
       const rawText=node('p','','cockpit-feed-text');
       const rawBox=node('details',undefined,'cockpit-feed-raw');
@@ -984,7 +1033,7 @@
         const hostText=liveHostLabel(item);
         let hue=0;
         for(const ch of item.sid)hue=(hue*31+ch.codePointAt(0))%360;
-        card.avatar.textContent=Array.from(hostText.replace(/^\(/,''))[0]||'窗';
+        applyToolAvatar(card.avatar,item.agent);
         card.avatar.setAttribute('style','--chat-sender-hue:'+hue);
         card.speakerStrong.textContent=speaker;
         card.activeTag.hidden=!item.active;

@@ -2511,25 +2511,47 @@
       const hostName=item.host.machine||item.host.host.name;
       const winTitle=item.session.title||'未命名窗口';
       const agent=M.agentType(item.session);
+      const detectTool=a=>{
+        const s=String(a||'').toLowerCase();
+        if(/claude|anthropic/.test(s))return 'claude';
+        if(/codex|openai|chatgpt/.test(s))return 'codex';
+        if(/gemini|antigravity|\bagy\b/.test(s))return 'gemini';
+        if(/deepseek/.test(s))return 'deepseek';
+        if(/grok/.test(s))return 'grok';
+        if(/kimi/.test(s))return 'kimi';
+        if(/cursor/.test(s))return 'cursor';
+        return 'terminal';
+      };
+      const toolIcons={
+        claude:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/></svg>',
+        codex:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a4.2 4.2 0 0 1 3.7 2.2l2.9 5a4.2 4.2 0 0 1 0 4.2l-2.9 5a4.2 4.2 0 0 1-3.7 2.1 4.2 4.2 0 0 1-3.7-2.1l-2.9-5a4.2 4.2 0 0 1 0-4.2l2.9-5A4.2 4.2 0 0 1 12 3.5Z"/><circle cx="12" cy="12" r="2.7"/></svg>',
+        gemini:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5c1.2 5.4 4.1 8.3 9.5 9.5-5.4 1.2-8.3 4.1-9.5 9.5-1.2-5.4-4.1-8.3-9.5-9.5 5.4-1.2 8.3-4.1 9.5-9.5Z"/></svg>',
+        deepseek:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3.5 14.5c2.2-4.5 5.2-7 8.5-7 3.8 0 6.5 2.4 8.5 5.5-2.5 3.6-5.5 5.5-9 5.5-3.2 0-5.8-1.4-8-4Z"/><circle cx="14.5" cy="11.5" r="1.2" fill="currentColor" stroke="none"/></svg>',
+        grok:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M6.5 17.5L18 6"/></svg>',
+        kimi:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5v14M17 5l-7 7 7 7"/></svg>',
+        cursor:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>',
+        terminal:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l5 5-5 5M12.5 17H19"/></svg>',
+      };
+      const tool=detectTool(agent);
       let hue=0;for(const ch of item.key)hue=(hue*31+ch.codePointAt(0))%360;
       const author=document.createElement('div');author.className='group-chat-author';
       const avatar=document.createElement('span');avatar.className='group-chat-avatar';avatar.style.setProperty('--chat-hue',String(hue));
-      avatar.textContent=Array.from(hostName)[0]||'窗';
-      const speaker=document.createElement('span');speaker.className='group-chat-speaker';speaker.textContent=`${hostName} · ${winTitle} · ${agent}`;
-      author.append(avatar,speaker);
-      if(isCurrent){const cur=document.createElement('span');cur.className='group-chat-active-tag';cur.textContent='当前';author.append(cur);}
-
-      const bubble=document.createElement('button');bubble.type='button';bubble.className='group-chat-bubble';
-      const head=document.createElement('span');head.className='group-chat-head';
+      avatar.dataset.tool=tool;avatar.title=agent||'终端';avatar.innerHTML=toolIcons[tool]||toolIcons.terminal;
+      const speaker=document.createElement('span');speaker.className='group-chat-speaker';speaker.textContent=`${hostName} · ${winTitle}`;
       const stBadge=document.createElement('span');stBadge.className='group-chat-badge';stBadge.dataset.tone=info.tone;stBadge.textContent=info.label;
       const meta=document.createElement('span');meta.className='group-chat-meta';
       const readMark=document.createElement('span');readMark.className='group-chat-read';readMark.textContent='✓';
       if(!isUnread)readMark.setAttribute('data-read','');
-      meta.append(readMark);head.append(stBadge,meta);
+      meta.append(readMark);
+      author.append(avatar,speaker,stBadge);
+      if(isCurrent){const cur=document.createElement('span');cur.className='group-chat-active-tag';cur.textContent='当前';author.append(cur);}
+      author.append(meta);
+
+      const bubble=document.createElement('button');bubble.type='button';bubble.className='group-chat-bubble';
       const body=document.createElement('span');body.className='group-chat-body';
       body.dataset.state=info.settled?'settled':'updating';
       body.textContent=screenText||(info.tone==='err'?'该电脑当前未连接，恢复后将自动同步。':'正在等待终端输出或同步画面…');
-      bubble.append(head,body);
+      bubble.append(body);
       bubble.onclick=()=>{chatSeenPrompt.set(item.key,screenText);openChatTargetWindow(item,{closeOnPhone:true});chatFingerprint='';renderGroupChat();};
       card.append(author,bubble);
 
