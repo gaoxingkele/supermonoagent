@@ -90,6 +90,21 @@ class PtyTest(unittest.TestCase):
             pty.close()
             process.terminate.assert_called_once_with(force=True)
 
+    def test_large_paste_is_chunked_in_order_without_dropping_tail(self):
+        with patch("winpty.PtyProcess.spawn") as spawn, patch("supermonoagent.pty.time.sleep") as sleep:
+            spawn.return_value.isalive.return_value = False
+            pty = WinPty(["unused"], default_cwd())
+            try:
+                body = "第一段测试内容：" + ("请定位核心根因并补充可证伪验证条件。" * 15) + "末尾完整标记Z9"
+                pty.write(b"\x1b[200~" + body.encode("utf-8") + b"\x1b[201~")
+                chunks = [call.args[0] for call in spawn.return_value.write.call_args_list]
+                self.assertGreater(len(chunks), 1)
+                self.assertTrue(all(len(chunk) <= WinPty._WRITE_CHUNK for chunk in chunks))
+                self.assertEqual("".join(chunks), body)
+                self.assertEqual(sleep.call_count, len(chunks) - 1)
+            finally:
+                pty.close()
+
 
 if __name__ == "__main__":
     unittest.main()

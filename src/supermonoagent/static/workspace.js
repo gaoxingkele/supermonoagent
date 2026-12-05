@@ -1531,7 +1531,13 @@
       capturePaneHistory(pane);
       if(pane.followFrame)keepFollowing(pane);
       pane.agentDetector?.request();drainPane(pane);
-      if(!pane.frames.length){fitPane(pane);maybeRedrawPane(pane);notifyLiveWindowsChanged();}
+      if(!pane.frames.length){
+        if(replay||pane.wantControl||pane.preserveGrid||!pane.lastSize)fitPane(pane);
+        maybeRedrawPane(pane);
+        const liveEntry=liveSessionState.get(pane.sid);
+        if(liveEntry)liveEntry.tailDirty=true;
+        notifyLiveWindowsChanged();
+      }
     });
   }
   function createPane(sid) {
@@ -3329,7 +3335,8 @@
   const liveSessionState=new Map(),liveListeners=new Set();
   function notifyLiveWindowsChanged(){
     if(!cockpitLiveMonitoring||liveNotifyTimer)return;
-    liveNotifyTimer=setTimeout(()=>{liveNotifyTimer=0;for(const fn of liveListeners){try{fn();}catch{}}},260);
+    const typing=performance.now()-(panes.get(active)?.lastInputAt||-1e9)<1500;
+    liveNotifyTimer=setTimeout(()=>{liveNotifyTimer=0;for(const fn of liveListeners){try{fn();}catch{}}},typing?900:500);
   }
   function extractTerminalTail(term){
     const buf=term?.buffer?.active;if(!buf)return '';
@@ -3360,16 +3367,16 @@
     if(!entry){
       const session=host.catalog.flatMap(w=>w.sessions||[]).find(s=>s.id===raw);
       const age=Number.isFinite(session?.output_age_ms)&&session.output_age_ms>=0?session.output_age_ms:(++liveClockSeq)*1000;
-      entry={term:null,lastActivityMs:Date.now()-age,lastLiveAt:-1e9,writing:false};
+      entry={term:null,lastActivityMs:Date.now()-age,lastLiveAt:-1e9,writing:false,tailText:'',tailDirty:true};
       liveSessionState.set(sid,entry);
     }
     if(!isReplay&&bytes?.length){
       entry.lastActivityMs=Date.now();
       entry.lastLiveAt=performance.now();
     }
+    if(bytes?.length)entry.tailDirty=true;
     if(panes.has(sid)){
       if(entry.term){entry.term.dispose();entry.term=null;}
-      notifyLiveWindowsChanged();
       return;
     }
     if(!cockpitLiveMonitoring||typeof window.Terminal!=='function'||!bytes?.length)return;
@@ -3384,7 +3391,7 @@
       if(op===8)bytes=C.snapshotBytes(bytes,raw,host.capabilities.snapshot_sgr===true);
     }
     entry.writing=true;
-    entry.term.write(bytes,()=>{entry.writing=false;maybeLearnBackgroundAgent(host,raw,entry.term);notifyLiveWindowsChanged();});
+    entry.term.write(bytes,()=>{entry.writing=false;entry.tailDirty=true;maybeLearnBackgroundAgent(host,raw,entry.term);notifyLiveWindowsChanged();});
   }
   function getLiveWindowsSnapshot(){
     const activeIds=new Set();const items=[];
@@ -3400,12 +3407,14 @@
           let entry=liveSessionState.get(sid);
           if(!entry){
             const age=Number.isFinite(session.output_age_ms)&&session.output_age_ms>=0?session.output_age_ms:(++liveClockSeq)*1000;
-            entry={term:null,lastActivityMs:Date.now()-age,lastLiveAt:-1e9};
+            entry={term:null,lastActivityMs:Date.now()-age,lastLiveAt:-1e9,tailText:'',tailDirty:true};
             liveSessionState.set(sid,entry);
           }
           const pane=panes.get(sid),term=pane?.term||entry.term||null;
           const replaying=Boolean(pane?(pane.replayPending>0||pane.writing||pane.frames.length>0):entry.writing);
-          const screenText=term?extractTerminalTail(term):'';
+          if(term&&(entry.tailDirty||entry.tailTerm!==term)){entry.tailText=extractTerminalTail(term);entry.tailTerm=term;entry.tailDirty=false;}
+          else if(!term){entry.tailText='';entry.tailTerm=null;}
+          const screenText=entry.tailText||'';
           const learned=host.agents.get(session.id)||session.learnedAgent||'';
           const detectedAgent=agentType({...session,learnedAgent:learned},win.title);
           const lastPerf=Math.max(host.activity.get(session.id)??-1e9,entry.lastLiveAt);

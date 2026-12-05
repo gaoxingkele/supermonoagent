@@ -145,10 +145,23 @@ class WinPty:
                 self._escape_timer = timer
                 timer.start()
 
+    _WRITE_CHUNK = 128
+    _WRITE_CHUNK_DELAY_S = 0.005
+
     def _write_text(self, data: bytes) -> None:
         text = self._decoder.decode(data)
-        if text:
+        if not text:
+            return
+        if len(text) <= self._WRITE_CHUNK:
             self._proc.write(text)
+            return
+        # Pace large pastes through ConPTY while holding self._lock so TUI
+        # input readers (e.g. agy/Ink) do not drop tail characters and a
+        # subsequent Enter cannot overtake the remaining paste chunks.
+        for offset in range(0, len(text), self._WRITE_CHUNK):
+            self._proc.write(text[offset:offset + self._WRITE_CHUNK])
+            if offset + self._WRITE_CHUNK < len(text):
+                time.sleep(self._WRITE_CHUNK_DELAY_S)
 
     def _flush_escape(self) -> None:
         with self._lock:
