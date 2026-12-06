@@ -929,6 +929,7 @@ test('live windows mode lists working left-sidebar windows chronologically with 
     }
     await flush();
   };
+  let liveChangeCb=null;
   const root={
     document:doc,AbortController,URL,addEventListener(){},
     setTimeout:(cb,ms=0)=>{const id=++nextTid;liveTimers.set(id,{cb,ms});return id;},
@@ -937,7 +938,7 @@ test('live windows mode lists working left-sidebar windows chronologically with 
       ...baseInit,initiallyOpen:true,
       liveWindows:()=>liveRows,
       openLiveWindow:sid=>{liveOpened.push(sid);return true;},
-      setLiveMonitoring:on=>{monitoring=on;},
+      setLiveMonitoring:(on,cb)=>{monitoring=on;if(on&&cb)liveChangeCb=cb;},
     }},
     pywebview:{api},
   };
@@ -950,20 +951,34 @@ test('live windows mode lists working left-sidebar windows chronologically with 
   assert.equal(liveSection.hidden,false);
   const cards=liveSection.all('article');
   assert.equal(cards.length,2);
-  // Chronological order: local:s2 (earlier timestamp) first, ewan:s1 (later timestamp) second!
-  assert.match(cards[0].text,/redmi-16-2026 \(本机\) · 项目申报/u);
-  assert.equal(cards[0].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'gemini');
-  assert.match(cards[0].text,/初稿已完成/u);
-  assert.match(cards[0].text,/已完成项目申报书预算章节初稿编写/u);
-  assert.match(cards[1].text,/Ewan \(804e8e\) · 窗口 1/u);
-  assert.equal(cards[1].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'claude');
-  assert.match(cards[1].text,/已完成等待指令/u);
-  assert.match(cards[1].text,/已完成鉴权缺陷修复并通过全部测试/u);
+  // Preserves exact left-sidebar order regardless of timestamp: ewan:s1 first, local:s2 second!
+  assert.match(cards[0].text,/Ewan \(804e8e\) · 窗口 1/u);
+  assert.equal(cards[0].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'claude');
+  assert.match(cards[0].text,/已完成等待指令/u);
+  assert.match(cards[0].text,/已完成鉴权缺陷修复并通过全部测试/u);
+  assert.equal('data-live-streaming' in cards[0].attributes,false);
+  assert.match(cards[1].text,/redmi-16-2026 \(本机\) · 项目申报/u);
+  assert.equal(cards[1].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'gemini');
+  assert.match(cards[1].text,/初稿已完成/u);
+  assert.match(cards[1].text,/已完成项目申报书预算章节初稿编写/u);
+  assert.equal('data-live-streaming' in cards[1].attributes,false);
   // Ensure history_question was never sent (assistant history remains clean)
   assert.equal(askRequests.some(r=>'history_question' in r),false);
-  // Clicking the second card opens live window ewan:s1 directly
-  cards[1].all('button').find(b=>b.className==='cockpit-feed-message').dispatch('click');
+  // Clicking the first card opens live window ewan:s1 directly
+  cards[0].all('button').find(b=>b.className==='cockpit-feed-message').dispatch('click');
   assert.deepEqual(liveOpened,['ewan:s1']);
+  // Activity lights up the corresponding card with breathing-light attribute without reordering!
+  liveRows=[
+    {...liveRows[0],streaming:false,timestamp:1764700000000},
+    {...liveRows[1],streaming:true,timestamp:1764700999000},
+  ];
+  liveChangeCb();
+  await drainShortTimers();
+  const updatedCards=liveSection.all('article');
+  assert.match(updatedCards[0].text,/Ewan \(804e8e\) · 窗口 1/u);
+  assert.match(updatedCards[1].text,/redmi-16-2026 \(本机\) · 项目申报/u);
+  assert.equal('data-live-streaming' in updatedCards[0].attributes,false);
+  assert.equal('data-live-streaming' in updatedCards[1].attributes,true);
 });
 
 test('live windows preserve open details, filter by status, track unread, and retry failed cards smoothly',async()=>{

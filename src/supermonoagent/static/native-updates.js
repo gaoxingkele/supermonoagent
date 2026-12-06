@@ -6,7 +6,14 @@
   const NativeSocket=window.WebSocket;
   const boot=Object.freeze({nonce:script.dataset.nonce,revision:script.dataset.revision,
     ticket:script.dataset.ticket,generation:Number(script.dataset.generation),sequence:Number(script.dataset.sequence)});
-  const interval=6*60*60*1000,pending=new Map();
+  const interval=15*60*1000,pending=new Map();
+  function parseSemver(value){const m=/(\d+)\.(\d+)\.(\d+)/.exec(String(value||''));return m?[Number(m[1]),Number(m[2]),Number(m[3])]:null;}
+  function updateKind(targetRevision){
+    const cur=parseSemver(document.documentElement.dataset.appVersion||boot.revision);
+    const nxt=parseSemver(targetRevision);
+    if(!cur||!nxt)return 'minor';
+    return (nxt[0]>cur[0]||nxt[1]>cur[1])?'major':'minor';
+  }
   let socket=null,sequence=0,connecting=null,lastCheck=0,latest=null,failed=false,acknowledged=false,readyStarted=false;
   let panel=null,message=null,download=null,menuDownload=null,restore=null,toast=null,trigger=null,composing=false,installing=false;
   const waitFrame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -17,7 +24,15 @@
     if(download)download.disabled=!status.available||installing;
     if(menuDownload)menuDownload.disabled=installing;
     if(restore)restore.disabled=!status.previous_revision||installing;
-    if(toast){toast.hidden=!status.available||!panel.hidden;toast.textContent=status.available?'发现界面更新 '+status.available.revision+'；可从顶部检查更新菜单下载。':'';}
+    if(toast){
+      toast.hidden=!status.available||!panel.hidden;
+      if(status.available){
+        const kind=updateKind(status.available.revision);
+        toast.textContent=kind==='major'
+          ?'发现底层大更新 '+status.available.revision+'（涉及协议/后台变更）；请先妥善保存正在运行的 Agent，再从菜单更新并重启。'
+          :'发现前端小更新 '+status.available.revision+'（仅刷新桌面界面，不中断后台终端）；可从顶部检查更新菜单一键更新。';
+      }else toast.textContent='';
+    }
     if(trigger){trigger.title=status.available?'发现可用更新：'+status.available.revision:'检查更新';trigger.style.color=status.available?'#a7dcb5':'';}
   }
   function connect(){

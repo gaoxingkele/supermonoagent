@@ -187,15 +187,47 @@ function Get-SmaPreparedUpdate([string]$Root, $Release) {
     } finally { Remove-SmaUpdatePackage $directory $stage }
     return $package
 }
-function Show-SmaUpdatePrompt([string]$Version) {
-    Add-Type -AssemblyName System.Windows.Forms
-    $message = ('"\u65b0\u7248\u672c {0} \u5df2\u4e0b\u8f7d\u5e76\u9a8c\u8bc1\u3002\u662f\u5426\u73b0\u5728\u5b89\u88c5\uff1f\n\n\u5f53\u524d\u7a97\u53e3\u548c\u7ec8\u7aef\u7ee7\u7eed\u8fd0\u884c\uff0c\u4e0b\u6b21\u6253\u5f00\u5ba2\u6237\u7aef\u65f6\u751f\u6548\uff1b\u540e\u53f0\u4f1a\u8bdd\u6b63\u5e38\u7ed3\u675f\u540e\u518d\u5207\u6362\u65b0\u540e\u53f0\u3002"' | ConvertFrom-Json) -f $Version
-    return [Windows.Forms.MessageBox]::Show($message,'SuperMonoAgent',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Information,[Windows.Forms.MessageBoxDefaultButton]::Button2) -eq [Windows.Forms.DialogResult]::Yes
+function Get-SmaUpdateKind([version]$Current, [version]$Target) {
+    if ($Target.Major -gt $Current.Major -or $Target.Minor -gt $Current.Minor) { return 'major' }
+    return 'minor'
 }
-function Show-SmaUpdateInstalled([string]$Version) {
+function Show-SmaUpdatePrompt([string]$Version, [string]$Kind = 'minor', [string]$CurrentVersion = '') {
     Add-Type -AssemblyName System.Windows.Forms
-    $message = ('"\u7248\u672c {0} \u5df2\u5b89\u88c5\u3002\u4e0b\u6b21\u6253\u5f00\u5ba2\u6237\u7aef\u65f6\u751f\u6548\uff0c\u5f53\u524d\u7a97\u53e3\u548c\u540e\u53f0\u7ec8\u7aef\u6ca1\u6709\u88ab\u5173\u95ed\u3002"' | ConvertFrom-Json) -f $Version
+    if ($Kind -ceq 'major') {
+        $message = ('"\u53d1\u73b0\u5e95\u5c42\u5927\u66f4\u65b0 {0}\uff08\u5f53\u524d {1}\uff09\uff0c\u5df2\u4e0b\u8f7d\u5e76\u9a8c\u8bc1\u3002\n\n\u6b64\u66f4\u65b0\u6d89\u53ca\u901a\u8baf\u534f\u8bae\u6216\u540e\u53f0\u5b88\u62a4\u8fdb\u7a0b\u53d8\u66f4\uff0c\u751f\u6548\u9700\u8981\u91cd\u542f\u540e\u53f0\u670d\u52a1\u3002\n\u8bf7\u5148\u59a5\u5584\u5904\u7406\u5e76\u4fdd\u5b58\u5404\u7a97\u53e3\u4e2d\u6b63\u5728\u8fd0\u884c\u7684 Agent \u4efb\u52a1\uff0c\u786e\u8ba4\u5b89\u5168\u540e\u518d\u5b89\u88c5\u5e76\u91cd\u542f\u3002\n\n\u662f\u5426\u73b0\u5728\u5b89\u88c5\uff1f"' | ConvertFrom-Json) -f $Version, $CurrentVersion
+        return [Windows.Forms.MessageBox]::Show($message,'SuperMonoAgent \u5927\u66f4\u65b0\u63d0\u793a',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2) -eq [Windows.Forms.DialogResult]::Yes
+    }
+    $message = ('"\u53d1\u73b0\u684c\u9762\u7aef\u5c0f\u66f4\u65b0 {0}\uff08\u5f53\u524d {1}\uff09\uff0c\u5df2\u4e0b\u8f7d\u5e76\u9a8c\u8bc1\u3002\n\n\u6b64\u66f4\u65b0\u4ec5\u66f4\u65b0\u684c\u9762\u7aef\u754c\u9762\uff0c\u4e0d\u4f1a\u5173\u95ed\u540e\u53f0\u7ec8\u7aef\u8fdb\u7a0b\u548c\u6b63\u5728\u8fd0\u884c\u7684 Agent\u3002\n\u662f\u5426\u73b0\u5728\u5b89\u88c5\u5e76\u7acb\u5373\u91cd\u542f\u684c\u9762\u7aef\u7a97\u53e3\uff1f"' | ConvertFrom-Json) -f $Version, $CurrentVersion
+    return [Windows.Forms.MessageBox]::Show($message,'SuperMonoAgent',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Information,[Windows.Forms.MessageBoxDefaultButton]::Button1) -eq [Windows.Forms.DialogResult]::Yes
+}
+function Show-SmaUpdateInstalled([string]$Version, [string]$Kind = 'minor') {
+    Add-Type -AssemblyName System.Windows.Forms
+    if ($Kind -ceq 'major') {
+        $message = ('"\u5e95\u5c42\u5927\u66f4\u65b0 {0} \u5df2\u5b89\u88c5\u5b8c\u6210\u3002\n\n\u5f53\u524d\u7a97\u53e3\u548c\u540e\u53f0\u7ec8\u7aef/Agent \u672a\u88ab\u5173\u95ed\uff1b\u8bf7\u5728\u59a5\u5584\u4fdd\u5b58\u5e76\u7ed3\u675f\u6b63\u5728\u8fd0\u884c\u7684 Agent \u540e\uff0c\u518d\u5b8c\u5168\u91cd\u542f\u5ba2\u6237\u7aef\u53ca\u540e\u53f0\u670d\u52a1\u4ee5\u542f\u7528\u65b0\u7248\u672c\u3002"' | ConvertFrom-Json) -f $Version
+        [void][Windows.Forms.MessageBox]::Show($message,'SuperMonoAgent \u5927\u66f4\u65b0\u5df2\u5c31\u7eea',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $message = ('"\u5c0f\u66f4\u65b0 {0} \u5df2\u5b89\u88c5\u3002\u6b63\u5728\u91cd\u542f\u684c\u9762\u7aef\u7a97\u53e3\uff0c\u540e\u53f0\u7ec8\u7aef\u548c Agent \u4fdd\u6301\u8fd0\u884c\u4e0d\u53d7\u5f71\u54cd\u3002"' | ConvertFrom-Json) -f $Version
     [void][Windows.Forms.MessageBox]::Show($message,'SuperMonoAgent',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Information)
+}
+function Restart-SmaDesktopClient([string]$Root, [int]$ClientPid = 0, [long]$ClientTicks = 0) {
+    $client = Get-SmaUpdateClient $ClientPid $ClientTicks
+    if ($null -eq $client) { return $false }
+    try {
+        [void]$client.CloseMainWindow()
+        if (!$client.WaitForExit(5000)) { $client.Kill(); [void]$client.WaitForExit(3000) }
+    } catch { }
+    $launchScript = Join-Path $Root 'Launch.ps1'
+    if (Test-Path -LiteralPath $launchScript) {
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = @('-NoLogo','-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',$launchScript,'-InstallRoot',$Root)
+        $info.Arguments = ($arguments | ForEach-Object { ConvertTo-SmaArgument $_ }) -join ' '
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+        [void][Diagnostics.Process]::Start($info)
+        return $true
+    }
+    return $false
 }
 function Install-SmaProgramUpdate([string]$Package, [string]$Root, [string]$State) {
     $info = New-Object Diagnostics.ProcessStartInfo
@@ -211,7 +243,7 @@ function Install-SmaProgramUpdate([string]$Package, [string]$Root, [string]$Stat
         if ($process.ExitCode -ne 0) { throw 'The verified update could not be installed; current terminals were not stopped.' }
     } finally { $process.Dispose() }
 }
-function Invoke-SmaProgramUpdate([string]$Root, [string]$FeedUrl, [switch]$SuppressPrompt, [switch]$RequireClient) {
+function Invoke-SmaProgramUpdate([string]$Root, [string]$FeedUrl, [switch]$SuppressPrompt, [switch]$RequireClient, [int]$ClientPid = 0, [long]$ClientTicks = 0) {
     $rootPath = Assert-SmaRoot $Root
     if (Test-Path -LiteralPath (Join-Path $rootPath '.updates-disabled')) { return @{ status='disabled' } }
     $current = Read-SmaInstalledVersion $rootPath
@@ -227,19 +259,25 @@ function Invoke-SmaProgramUpdate([string]$Root, [string]$FeedUrl, [switch]$Suppr
     if ([version]$manifest.version -le $current) { $state.status='current';Save-SmaUpdateState $rootPath $state;return @{status='current';version=$manifest.version} }
     $package = Get-SmaPreparedUpdate $rootPath $release
     $state.status='ready';$state.ready_version=$manifest.version;Save-SmaUpdateState $rootPath $state
-    if ($SuppressPrompt -or ($RequireClient -and !(Test-SmaMainWindow)) -or ($state.declined_version -ceq $manifest.version -and $state.declined_until -gt (Get-SmaUpdateNow))) { return @{status='downloaded';version=$manifest.version;package=$package} }
+    $updateKind = Get-SmaUpdateKind $current ([version]$manifest.version)
+    if ($SuppressPrompt -or ($RequireClient -and !(Test-SmaMainWindow)) -or ($state.declined_version -ceq $manifest.version -and $state.declined_until -gt (Get-SmaUpdateNow))) { return @{status='downloaded';version=$manifest.version;update_kind=$updateKind;package=$package} }
     if ([version]$manifest.version -le (Read-SmaInstalledVersion $rootPath)) { return @{status='current';version=$manifest.version} }
-    if (!(Show-SmaUpdatePrompt $manifest.version)) {
+    if (!(Show-SmaUpdatePrompt $manifest.version $updateKind $current.ToString())) {
         $state.declined_version=$manifest.version;$state.declined_until=(Get-SmaUpdateNow)+86400;$state.status='declined';Save-SmaUpdateState $rootPath $state
-        return @{status='declined';version=$manifest.version}
+        return @{status='declined';version=$manifest.version;update_kind=$updateKind}
     }
     if (Test-Path -LiteralPath (Join-Path $rootPath '.updates-disabled')) { return @{status='disabled'} }
     if ([version]$manifest.version -le (Read-SmaInstalledVersion $rootPath)) { return @{status='current';version=$manifest.version} }
     Install-SmaProgramUpdate $package $rootPath ([IO.Path]::GetFullPath($configuration.state_dir))
     if ((Read-SmaInstalledVersion $rootPath) -ne [version]$manifest.version) { throw 'The installer did not switch the version pointer.' }
     $state.status='installed';$state.declined_version=$null;$state.declined_until=[long]0;Save-SmaUpdateState $rootPath $state
-    Show-SmaUpdateInstalled $manifest.version
-    return @{status='installed';version=$manifest.version}
+    if ($updateKind -ceq 'minor' -and $ClientPid -gt 0) {
+        if (Restart-SmaDesktopClient $rootPath $ClientPid $ClientTicks) {
+            return @{status='installed';version=$manifest.version;update_kind=$updateKind;restarted=$true}
+        }
+    }
+    Show-SmaUpdateInstalled $manifest.version $updateKind
+    return @{status='installed';version=$manifest.version;update_kind=$updateKind;restarted=$false}
 }
 function Get-SmaUpdateClient([int]$ExpectedPid, [long]$ExpectedTicks) {
     if ($ExpectedPid -gt 0 -and $ExpectedTicks -gt 0) {
@@ -281,7 +319,7 @@ function Invoke-SmaUpdateWorker([string]$Root, [string]$FeedUrl, [switch]$Once, 
             while ($null -eq (Get-SmaUpdateClient $ClientPid $ClientTicks)) { if([DateTime]::UtcNow -gt $deadline){return @{status='no-client'}};Start-Sleep -Milliseconds 200 }
         }
         do {
-            try { $result=Invoke-SmaProgramUpdate $rootPath $FeedUrl -SuppressPrompt:$SuppressPrompt -RequireClient:(!$Once) }
+            try { $result=Invoke-SmaProgramUpdate $rootPath $FeedUrl -SuppressPrompt:$SuppressPrompt -RequireClient:(!$Once) -ClientPid $ClientPid -ClientTicks $ClientTicks }
             catch { $result=@{status='failed';error_type=$_.Exception.GetType().Name} }
             if ($Once) { return $result }
         } while (Wait-SmaUpdateInterval $ClientPid $ClientTicks $rootPath)
