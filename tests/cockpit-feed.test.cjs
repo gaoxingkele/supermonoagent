@@ -1180,6 +1180,14 @@ test('live windows hide feed/assistant tabs and completed cards offer 智能建�
   closeBtn.dispatch('click');
   const adviceBox=cards[0].all('div').find(d=>d.className==='cockpit-live-advice');
   assert.equal(adviceBox.hidden,true);
+
+  // Live top bar omits static window-count filler when idle and keeps 重新总结 button
+  const liveBar=liveSection.all('div').find(d=>d.className==='cockpit-live-bar');
+  const liveBarSpan=liveBar.all('span')[0];
+  const liveBarRefresh=liveBar.all('button').find(b=>b.textContent==='重新总结');
+  assert.equal(liveBarSpan.textContent,'');
+  assert.doesNotMatch(liveBar.text,/与左栏顺序一致/u);
+  assert.ok(liveBarRefresh);
 });
 
 

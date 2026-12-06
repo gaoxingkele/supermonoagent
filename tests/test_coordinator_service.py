@@ -320,3 +320,37 @@ def test_late_reply_failure_never_updates_scope(tmp_path, fault, expected):
         finally:
             await service.aclose()
     asyncio.run(run())
+
+
+def test_analysis_intent_prunes_oldest_completed_records_at_2048_cap(tmp_path):
+    store = RuntimeStore(tmp_path)
+    store.start_analysis_storage()
+    now = time.time()
+    # Populate 2048 completed records (2047 auto-summaries + 1 manual Q&A) directly to hit the cap.
+    with store._connection(write=True) as db:
+        for i in range(2048):
+            rid = f'req{i:04d}'
+            q = 'manual question' if i == 0 else None
+            a = 'manual answer' if i == 0 else 'auto summary'
+            db.execute(
+                '''INSERT INTO coordinator_requests
+                   (owner, request_id, revision, status, epoch, created_at, finished_at, provider, model, assistant_answer, assistant_question)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                ('owner', rid, 1, 'ready', 'ep1', now - 3000 + i, now - 2999 + i, 'glm_api', 'glm-5.3', a, q),
+            )
+            db.execute(
+                '''INSERT INTO intents (owner, nonce, action, payload_digest, record_id)
+                   VALUES (?,?,?,?,?)''',
+                ('owner', f'nonce-{i:04d}', 'coordinator', f'sum-{i:04d}', rid),
+            )
+    # Next analysis_intent should FIFO-prune oldest completed auto-summaries instead of failing with analysis_limit.
+    prev = store.analysis_intent('owner', 'nonce-new', {'revision': 2}, 'req-new', 'ep1',
+                                 profile={'provider': 'glm_api', 'model': 'glm-5.3'})
+    assert prev is None
+    with store._connection() as db:
+        total = db.execute("SELECT COUNT(*) FROM intents WHERE action='coordinator'").fetchone()[0]
+        kept_manual = db.execute("SELECT 1 FROM coordinator_requests WHERE request_id='req0000'").fetchone()
+        evicted_auto = db.execute("SELECT 1 FROM coordinator_requests WHERE request_id='req0001'").fetchone()
+    assert total == 1537
+    assert kept_manual is not None
+    assert evicted_auto is None

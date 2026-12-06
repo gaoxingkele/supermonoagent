@@ -229,6 +229,20 @@ class RuntimeStore:
         db.execute("""DELETE FROM intents WHERE action='coordinator' AND (owner, record_id) IN (
             SELECT owner, request_id FROM coordinator_requests WHERE created_at < ?)""", (cutoff,))
         db.execute('DELETE FROM coordinator_requests WHERE created_at < ?', (cutoff,))
+        db.execute("""DELETE FROM intents WHERE action='coordinator' AND NOT EXISTS (
+            SELECT 1 FROM coordinator_requests AS request
+            WHERE request.owner=intents.owner AND request.request_id=intents.record_id)""")
+        count = db.execute("SELECT COUNT(*) FROM intents WHERE action='coordinator'").fetchone()[0]
+        if count >= 2048:
+            excess = count - 1536
+            victims = db.execute("""SELECT owner, request_id FROM coordinator_requests
+                WHERE status != 'queued'
+                ORDER BY (assistant_question IS NOT NULL) ASC, COALESCE(finished_at, created_at) ASC, created_at ASC
+                LIMIT ?""", (excess,)).fetchall()
+            if victims:
+                pairs = [(row['owner'], row['request_id']) for row in victims]
+                db.executemany("DELETE FROM intents WHERE action='coordinator' AND owner=? AND record_id=?", pairs)
+                db.executemany('DELETE FROM coordinator_requests WHERE owner=? AND request_id=?', pairs)
 
     def analysis_intent(self, owner, nonce, payload, request_id, epoch, *, profile, reuse=None, assistant_question=None):
         now = time.time()

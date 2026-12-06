@@ -431,7 +431,7 @@
     const style=node('style',styles);doc.head.append(style);
     const liveSection=node('section',undefined,'cockpit-live-section');liveSection.hidden=true;
     liveSection.setAttribute('aria-label','实时窗口状态');
-    const liveBarText=node('span','正在读取左栏活动窗口…');
+    const liveBarText=node('span','');
     const liveRefreshBtn=button('重新总结',()=>forceRefreshLiveSummaries());
     const liveBar=node('div',undefined,'cockpit-live-bar');liveBar.append(liveBarText,liveRefreshBtn);
     const liveFilterBar=node('div',undefined,'cockpit-live-filters');
@@ -929,6 +929,7 @@
         invalid_response:'模型返回格式异常，请稍后重试。',
         timeout:'模型响应超时，请稍后重试。',
         queue_full:'模型请求队列较忙，请稍等几秒再试。',
+        analysis_limit:'历史分析记录已达上限，请稍后重试。',
         preview_stale:'请求已过期，请重新点击智能建议。',
         permission_denied:'当前窗口权限已变更，请重新切换窗口后再试。',
       };
@@ -1009,7 +1010,7 @@
         return true;
       });
       const sig=JSON.stringify([liveSummarizerBusy,liveSummarizingSid,liveFilter,doneCount,totalWithText,
-        attentionCount,runningCount,unreadCount,
+        attentionCount,runningCount,unreadCount,liveAdviceBusySids.size,
         filtered.map(({item:r,cKey,meta:m})=>[r.sid,r.window,r.agent,r.hostName||'',r.connected,Boolean(r.active),
           Boolean(r.replaying),r.streaming,Boolean(r.streaming||m.isRunning),Math.floor((r.timestamp||0)/1000),cKey,
           m.badgeText,m.badgeTone,m.isUnread,
@@ -1018,9 +1019,10 @@
       if(sig===liveFingerprint)return;
       const prevScrollTop=liveList.scrollTop;
       liveFingerprint=sig;
-      const progressText=liveSummarizerBusy&&totalWithText?` · 正在总结 (${Math.min(doneCount+1,totalWithText)}/${totalWithText})…`:
-        liveSummarizerBusy?' · 正在生成中文总结…':'';
-      liveBarText.textContent=`左栏共 ${rows.length} 个正在工作的窗口 · 与左栏顺序一致`+progressText;
+      const statusText=liveSummarizerBusy&&totalWithText?`正在总结 (${Math.min(doneCount+1,totalWithText)}/${totalWithText})…`:
+        liveSummarizerBusy?'正在生成中文总结…':
+        liveAdviceBusySids.size?'正在生成智能建议…':'';
+      liveBarText.textContent=statusText;
       liveRefreshBtn.disabled=liveSummarizerBusy||!rows.length;
       liveFilterAll.textContent=`全部 (${rows.length})`;
       liveFilterAll.setAttribute('aria-pressed',String(liveFilter==='all'));
