@@ -73,6 +73,7 @@
   }
   let accountLogin=null,accountLoginGeneration=0,workspaceAuthorization=null,connectionAuthorization=null;
   const mobile = () => matchMedia('(max-width:600px)').matches;
+  const desktopMode = () => params.get('shell') === 'desktop' || !mobile();
   const metrics = {socketsOpened:0, receivedBytes:0, transmittedBytes:0, outputFrames:0, snapshots:0, historyResumes:0, historyRecoveries:0,
     renderMilliseconds:0, parsedBytes:0, reconnects:0, rendererFallbacks:0, lastPongMs:null,
     managedStatusRequests:0,managedStatusBytes:0,managedEventsReceived:0,managedEventGaps:0,
@@ -1687,8 +1688,8 @@
     pane.bindInput();
     term.textarea.addEventListener('focus',()=>{if(!pane.localDraftRaw&&pane.sid===active)queueMicrotask(()=>{if(livePane(pane)&&!pane.localDraftRaw&&document.activeElement===term.textarea)focusPaneInput(pane);});});
     term.textarea.addEventListener('compositionstart',()=>{pane.composing=true;});term.textarea.addEventListener('compositionend',()=>{pane.composing=false;pane.lastInputAt=performance.now();});
-    el.addEventListener('pointerdown',()=>{if(livePane(pane))activate(sid,false);});
-    screen.addEventListener('pointerdown',event=>{if(event.target===screen&&livePane(pane)){event.preventDefault();activate(sid,false);focusPaneInput(pane);}});
+    el.addEventListener('pointerdown',event=>{if(livePane(pane))activate(sid,false,desktopMode()&&!event.target.closest('.pane-header button,.pane-scroll button'));});
+    screen.addEventListener('pointerdown',event=>{if(event.target===screen&&livePane(pane)){event.preventDefault();activate(sid,false,desktopMode());focusPaneInput(pane);}});
     pane.bindObserver=()=>{
       pane.observer?.disconnect();const context=owner(pane.host);
       pane.observer=new ResizeObserver(()=>{if(validOwner(context)&&livePane(pane)){keepFollowing(pane);scheduleFit(pane);}});pane.observer.observe(screen);
@@ -1945,7 +1946,7 @@
     if(!layout)layout=sid;
     else if(!visibleIDs().includes(sid)){layout=replaceLeaf(layout,active,sid);}
     active=sid;selectedHost=info.win.host.id;info.win.host.selectedGroup=info.win.group;updateConnection();renderHosts();
-    if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;}
+    if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;}
     if(bgEntry?.rawChunks?.length){
       const pane=panes.get(sid);
       const chunks=bgEntry.rawChunks.slice();
@@ -2157,7 +2158,16 @@
     if(wasActive)calibrateManagedJournal(panes.get(active));
     if(redraw){renderTree();renderTabs();renderLayout();subscribe();}
   }
-  function activate(sid,focus=true){if(active===sid||!visibleIDs().includes(sid))return;workspaceSelection++;active=sid;selectedHost=panes.get(sid).host.id;updateConnection();renderHosts();renderTree();renderTabs();if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);updateFooter();focusPaneInput(panes.get(sid),focus);repaintPane(panes.get(sid));calibrateManagedJournal(panes.get(sid));}
+  function activate(sid,focus=true,takeover=false){
+    const pane=panes.get(sid);if(!pane||!visibleIDs().includes(sid))return;
+    const changed=active!==sid;
+    if(changed){
+      workspaceSelection++;active=sid;selectedHost=pane.host.id;updateConnection();renderHosts();renderTree();renderTabs();
+      if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);
+      updateFooter();focusPaneInput(pane,focus);repaintPane(pane);calibrateManagedJournal(pane);
+    }
+    if(takeover&&!pane.host.controls[pane.raw]?.owner){pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;fitPane(pane,true);}
+  }
   function split(direction){
     const candidate=openTabs.find(id=>id!==active&&!visibleIDs().includes(id))||catalog.flatMap(w=>w.sessions||[]).find(s=>s.id!==active&&!visibleIDs().includes(s.id))?.id;
     if(!active||!candidate){notice('先新建另一个终端，再使用分屏。');return;}
@@ -2223,7 +2233,7 @@
   function renderTabs(){
     $('tabs').replaceChildren();
     for(const id of openTabs){const info=sessionInfo(id);if(!info)continue;const context=owner(info.win.host),guard=action=>()=>{if(validOwner(context))action();};const tab=node('div','tab');tab.dataset.current=String(id===active);tab.setAttribute('role','presentation');
-      const pick=button(info.win.title||info.session.shell,'切换到 '+(info.win.title||info.session.shell),guard(()=>openView(id)));pick.setAttribute('role','tab');pick.setAttribute('aria-selected',String(id===active));
+      const pick=button(info.win.title||info.session.shell,'切换到 '+(info.win.title||info.session.shell),guard(()=>openView(id,desktopMode())));pick.setAttribute('role','tab');pick.setAttribute('aria-selected',String(id===active));
       TabThemes.apply(tab,info.win.tab_theme);
       tab.oncontextmenu=event=>tabMenu(event,info.win,context);
       tab.append(pick,button('×','关闭视图（保留后台进程）',guard(()=>removeView(id))));$('tabs').append(tab);
@@ -2243,7 +2253,7 @@
     for(const [host,items] of groups){
       menu.append(node('div','tab-picker-heading',(host.identity.machine||host.name)+(host.config.code?' · '+host.config.code:'')));
       for(const {id,info} of items){
-        const context=owner(host),row=button('','切换到 '+(info.win.title||info.session.shell),()=>{closeTabPicker();if(validOwner(context)&&sessionInfo(id))openView(id);});
+        const context=owner(host),row=button('','切换到 '+(info.win.title||info.session.shell),()=>{closeTabPicker();if(validOwner(context)&&sessionInfo(id))openView(id,desktopMode());});
         row.className='tab-picker-row';row.setAttribute('role','menuitemradio');row.setAttribute('aria-checked',String(id===active));row.dataset.host=host.id;row.dataset.session=info.session.raw;
         row.append(node('span','session-dot'),node('span','tab-picker-title',info.win.title||info.session.shell),node('span','',id===active?'✓':''));menu.append(row);
       }
@@ -2286,7 +2296,7 @@
     const appendEntry=(parent,host,win,session)=>{
       count++;const context=owner(host),row=node('div','session-row');row.dataset.current=String(session.id===active);row.dataset.host=host.id;row.dataset.session=session.raw;
       const type=agentType(session,win.title),machine=windowOrder==='hot'?' · '+(host.identity.machine||host.name):'';
-      const open=button('','打开 '+win.title+'（'+type+machine+'）',()=>{if(validOwner(context))openView(session.id);});open.className='session-open';const text=node('span','session-label',win.title),agent=node('span','session-shell','（'+type+machine+'）');agent.title=type;const dot=node('i','session-dot');dot.setAttribute('role','img');open.append(dot,text,agent);
+      const open=button('','打开 '+win.title+'（'+type+machine+'）',()=>{if(validOwner(context))openView(session.id,desktopMode());});open.className='session-open';const text=node('span','session-label',win.title),agent=node('span','session-shell','（'+type+machine+'）');agent.title=type;const dot=node('i','session-dot');dot.setAttribute('role','img');open.append(dot,text,agent);
       row.append(open,button('···','重命名窗口',()=>rename(win.id,context)));TabThemes.apply(row,win.tab_theme);row.oncontextmenu=event=>tabMenu(event,win,context);parent.append(row);
     };
     if(windowOrder==='hot'){

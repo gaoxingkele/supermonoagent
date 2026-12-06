@@ -564,7 +564,8 @@ def test_chunked_snapshot_preserves_order_commit_and_legacy_budget():
     expected = session.pump.history_snapshot_position()[0]
     frames = hub._session_snapshot_frames(client, session)
     decoded = [unpack_history_context(unpack(frame)[1]) for frame in frames]
-    assert len(frames) > 2 and len(frames) <= 16
+    assert len(frames) > 2 and len(frames) <= 64
+    assert all(len(item[2]) <= 32 * 1024 for item in decoded)
     assert decoded[0][1]['kind'] == 'snapshot'
     assert all(item[1]['kind'] == 'resume' for item in decoded[1:])
     assert decoded[-1][2] == b''

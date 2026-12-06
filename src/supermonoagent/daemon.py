@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,8 +54,10 @@ from .protocol import (
     OP_PONG,
     OP_RESIZE,
     OP_SELECT,
+    OP_SESSIONS,
     OP_SUBSCRIBE,
     OP_SNAPSHOT,
+    OP_TASK_EVENT,
     OP_TASK_SUBSCRIBE,
     OP_URL_OPEN,
     OP_WINDOW,
@@ -72,6 +75,86 @@ STATE = Path(os.environ.get("SUPERMONO_STATE_DIR") or Path.home() / ".supermonoa
 # multi-hundred-KB snapshot replays; the bound must outlast a replay round at
 # realistic live-output rates or "reliable" clients livelock on 1013 reconnects.
 QUEUE_FRAMES = 256
+
+
+def _frame_priority(frame: bytes) -> int:
+    if len(frame) < 5:
+        return 0
+    op = frame[4]
+    if op in (OP_HELLO_OK, OP_SESSIONS, OP_PONG, OP_TASK_EVENT, OP_DAEMON_LOGS, OP_ASSISTANT_CONTEXT, OP_DIRECT_SIGNAL, OP_RUNTIME_EVENT):
+        return 0
+    if op == OP_SNAPSHOT:
+        return 2
+    if op == OP_HISTORY_CONTEXT:
+        sep = frame.find(b'\0', 5)
+        if sep != -1 and sep + 3 <= len(frame):
+            meta_len = struct.unpack_from('<H', frame, sep + 1)[0]
+            if b'"kind":"output"' in frame[sep + 3:sep + 3 + meta_len]:
+                return 1
+        return 2
+    return 1
+
+
+class RelayUplinkScheduler:
+    """Prioritize control/live frames over bulk history and fair-share bulk across clients."""
+
+    def __init__(self) -> None:
+        self._control: deque[tuple[int, object, bytes]] = deque()
+        self._live: deque[tuple[int, object, bytes]] = deque()
+        self._bulk: dict[int, deque[tuple[int, object, bytes]]] = {}
+        self._bulk_order: deque[int] = deque()
+        self._ready = asyncio.Event()
+
+    def put(self, phone_id: int, client: object, frame: bytes) -> None:
+        prio = _frame_priority(frame)
+        item = (phone_id, client, frame)
+        if prio == 0:
+            self._control.append(item)
+        elif prio == 1 and phone_id not in self._bulk:
+            self._live.append(item)
+        else:
+            queue = self._bulk.get(phone_id)
+            if queue is None:
+                queue = deque()
+                self._bulk[phone_id] = queue
+                self._bulk_order.append(phone_id)
+            queue.append(item)
+        self._ready.set()
+
+    async def get(self) -> tuple[int, object, bytes]:
+        while True:
+            if self._control:
+                return self._control.popleft()
+            if self._live:
+                return self._live.popleft()
+            while self._bulk_order:
+                phone_id = self._bulk_order.popleft()
+                queue = self._bulk.get(phone_id)
+                if not queue:
+                    self._bulk.pop(phone_id, None)
+                    continue
+                item = queue.popleft()
+                if queue:
+                    self._bulk_order.append(phone_id)
+                else:
+                    self._bulk.pop(phone_id, None)
+                return item
+            self._ready.clear()
+            await self._ready.wait()
+
+    def bulk_depth(self, phone_id: int) -> int:
+        return len(self._bulk.get(phone_id, ()))
+
+    def remove(self, client: object) -> None:
+        self._control = deque(item for item in self._control if item[1] is not client)
+        self._live = deque(item for item in self._live if item[1] is not client)
+        for phone_id in list(self._bulk):
+            remaining = deque(item for item in self._bulk[phone_id] if item[1] is not client)
+            if remaining:
+                self._bulk[phone_id] = remaining
+            else:
+                self._bulk.pop(phone_id, None)
+        self._bulk_order = deque(pid for pid in self._bulk_order if pid in self._bulk)
 
 
 def log_endpoint(value: str) -> str:
@@ -1731,7 +1814,7 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                     daemon.relay_live.add(url)
                     LOGGER.info('relay_connected server=%s room=%s', log_endpoint(url), code)
                     daemon.publish_status()
-                    uplink: asyncio.Queue = asyncio.Queue(QUEUE_FRAMES)
+                    uplink = RelayUplinkScheduler()
                     phones: dict[int, tuple[object, asyncio.Task]] = {}
 
                     def route_valid(phone_id, client) -> bool:
@@ -1745,17 +1828,12 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                         if current is None:
                             return
                         client, job = current
+                        client.backpressure = None
                         daemon.forget_relay_client(client, reason)
                         LOGGER.info('relay_client_disconnected clients=%d', len(daemon.hub.clients))
                         if job is not asyncio.current_task():
                             job.cancel()
-                        retained = []
-                        while not uplink.empty():
-                            pending = uplink.get_nowait()
-                            if pending[1] is not client:
-                                retained.append(pending)
-                        for pending in retained:
-                            uplink.put_nowait(pending)
+                        uplink.remove(client)
 
                     async def disconnect(phone_id: int, reason: str, close_code: int = 4001) -> None:
                         remove_route(phone_id, reason)
@@ -1779,10 +1857,10 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                                 if not route_valid(phone_id, client):
                                     await disconnect(phone_id, "Relay authorization ended")
                                     return
-                                await uplink.put((phone_id, client, frame))
+                                uplink.put(phone_id, client, frame)
                                 supplement = await daemon.snapshot_supplement(client, frame)
                                 if supplement is not None and route_valid(phone_id, client):
-                                    await uplink.put((phone_id, client, supplement))
+                                    uplink.put(phone_id, client, supplement)
                         except asyncio.CancelledError:
                             return
 
@@ -1827,6 +1905,7 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                                             await ws.send(json.dumps({"op": "joined", "id": phone_id, "ok": False}))
                                         continue
                                     attached.relay_room = code
+                                    attached.backpressure = lambda pid=phone_id: uplink.bulk_depth(pid)
                                     phones[phone_id] = (attached, asyncio.create_task(bridge(phone_id, attached)))
                                     LOGGER.info('relay_client_connected clients=%d', len(daemon.hub.clients))
                                     if delegated:

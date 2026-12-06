@@ -119,14 +119,19 @@ async def check_cross_device_layout(playwright):
                     await mobile.wait_for_function("MobileTerminal.terminal.cols > 60")
                     assert (target.cols, target.rows) != portrait_grid
                     phone_owner, phone_grid = target.resize_owner, (target.cols, target.rows)
-                    for title in ("Desktop Alpha", "Desktop Beta"):
-                        await desktop.locator('#tabs [role="tab"]').filter(has_text=title).click()
-                        await desktop.evaluate("()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
-                        await asyncio.sleep(.15)
-                        assert target.resize_owner == phone_owner
-                        assert (target.cols, target.rows) == phone_grid
-                    # Explicit desktop takeover restores the full desktop grid.
-                    await desktop_claim(target)
+                    # Clicking another desktop tab leaves the phone-owned session intact.
+                    await desktop.locator('#tabs [role="tab"]').filter(has_text="Desktop Alpha").click()
+                    await desktop.evaluate("()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+                    await asyncio.sleep(.15)
+                    assert target.resize_owner == phone_owner
+                    assert (target.cols, target.rows) == phone_grid
+                    # Clicking the target window in desktop mode defaults to takeover and restores the desktop grid.
+                    await desktop.locator('#tabs [role="tab"]').filter(has_text="Desktop Beta").click()
+                    await desktop.wait_for_function("""() => {
+                        const w=smaWorkspace,p=w.activePane,d=p?.fit.proposeDimensions(),c=w.controls[w.activeSession];
+                        return c?.owner&&!p.resizeRequest&&d&&c.cols===d.cols&&c.rows===d.rows&&
+                               p.term.cols===d.cols&&p.term.rows===d.rows;
+                    }""")
                     await mobile.wait_for_function("MobileTerminal.controls?.owner === false")
                     # xterm's scrollbar can consume one cell after a remote-grid replay;
                     # desktop_claim already proves equality with its current fit result.
