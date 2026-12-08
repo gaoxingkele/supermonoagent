@@ -125,6 +125,7 @@
 .cockpit-feed article[data-live-streaming][data-live-active] .cockpit-feed-message{box-shadow:inset 3px 0 0 #8ec0ff,0 0 12px #5d9bff66}
 .cockpit-feed article[data-live-streaming] .cockpit-feed-avatar{animation:cockpit-live-avatar-breathe 1.8s ease-in-out infinite}
 @media (prefers-reduced-motion:reduce){.cockpit-feed article[data-live-streaming] .cockpit-feed-message,.cockpit-feed article[data-live-streaming] .cockpit-feed-avatar{animation:none}}
+html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-message,html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-avatar{animation-play-state:paused!important}
 .cockpit-feed article[data-live-tone=ok] .cockpit-feed-author strong{color:#8ee8b3}
 .cockpit-feed article[data-live-tone=warn] .cockpit-feed-author strong{color:#ffd479}
 .cockpit-feed article[data-live-tone=err] .cockpit-feed-author strong{color:#ff9aa6}

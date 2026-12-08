@@ -15,6 +15,7 @@
 :is(.session-row,.tab-picker-row)[data-state="disconnected"] .session-dot{background:#ed6b68}
 @keyframes workspace-session-pulse{50%{opacity:.4}}
 @media(prefers-reduced-motion:reduce){:is(.session-row,.tab-picker-row)[data-state="refreshing"] .session-dot{animation:none}}
+html[data-page-hidden] :is(.session-row,.tab-picker-row)[data-state="refreshing"] .session-dot{animation-play-state:paused!important}
 
 #relay-account-panel{border:1px solid #444;border-radius:6px;padding:12px;margin:12px 0}#relay-account-panel legend{font-size:12px;color:#ccc}.account-actions{display:flex;gap:8px;flex-wrap:wrap}#relay-account-status,#workspace-account-status,#connection-account-status{overflow-wrap:anywhere}#workspace-account-login{margin-bottom:10px}
 

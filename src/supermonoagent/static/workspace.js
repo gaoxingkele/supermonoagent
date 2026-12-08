@@ -1346,6 +1346,20 @@
     if(pane.lastFullRepaintSig===sig&&now-(pane.lastFullRepaintAt||0)<=10000){pane.lastFullRepaintAt=now;return true;}
     pane.lastFullRepaintSig=sig;pane.lastFullRepaintAt=now;return false;
   }
+  const HIDDEN_FRAME_MAX_COUNT=64,HIDDEN_FRAME_MAX_BYTES=262144;
+  function isPaneRendered(pane){
+    return Boolean(pane&&livePane(pane)&&!pane.el.hidden&&!document.hidden);
+  }
+  function wakeRenderedPane(pane){
+    if(!isPaneRendered(pane))return;
+    if(pane.deferredSnapshot){
+      pane.deferredSnapshot=false;
+      pane.frames=[];pane.hiddenBufferedBytes=0;pane.replayPending=0;
+      recoverPane(pane);
+      return;
+    }
+    drainPane(pane);
+  }
   let updateHint='',updateCheckPending=false;
   function receiveUpdateHint(message){
     const revision=C.updateHintRevision(message);
@@ -1410,14 +1424,39 @@
             if(replay)pane.lastFullRepaintSig='';
             else if(isDuplicateFullRepaint(pane,data.bytes))return;
             const size=data.context||host.controls[data.session];
-            pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
-            if(replay){
-              pane.replayPending++;
-              if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
-                pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
-              pane.ready=false;pane.term.options.disableStdin=true;
-              if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
-            }metrics.outputFrames++;drainPane(pane);
+            const rendered=isPaneRendered(pane);
+            if(!rendered){
+              if(replay){
+                pane.frames=[];pane.hiddenBufferedBytes=0;pane.deferredSnapshot=false;pane.replayPending=0;
+              }
+              if(!pane.deferredSnapshot){
+                const nextBytes=(pane.hiddenBufferedBytes||0)+(data.bytes?.length||0);
+                if(pane.frames.length>=HIDDEN_FRAME_MAX_COUNT||nextBytes>HIDDEN_FRAME_MAX_BYTES){
+                  pane.frames=[];pane.hiddenBufferedBytes=0;pane.replayPending=0;pane.deferredSnapshot=true;
+                }else{
+                  pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
+                  pane.hiddenBufferedBytes=nextBytes;
+                  if(replay){
+                    pane.replayPending++;
+                    if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
+                      pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
+                    pane.ready=false;pane.term.options.disableStdin=true;
+                    if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
+                  }
+                }
+              }
+              metrics.outputFrames++;
+            }else{
+              pane.hiddenBufferedBytes=0;
+              pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
+              if(replay){
+                pane.replayPending++;
+                if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
+                  pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
+                pane.ready=false;pane.term.options.disableStdin=true;
+                if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
+              }metrics.outputFrames++;drainPane(pane);
+            }
           }
           observeLiveSessionOutput(host,data.session,data.bytes,replay,op);
         }else if(op===11){
@@ -1525,7 +1564,7 @@
     else pane.recoveryPending=false;
   }
   function drainPane(pane){
-    if(!livePane(pane)||pane.writing||pane.resizeRequest||!pane.host.controls[pane.raw]||!pane.frames.length)return;
+    if(!isPaneRendered(pane)||pane.writing||pane.resizeRequest||!pane.host.controls[pane.raw]||!pane.frames.length)return;
     // Catalog updates can arrive while an earlier write is parsing. Keep each
     // frame on the grid confirmed when it arrived, including queued erase/cursor sequences.
     const frame=pane.frames.shift(),replay=frame.op===8||['snapshot','resume'].includes(frame.context?.kind),size=frame.grid||pane.host.controls[pane.raw],buffer=pane.term.buffer.active;
@@ -2232,6 +2271,7 @@
       // Showing or reparenting the pane can reset the browser scrollbar while
       // xterm still holds the user's scrollback row. Sync before accepting input.
       p.term._core?.viewport?.syncScrollArea(true);
+      wakeRenderedPane(p);
       repaintPane(p);
     }
   }
@@ -3377,14 +3417,22 @@
     socket.onerror=()=>finish('无法连接电脑目录。');socket.onclose=()=>finish('无法验证此电脑的在线身份。');
   };
   for(const [id,projection] of [['journal-history','history'],['journal-conversation','conversation']])if($(id))$(id).onclick=()=>openPaneJournal(panes.get(active),projection);
-  const journalHealthTimer=setInterval(()=>{for(const pane of panes.values()){
+  const journalHealthTimer=setInterval(()=>{if(document.hidden)return;for(const pane of panes.values()){
     if(!usesManagedJournalEvents(pane))void refreshPaneJournal(pane);
     if(isManagedPane(pane)){void ensureManaged(pane);if(!supportsManagedEvents(pane.host))void reconcileManaged(pane);}
   }},3000);
   addEventListener('beforeunload',()=>clearInterval(journalHealthTimer),{once:true});
-  const meterTimer=setInterval(()=>{for(const host of hosts.values())host.rates=host.meter.sample(performance.now());updateConnection();renderHosts();},1000);
-  const activityTimer=setInterval(updateSessionDots,300);
+  const meterTimer=setInterval(()=>{if(document.hidden)return;for(const host of hosts.values())host.rates=host.meter.sample(performance.now());updateConnection();renderHosts();},1000);
+  const activityTimer=setInterval(()=>{if(!document.hidden)updateSessionDots();},300);
   const repaintTimer=setInterval(()=>{if(!document.hidden)repaintPane(panes.get(active));},15000);
+  document.addEventListener('visibilitychange',()=>{
+    document.documentElement.toggleAttribute('data-page-hidden',document.hidden);
+    if(!document.hidden){
+      for(const p of panes.values())if(!p.el.hidden){wakeRenderedPane(p);repaintPane(p);}
+      updateSessionDots();updateConnection();renderHosts();
+      if(cockpitLiveMonitoring)scheduleAllPendingLiveMonitors();
+    }
+  });
   addEventListener('beforeunload',()=>{closeDaemonMonitor();cancelRelayProbe();clearInterval(meterTimer);clearInterval(activityTimer);clearInterval(repaintTimer);for(const host of hosts.values())stopHost(host);for(const directory of directories.values())stopDirectory(directory);cancelAccountLogin();for(const account of relayAccounts.values()){stopAccountDirectory(account);clearTimeout(account.expiryTimer);}});
   // Launch secrets are consumed once. Fragments never reach HTTP access logs.
   if(params.has('token')||launch.has('token')){
@@ -3427,43 +3475,73 @@
       host.agents.set(raw,detected);aggregateCatalog();renderTree();
     }
   }
+  const LIVE_MONITOR_FLUSH_MS=1500,LIVE_MONITOR_MAX_BYTES=65536;
+  function flushLiveMonitorEntry(host,raw,entry){
+    if(!entry)return;
+    entry.flushTimer=0;
+    if(!cockpitLiveMonitoring||document.hidden||panes.has(key(host,raw)))return;
+    const chunks=entry.pendingChunks;
+    if(!chunks?.length&&!entry.pendingReset)return;
+    if(typeof window.Terminal!=='function')return;
+    if(!entry.term){
+      const detached=[...liveSessionState.entries()].filter(([,v])=>v.term);
+      if(detached.length>=48){const [oldKey,oldVal]=detached[0];clearTimeout(oldVal.flushTimer);oldVal.term.dispose();oldVal.term=null;oldVal.rawChunks=[];oldVal.rawBytes=0;oldVal.pendingChunks=[];oldVal.pendingBytes=0;liveSessionState.delete(oldKey);}
+      const size=host.controls[raw]||{cols:100,rows:36};
+      entry.term=new window.Terminal({allowProposedApi:true,convertEol:false,disableStdin:true,cols:size.cols||100,rows:size.rows||36,scrollback:30});
+    }
+    if(entry.pendingReset){entry.term.reset();entry.pendingReset=false;}
+    let total=0;for(const c of chunks)total+=c.length||0;
+    const merged=new Uint8Array(total);let off=0;
+    for(const c of chunks){merged.set(c,off);off+=c.length||0;}
+    entry.pendingChunks=[];entry.pendingBytes=0;
+    if(!merged.length)return;
+    entry.writing=true;
+    entry.term.write(merged,()=>{entry.writing=false;entry.tailDirty=true;maybeLearnBackgroundAgent(host,raw,entry.term);notifyLiveWindowsChanged();});
+  }
+  function scheduleAllPendingLiveMonitors(){
+    for(const [sid,entry] of liveSessionState.entries()){
+      if(entry.pendingChunks?.length&&!entry.flushTimer&&entry.host&&entry.raw&&!panes.has(sid)){
+        entry.flushTimer=setTimeout(()=>flushLiveMonitorEntry(entry.host,entry.raw,entry),250);
+      }
+    }
+  }
   function observeLiveSessionOutput(host,raw,bytes,isReplay,op){
     const sid=key(host,raw);
     let entry=liveSessionState.get(sid);
     if(!entry){
       const session=host.catalog.flatMap(w=>w.sessions||[]).find(s=>s.id===raw);
       const age=Number.isFinite(session?.output_age_ms)&&session.output_age_ms>=0?session.output_age_ms:(++liveClockSeq)*1000;
-      entry={term:null,lastActivityMs:Date.now()-age,lastLiveAt:-1e9,writing:false,tailText:'',tailDirty:true,rawChunks:[],rawBytes:0};
+      entry={host,raw,term:null,lastActivityMs:Date.now()-age,lastLiveAt:-1e9,writing:false,tailText:'',tailDirty:true,rawChunks:[],rawBytes:0,pendingChunks:[],pendingBytes:0,pendingReset:false,flushTimer:0};
       liveSessionState.set(sid,entry);
-    }
+    }else{entry.host=host;entry.raw=raw;}
     if(!isReplay&&bytes?.length){
       entry.lastActivityMs=Date.now();
       entry.lastLiveAt=performance.now();
     }
     if(bytes?.length)entry.tailDirty=true;
     if(panes.has(sid)){
+      if(entry.flushTimer){clearTimeout(entry.flushTimer);entry.flushTimer=0;}
       if(entry.term){entry.term.dispose();entry.term=null;}
       if(entry.rawChunks?.length){entry.rawChunks=[];entry.rawBytes=0;}
+      if(entry.pendingChunks?.length){entry.pendingChunks=[];entry.pendingBytes=0;entry.pendingReset=false;}
       return;
     }
     if(!cockpitLiveMonitoring||typeof window.Terminal!=='function'||!bytes?.length)return;
-    if(!entry.term){
-      const detached=[...liveSessionState.entries()].filter(([,v])=>v.term);
-      if(detached.length>=48){const [oldKey,oldVal]=detached[0];oldVal.term.dispose();oldVal.term=null;oldVal.rawChunks=[];oldVal.rawBytes=0;liveSessionState.delete(oldKey);}
-      const size=host.controls[raw]||{cols:100,rows:36};
-      entry.term=new window.Terminal({allowProposedApi:true,convertEol:false,disableStdin:true,cols:size.cols||100,rows:size.rows||36,scrollback:30});
-    }
     if(isReplay){
-      entry.term.reset();
       if(op===8)bytes=C.snapshotBytes(bytes,raw,host.capabilities.snapshot_sgr===true);
       entry.rawChunks=[];entry.rawBytes=0;
+      entry.pendingChunks=[];entry.pendingBytes=0;entry.pendingReset=true;
     }
     if(!entry.rawChunks){entry.rawChunks=[];entry.rawBytes=0;}
+    if(!entry.pendingChunks){entry.pendingChunks=[];entry.pendingBytes=0;}
     const copy=bytes instanceof Uint8Array?new Uint8Array(bytes):bytes;
     entry.rawChunks.push(copy);entry.rawBytes+=copy.length||0;
-    while(entry.rawBytes>262144&&entry.rawChunks.length>1){const dropped=entry.rawChunks.shift();entry.rawBytes-=dropped.length||0;}
-    entry.writing=true;
-    entry.term.write(bytes,()=>{entry.writing=false;entry.tailDirty=true;maybeLearnBackgroundAgent(host,raw,entry.term);notifyLiveWindowsChanged();});
+    while(entry.rawBytes>LIVE_MONITOR_MAX_BYTES&&entry.rawChunks.length>1){const dropped=entry.rawChunks.shift();entry.rawBytes-=dropped.length||0;}
+    entry.pendingChunks.push(copy);entry.pendingBytes+=copy.length||0;
+    while(entry.pendingBytes>LIVE_MONITOR_MAX_BYTES&&entry.pendingChunks.length>1){const dropped=entry.pendingChunks.shift();entry.pendingBytes-=dropped.length||0;}
+    if(!document.hidden&&!entry.flushTimer){
+      entry.flushTimer=setTimeout(()=>flushLiveMonitorEntry(host,raw,entry),isReplay?200:LIVE_MONITOR_FLUSH_MS);
+    }
   }
   function getLiveWindowsSnapshot(){
     const activeIds=new Set();const items=[];
