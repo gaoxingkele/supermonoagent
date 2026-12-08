@@ -224,6 +224,42 @@ const fs=require('fs');
         self.assertTrue(flushed[0][1])
         self.assertLessEqual(len(flushed[0][0]), 256 * 1024)
 
+    def test_full_repaint_deduplicator_drops_identical_chunked_storms_and_preserves_changes(self):
+        from supermonoagent.pump import FullRepaintDeduplicator
+
+        dedup = FullRepaintDeduplicator(dedup_window_s=10.0)
+        frame1 = b"\x1b[?2026h\x1b[2J\x1b[3J\x1b[H" + (b"Welcome to Kimi Code!\r\n" * 400) + b"\x1b[?2026l"
+        frame2 = b"\x1b[?2026h\x1b[2J\x1b[3J\x1b[H" + (b"Welcome to Kimi Code!\r\n" * 400) + b"updated\x1b[?2026l"
+
+        def feed_chunked(payload: bytes, t: float) -> bytes:
+            out = bytearray()
+            for i in range(0, len(payload), 4096):
+                emitted, _ = dedup.feed(payload[i:i + 4096], now=t)
+                out.extend(emitted)
+            return bytes(out)
+
+        # First full-screen repaint passes through intact.
+        self.assertEqual(feed_chunked(frame1, 1.0), frame1)
+        # Consecutive identical repaints within window are dropped completely.
+        self.assertEqual(feed_chunked(frame1, 1.12), b"")
+        self.assertEqual(feed_chunked(frame1, 1.24), b"")
+        # Any changed full-screen repaint passes through immediately.
+        self.assertEqual(feed_chunked(frame2, 1.36), frame2)
+        self.assertEqual(feed_chunked(frame2, 1.48), b"")
+        # After reset (resize or user input), the same frame passes through again.
+        dedup.reset()
+        self.assertEqual(feed_chunked(frame2, 1.60), frame2)
+        # Normal small sync frames (spinners without 2J+3J) are never dropped.
+        spinner = b"\x1b[?2026h\x1b[1GWorking...\x1b[?2026l"
+        self.assertEqual(feed_chunked(spinner, 1.70), spinner)
+        self.assertEqual(feed_chunked(spinner, 1.80), spinner)
+        # Unfinished sync frame is safely flushed by pending timeout.
+        emitted, gen = dedup.feed(b"\x1b[?2026h\x1b[2Jpartial", now=2.0)
+        self.assertEqual(emitted, b"")
+        self.assertIsNotNone(gen)
+        self.assertEqual(dedup.flush_pending(gen), b"\x1b[?2026h\x1b[2Jpartial")
+        self.assertEqual(dedup.flush_pending(gen), b"")
+
 
 def pump_limit():
     from supermonoagent.pump import PENDING_BYTES

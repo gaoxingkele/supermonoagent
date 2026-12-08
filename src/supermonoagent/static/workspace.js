@@ -1317,6 +1317,35 @@
     if(host.ws){host.ws.onclose=null;host.ws.close();host.ws=null;}host.connected=false;host.supported=false;host.activity.clear();updateSessionDots();
     for(const pane of panes.values())if(pane.host===host){pane.ready=false;pane.term.options.disableStdin=true;clearTimeout(pane.redrawTimer);clearTimeout(pane.resizeRequest?.timer);pane.resizeRequest=null;cancelAnimationFrame(pane.followFrame);pane.followFrame=0;cancelAnimationFrame(pane.scrollIntentFrame);pane.scrollIntentFrame=0;}
   }
+  const SYNC_BEGIN_BYTES=encoder.encode('\x1b[?2026h'),SYNC_END_BYTES=encoder.encode('\x1b[?2026l');
+  const CLEAR_SCR_BYTES=encoder.encode('\x1b[2J'),CLEAR_SB_BYTES=encoder.encode('\x1b[3J');
+  function indexOfBytes(haystack,needle,from=0){
+    const n=needle.length,limit=haystack.length-n;
+    outer:for(let i=from;i<=limit;i++){
+      if(haystack[i]!==needle[0])continue;
+      for(let j=1;j<n;j++)if(haystack[i+j]!==needle[j])continue outer;
+      return i;
+    }
+    return -1;
+  }
+  function isDuplicateFullRepaint(pane,bytes){
+    if(!pane||!bytes||bytes.length<2048){if(pane&&bytes?.length)pane.lastFullRepaintSig='';return false;}
+    const start=indexOfBytes(bytes,SYNC_BEGIN_BYTES,0);
+    if(start!==0){pane.lastFullRepaintSig='';return false;}
+    const end=indexOfBytes(bytes,SYNC_END_BYTES,bytes.length-SYNC_END_BYTES.length);
+    if(end!==bytes.length-SYNC_END_BYTES.length||indexOfBytes(bytes,CLEAR_SCR_BYTES,8)===-1||indexOfBytes(bytes,CLEAR_SB_BYTES,8)===-1){
+      pane.lastFullRepaintSig='';return false;
+    }
+    let h1=2166136261>>>0,h2=2166136261>>>0;
+    for(let i=0;i<bytes.length;i++){
+      const b=bytes[i];
+      h1=Math.imul(h1^b,16777619)>>>0;
+      h2=Math.imul(h2^(b+(i&255)),2246822519)>>>0;
+    }
+    const sig=bytes.length+':'+h1+':'+h2,now=performance.now();
+    if(pane.lastFullRepaintSig===sig&&now-(pane.lastFullRepaintAt||0)<=10000){pane.lastFullRepaintAt=now;return true;}
+    pane.lastFullRepaintSig=sig;pane.lastFullRepaintAt=now;return false;
+  }
   let updateHint='',updateCheckPending=false;
   function receiveUpdateHint(message){
     const revision=C.updateHintRevision(message);
@@ -1378,6 +1407,8 @@
           const replay=op===8||op===23&&['snapshot','resume'].includes(data.context.kind);
           if(!replay&&data.bytes.length){host.activity.set(data.session,performance.now());scheduleHotTree();}
           if(livePane(pane)){
+            if(replay)pane.lastFullRepaintSig='';
+            else if(isDuplicateFullRepaint(pane,data.bytes))return;
             const size=data.context||host.controls[data.session];
             pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
             if(replay){

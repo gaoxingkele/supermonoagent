@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 import secrets
@@ -12,6 +13,108 @@ from .history_context import ReplayRenditionState
 RING_BYTES = 2 * 1024 * 1024
 PENDING_BYTES = 128 * 1024
 COALESCE_S = 0.02
+
+_SYNC_BEGIN = b"\x1b[?2026h"
+_SYNC_END = b"\x1b[?2026l"
+_CLEAR_SCREEN = b"\x1b[2J"
+_CLEAR_SCROLLBACK = b"\x1b[3J"
+_MAX_SYNC_FRAME = 512 * 1024
+_MIN_DEDUP_FRAME = 2048
+_DEDUP_WINDOW_S = 10.0
+
+
+class FullRepaintDeduplicator:
+    """Drop byte-identical consecutive synchronized full-screen+scrollback repaints.
+
+    Some Ink/TUI CLIs (e.g. Kimi Code) can enter an idle repaint storm that emits
+    the exact same ~100 KB ``CSI ?2026h ... CSI 2J CSI 3J ... CSI ?2026l`` frame
+    8+ times per second. Dropping identical consecutive full repaints avoids
+    flooding the ring buffer, relay bandwidth, and xterm.js renderer while
+    leaving normal streaming, spinners, and any changed frame untouched.
+    """
+
+    def __init__(self, *, dedup_window_s: float = _DEDUP_WINDOW_S) -> None:
+        self._dedup_window_s = dedup_window_s
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self._in_sync = False
+        self._last_digest: bytes | None = None
+        self._last_at: float = 0.0
+        self._gen = 0
+
+    def reset(self) -> None:
+        """Invalidate last-seen repaint (e.g. on resize or user input)."""
+        with self._lock:
+            self._last_digest = None
+
+    def flush_pending(self, expected_gen: int | None = None) -> bytes:
+        """Flush any unfinished sync frame (e.g. on safety timeout or EOF)."""
+        with self._lock:
+            if not self._in_sync or not self._buf:
+                return b""
+            if expected_gen is not None and self._gen != expected_gen:
+                return b""
+            out = bytes(self._buf)
+            self._buf.clear()
+            self._in_sync = False
+            self._last_digest = None
+            return out
+
+    def feed(self, chunk: bytes, now: float | None = None) -> tuple[bytes, int | None]:
+        """Process PTY bytes. Returns (bytes_to_emit, pending_gen_if_buffering)."""
+        if not chunk:
+            return b"", None
+        ts = time.monotonic() if now is None else now
+        out = bytearray()
+        with self._lock:
+            pos = 0
+            n = len(chunk)
+            while pos < n:
+                if not self._in_sync:
+                    idx = chunk.find(_SYNC_BEGIN, pos)
+                    if idx == -1:
+                        tail = chunk[pos:]
+                        out.extend(tail)
+                        self._last_digest = None
+                        break
+                    if idx > pos:
+                        out.extend(chunk[pos:idx])
+                        self._last_digest = None
+                    self._in_sync = True
+                    self._gen += 1
+                    self._buf.clear()
+                    self._buf.extend(_SYNC_BEGIN)
+                    pos = idx + len(_SYNC_BEGIN)
+                else:
+                    end_idx = chunk.find(_SYNC_END, pos)
+                    if end_idx == -1:
+                        self._buf.extend(chunk[pos:])
+                        if len(self._buf) > _MAX_SYNC_FRAME:
+                            out.extend(self._buf)
+                            self._buf.clear()
+                            self._in_sync = False
+                            self._last_digest = None
+                        break
+                    self._buf.extend(chunk[pos:end_idx + len(_SYNC_END)])
+                    frame = bytes(self._buf)
+                    self._buf.clear()
+                    self._in_sync = False
+                    pos = end_idx + len(_SYNC_END)
+                    if (len(frame) >= _MIN_DEDUP_FRAME
+                            and _CLEAR_SCREEN in frame
+                            and _CLEAR_SCROLLBACK in frame):
+                        digest = hashlib.sha256(frame).digest()
+                        if self._last_digest == digest and (ts - self._last_at) <= self._dedup_window_s:
+                            self._last_at = ts
+                            continue
+                        self._last_digest = digest
+                        self._last_at = ts
+                        out.extend(frame)
+                    else:
+                        self._last_digest = None
+                        out.extend(frame)
+            pending_gen = self._gen if self._in_sync else None
+            return bytes(out), pending_gen
 
 
 class OutputPump:

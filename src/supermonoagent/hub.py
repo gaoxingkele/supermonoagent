@@ -27,7 +27,7 @@ from .protocol import (
     pack_json,
 )
 from .pty import PtyClosed, PtyCloseError, WinPty, default_cwd, shell_command
-from .pump import OutputPump
+from .pump import FullRepaintDeduplicator, OutputPump
 from .history_context import pack_history_context
 from .task_events import DEFAULT_SUMMARY, TaskEventStore, TaskStateDetector
 
@@ -40,6 +40,7 @@ class Session:
     cwd: str
     pty: object
     pump: OutputPump = field(default_factory=OutputPump)
+    repaint_filter: FullRepaintDeduplicator = field(default_factory=FullRepaintDeduplicator)
     stop: threading.Event = field(default_factory=threading.Event)
     resize_owner: str | None = None
     cols: int = 100
@@ -560,6 +561,7 @@ class Hub:
             return
         with session.io_lock:
             if self.view(client) is session:
+                session.repaint_filter.reset()
                 session.pty.write(data)
 
     def set_subscriptions(self, client: Client, session_ids: list[str], *, replay: bool = True,
@@ -720,6 +722,7 @@ class Hub:
         with session.io_lock:
             if self.subscribed_session(client, session_id) is not session:
                 return False
+            session.repaint_filter.reset()
             session.pty.write(data)
         return True
 
@@ -736,6 +739,7 @@ class Hub:
             changed = (session.cols, session.rows, session.resize_owner) != (cols, rows, client.key)
             dimensions_changed = (session.cols, session.rows) != (cols, rows)
             if dimensions_changed:
+                session.repaint_filter.reset()
                 session.pump.begin_resize()
                 session.pty.resize(cols, rows)
                 session.cols, session.rows = cols, rows
@@ -774,6 +778,7 @@ class Hub:
             cols, rows = self._terminal_size(cols, rows)
             changed = (session.cols, session.rows) != (cols, rows)
             if changed:
+                session.repaint_filter.reset()
                 session.pump.begin_resize()
                 session.pty.resize(cols, rows)
                 session.cols, session.rows = cols, rows
@@ -916,6 +921,34 @@ class Hub:
              **({"controls": self.controls(client)} if client.multiplex else {})},
         )
 
+    def _emit_output(self, session: Session, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self.journals is not None and session.journal_id:
+            saved = self.journals.record_output(session, chunk)
+            if not saved and session.interaction_mode == 'managed' and self.managed_service is not None:
+                self.loop.call_soon_threadsafe(self.managed_service.capture_failed, session.id)
+        # Observe fresh bytes before overflow/history coalescing, even when
+        # no terminal viewer has subscribed to this session.
+        if session.interaction_mode != 'managed':
+            self.loop.call_soon_threadsafe(self._task_output, session.id, chunk)
+        session.pump.remember(chunk)
+        session.pump.stage(
+            chunk,
+            self.loop,
+            lambda data, overflow, sid=session.id: self._flushed(sid, data, overflow),
+        )
+
+    def _arm_repaint_flush(self, session: Session, gen: int) -> None:
+        if self.loop is None or session.stop.is_set():
+            return
+        self.loop.call_later(0.06, self._flush_pending_repaint, session, gen)
+
+    def _flush_pending_repaint(self, session: Session, gen: int) -> None:
+        tail = session.repaint_filter.flush_pending(gen)
+        if tail:
+            self._emit_output(session, tail)
+
     def _read(self, session: Session) -> None:
         outcome = 'exited'
         while True:
@@ -928,20 +961,14 @@ class Hub:
                 break
             if not chunk:
                 break
-            if self.journals is not None and session.journal_id:
-                saved = self.journals.record_output(session, chunk)
-                if not saved and session.interaction_mode == 'managed' and self.managed_service is not None:
-                    self.loop.call_soon_threadsafe(self.managed_service.capture_failed, session.id)
-            # Observe fresh bytes before overflow/history coalescing, even when
-            # no terminal viewer has subscribed to this session.
-            if session.interaction_mode != 'managed':
-                self.loop.call_soon_threadsafe(self._task_output, session.id, chunk)
-            session.pump.remember(chunk)
-            session.pump.stage(
-                chunk,
-                self.loop,
-                lambda data, overflow, sid=session.id: self._flushed(sid, data, overflow),
-            )
+            emit, pending_gen = session.repaint_filter.feed(chunk)
+            if pending_gen is not None and self.loop is not None:
+                self.loop.call_soon_threadsafe(self._arm_repaint_flush, session, pending_gen)
+            if emit:
+                self._emit_output(session, emit)
+        tail = session.repaint_filter.flush_pending()
+        if tail:
+            self._emit_output(session, tail)
         try:
             if self.journals is not None and session.journal_id:
                 self.journals.end_session(session, outcome=outcome)
