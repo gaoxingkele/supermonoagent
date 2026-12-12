@@ -1,6 +1,6 @@
 # Wiki Index
 
-> 13 pages | Last updated: 2026-11-21
+> 14 pages | Last updated: 2026-12-02
 
 ## reference
 
@@ -15,6 +15,8 @@
 ## decision
 
 - [Multi-Agent Hub 驾驶舱](multi-agent-hub.md) — 0.2.80 冻结基线、美国电脑试点和桌面接入
+
+- [中心智能体与驾驶舱群聊](antigravity-central-agent.md) — 笔记本后台常驻、右侧终端群聊、DeepSeek 与 AGY 切换，以及原 Provider 和 Worker 设计
 
 - [文件粘贴与 mylib 助理](clipboard-and-mylib-assistant.md) — 后台任务隔离、原生桥接、证据账本及真实剪贴板验收边界
 

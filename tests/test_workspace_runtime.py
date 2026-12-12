@@ -79,11 +79,8 @@ async def _check_browser(playwright, edge, legacy):
                     await page.wait_for_function("document.querySelector('#connection-tx').textContent === '↑ 0 B/s' && document.querySelector('#connection-rx').textContent === '↓ 0 B/s'", timeout=5000)
                     assert await page.locator("#connection-label").inner_text() == "本机已连接"
                     assert int(await page.locator("#connection-quality").get_attribute("data-bars")) > 0
-                    # Selecting a tab is local viewing; only Take Control reclaims dimensions.
+                    # Clicking a window tab in desktop mode defaults to takeover and reclaims dimensions.
                     await page.locator('#tabs [role="tab"]').first.click()
-                    assert session.resize_owner == native_owner
-                    assert (session.cols, session.rows) == (77, 44)
-                    await page.locator('#take-control').click()
                     await page.wait_for_function("(()=>{const p=smaWorkspace.panes.get(smaWorkspace.activeSession),s=smaWorkspace.controls[p.sid],d=p.fit.proposeDimensions();return s?.owner&&!p.resizeRequest&&!p.redrawAfterReplay&&!p.redrawTimer&&s.cols===d.cols&&s.rows===d.rows;})()", timeout=6000)
                     count = len(resizes)
                     await page.locator('[role="tab"]').click()

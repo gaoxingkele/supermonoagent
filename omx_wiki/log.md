@@ -62,3 +62,7 @@
 ## [2026-11-21] update
 - **Pages:** multi-agent-hub.md
 - **Summary:** 改用中央 MCP 存储关键步骤，在每次提交后刷新对应账号的周期额度，记录 mylib 的检索与经验回流流程。
+
+## [2026-12-02] update
+- **Pages:** antigravity-central-agent.md
+- **Summary:** 记录当前笔记本后台常驻、右侧群聊优先及 DeepSeek 与 AGY 可切换的决策。

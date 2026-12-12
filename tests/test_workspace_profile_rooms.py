@@ -26,7 +26,7 @@ async def eventually(predicate):
 
 
 @asynccontextmanager
-async def fixture(playwright):
+async def fixture(playwright, *, single_directory=False):
     with tempfile.TemporaryDirectory(prefix='sma-profile-rooms-') as tmp, patch(
         'supermonoagent.daemon.STATE', Path(tmp)
     ), patch.dict(os.environ, {'SUPERMONO_STATE_DIR': tmp}):
@@ -47,6 +47,19 @@ async def fixture(playwright):
             daemon._op = observe
             daemons.append(daemon); windows.append(owned_windows); sessions.append(owned_sessions)
         relay = Relay(development=True)
+        if single_directory:
+            watch = relay._watch
+            requests = 0
+
+            async def watch_once(socket, hello):
+                nonlocal requests
+                requests += 1
+                if requests > 1:
+                    await socket.close(code=4000, reason='Second directory connection rejected')
+                    return
+                await watch(socket, hello)
+
+            relay._watch = watch_once
         wrong_endpoint_messages = []
         async def wrong_endpoint(ws):
             try:
@@ -133,6 +146,20 @@ def run(check):
 
 def test_profiles_discover_multiple_tokens_deduplicate_and_remove_only_own_rooms():
     run(_check_profiles)
+
+
+def test_confirmed_rooms_survive_relay_rejecting_a_second_directory_connection():
+    async def check(playwright):
+        async with fixture(playwright, single_directory=True) as (browser, url, endpoint, _, _, daemons, *_):
+            page = await browser.new_page()
+            await page.goto(url)
+            await add_profile(page, endpoint, daemons[1].token)
+            await wait_room(page, 1)
+            assert '1 个房间' in await page.locator('.relay-profile-row').inner_text()
+            await page.locator('#relay-profiles-close').click()
+            assert await page.locator('.computer-tree .workspace-host-name').filter(
+                has_text='Profile computer 1').count() == 1
+    run(check)
 
 
 async def _check_profiles(playwright):

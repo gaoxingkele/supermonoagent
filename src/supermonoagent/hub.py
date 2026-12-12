@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -90,6 +91,10 @@ class Client:
     resync_pending: set[str] = field(default_factory=set)
     resync_handle: asyncio.TimerHandle | None = field(default=None, repr=False)
     remote_paused: bool = False
+    chunk_queues: dict[str, deque[bytes]] = field(default_factory=dict)
+    chunk_order: deque[str] = field(default_factory=deque)
+    chunk_handle: asyncio.TimerHandle | None = field(default=None, repr=False)
+    backpressure: Callable[[], int] | None = field(default=None, repr=False)
 
 
 DEFAULT_PRESETS = (
@@ -136,6 +141,10 @@ def short_title(shell: str, raw: bytes) -> str:
     if snippet:
         return f"{name} · {snippet}"[:40]
     return name[:40]
+
+
+HISTORY_CHUNK_BYTES = 32 * 1024
+CHUNK_INFLIGHT_LIMIT = 4
 
 
 class Hub:
@@ -186,6 +195,7 @@ class Hub:
                 if client.resync_handle is not None:
                     client.resync_handle.cancel()
                     client.resync_handle = None
+                self._clear_chunks(client)
             for session in self.sessions.values():
                 if session.resize_owner == key:
                     session.resize_owner = None
@@ -517,6 +527,7 @@ class Hub:
             client.resync_handle = None
         released = False
         for sid in removed:
+            self._cancel_session_chunks(client, sid)
             client.feed_offsets.pop(sid, None)
             session = self.sessions.get(sid)
             if session is not None and session.resize_owner == client.key:
@@ -586,7 +597,7 @@ class Hub:
         if resync:
             client.resync_pending.update(client.subscriptions)
         if paused:
-            for name in ('replay_handle', 'resync_handle'):
+            for name in ('replay_handle', 'resync_handle', 'chunk_handle'):
                 handle = getattr(client, name)
                 if handle is not None:
                     handle.cancel()
@@ -594,7 +605,8 @@ class Hub:
             return
         for name, pending, callback in (
                 ('replay_handle', client.pending_replays, self._drain_replays),
-                ('resync_handle', client.resync_pending, self._drain_resyncs)):
+                ('resync_handle', client.resync_pending, self._drain_resyncs),
+                ('chunk_handle', client.chunk_order, self._drain_chunks)):
             if pending and getattr(client, name) is None and self.loop is not None:
                 setattr(client, name, self.loop.call_later(.004, callback, client))
 
@@ -867,9 +879,64 @@ class Hub:
             return pack(OP_SNAPSHOT, b"")
         return self._session_snapshot(client, session)
 
-    def _send_snapshot(self, client: Client, session: Session) -> None:
-        for frame in self._session_snapshot_frames(client, session):
+    def _client_backlog(self, client: Client) -> int:
+        extra = client.backpressure() if client.backpressure is not None else 0
+        return client.queue.qsize() + extra
+
+    def _clear_chunks(self, client: Client) -> None:
+        client.chunk_queues.clear()
+        client.chunk_order.clear()
+        if client.chunk_handle is not None:
+            client.chunk_handle.cancel()
+            client.chunk_handle = None
+
+    def _cancel_session_chunks(self, client: Client, session_id: str) -> None:
+        if client.chunk_queues.pop(session_id, None) is not None:
+            client.chunk_order = deque(sid for sid in client.chunk_order if sid != session_id)
+            if not client.chunk_order and client.chunk_handle is not None:
+                client.chunk_handle.cancel()
+                client.chunk_handle = None
+
+    def _drain_chunks(self, client: Client) -> None:
+        client.chunk_handle = None
+        if (client.failure or self.clients.get(client.key) is not client
+                or (client.authorize is not None and not client.authorize())):
+            self._clear_chunks(client)
+            return
+        if client.remote_paused:
+            return
+        bounded = client.queue.maxsize > 0 or client.backpressure is not None
+        limit = min(CHUNK_INFLIGHT_LIMIT, max(1, client.queue.maxsize // 2)) if client.queue.maxsize > 0 else CHUNK_INFLIGHT_LIMIT
+        while client.chunk_order and (not bounded or self._client_backlog(client) < limit):
+            sid = client.chunk_order.popleft()
+            queue = client.chunk_queues.get(sid)
+            if not queue or (client.multiplex and self.subscribed_session(client, sid) is None):
+                client.chunk_queues.pop(sid, None)
+                continue
+            frame = queue.popleft()
+            if queue:
+                client.chunk_order.append(sid)
+            else:
+                client.chunk_queues.pop(sid, None)
             self._send(client, frame)
+            if client.failure:
+                self._clear_chunks(client)
+                return
+        if not client.remote_paused and client.chunk_order and self.loop is not None:
+            client.chunk_handle = self.loop.call_later(.004, self._drain_chunks, client)
+
+    def _send_snapshot(self, client: Client, session: Session) -> None:
+        frames = self._session_snapshot_frames(client, session)
+        if not frames:
+            return
+        self._cancel_session_chunks(client, session.id)
+        if len(frames) == 1 or self.loop is None:
+            for frame in frames:
+                self._send(client, frame)
+            return
+        client.chunk_queues[session.id] = deque(frames)
+        client.chunk_order.append(session.id)
+        self._drain_chunks(client)
 
     def _session_snapshot_frames(self, client: Client, session: Session) -> list[bytes]:
         if not (client.multiplex and client.history_context and client.history_resume and client.history_chunks):
@@ -883,12 +950,12 @@ class Hub:
         client.feed_offsets[session.id] = position
         context.update(v=2, stream_id=session.pump.stream_id)
         start = position - len(data)
-        if len(data) <= 192 * 1024:
+        if len(data) <= HISTORY_CHUNK_BYTES:
             context.update(end_position=position)
             return [pack_history_context(session.id, context, data)]
         frames = []
-        for offset in range(0, len(data), 192 * 1024):
-            chunk = data[offset:offset + 192 * 1024]
+        for offset in range(0, len(data), HISTORY_CHUNK_BYTES):
+            chunk = data[offset:offset + HISTORY_CHUNK_BYTES]
             part = {**context, 'kind': context['kind'] if offset == 0 else 'resume',
                     'end_position': start + offset + len(chunk)}
             frames.append(pack_history_context(session.id, part, chunk))
@@ -989,6 +1056,17 @@ class Hub:
                         frame = pack_history_context(session_id, context, chunk)
                 except ProtocolError:
                     self.fail_client(client, 'History output frame overflow; reconnect for bounded replay')
+                    continue
+                if session_id in client.chunk_queues:
+                    queue = client.chunk_queues[session_id]
+                    cap = client.queue.maxsize or 256
+                    if len(queue) >= cap:
+                        self._cancel_session_chunks(client, session_id)
+                        client.resync_pending.add(session_id)
+                        if not client.remote_paused and client.resync_handle is None and self.loop is not None:
+                            client.resync_handle = self.loop.call_later(.004, self._drain_resyncs, client)
+                    else:
+                        queue.append(frame)
                     continue
                 self._send(client, frame)
             else:

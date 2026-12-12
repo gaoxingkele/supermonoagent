@@ -43,6 +43,7 @@
   }
   let accountLogin=null,accountLoginGeneration=0,workspaceAuthorization=null,connectionAuthorization=null;
   const mobile = () => matchMedia('(max-width:600px)').matches;
+  const desktopMode = () => params.get('shell') === 'desktop' || !mobile();
   const metrics = {socketsOpened:0, receivedBytes:0, transmittedBytes:0, outputFrames:0, snapshots:0, historyResumes:0, historyRecoveries:0,
     renderMilliseconds:0, parsedBytes:0, reconnects:0, rendererFallbacks:0, lastPongMs:null};
   const key=(host,id)=>JSON.stringify([host.id,id]);
@@ -163,10 +164,19 @@
           if(!replay&&data.bytes.length){host.activity.set(data.session,performance.now());scheduleHotTree();}
           if(livePane(pane)){
             const size=data.context||host.controls[data.session];
+            if(op===8&&pane.frames.length){
+              // A full OP_SNAPSHOT resets the terminal, so any earlier queued frames are obsolete.
+              let droppedReplays=0;
+              for(const queued of pane.frames)if(queued.op===8||['snapshot','resume'].includes(queued.context?.kind))droppedReplays++;
+              pane.frames.length=0;
+              if(droppedReplays)pane.replayPending=Math.max(0,pane.replayPending-droppedReplays);
+              pane.chunkedReplay=false;
+            }
             pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
             if(replay){
               pane.replayPending++;
-              if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
+              if(op===8)pane.chunkedReplay=false;
+              else if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
                 pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
               pane.ready=false;pane.term.options.disableStdin=true;
               if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
@@ -246,6 +256,29 @@
     // Catalog updates can arrive while an earlier write is parsing. Keep each
     // frame on the grid confirmed when it arrived, including queued erase/cursor sequences.
     const frame=pane.frames.shift(),replay=frame.op===8||['snapshot','resume'].includes(frame.context?.kind),size=frame.grid||pane.host.controls[pane.raw],buffer=pane.term.buffer.active;
+    if(!replay&&pane.frames.length){
+      // Coalesce consecutive live output frames on the same grid (up to 64 KiB) to avoid
+      // per-frame DOM reflow and xterm write-callback backpressure during high-rate TUI output.
+      const batch=[frame.bytes];let total=frame.bytes.length,endPos=frame.context?.v===2?frame.context.end_position:null;
+      while(pane.frames.length&&total<65536){
+        const next=pane.frames[0];
+        if(next.op!==frame.op||next.op===8||['snapshot','resume'].includes(next.context?.kind))break;
+        if((next.grid?.cols||0)!==(frame.grid?.cols||0)||(next.grid?.rows||0)!==(frame.grid?.rows||0))break;
+        if(frame.context){
+          if(!next.context||next.context.v!==frame.context.v||next.context.kind!==frame.context.kind||next.context.epoch!==frame.context.epoch)break;
+          if(frame.context.v===2&&(next.context.stream_id!==frame.context.stream_id||next.context.end_position-next.bytes.length!==endPos))break;
+        }else if(next.context)break;
+        if(total+next.bytes.length>65536)break;
+        pane.frames.shift();batch.push(next.bytes);total+=next.bytes.length;
+        if(frame.context?.v===2)endPos=next.context.end_position;
+      }
+      if(batch.length>1){
+        const merged=new Uint8Array(total);let offset=0;
+        for(const chunk of batch){merged.set(chunk,offset);offset+=chunk.length;}
+        frame.bytes=merged;
+        if(frame.context?.v===2)frame.context={...frame.context,end_position:endPos};
+      }
+    }
     const readingDistance=!pane.followOutput&&buffer.type==='normal'&&Number.isFinite(buffer.viewportY)?Math.max(0,buffer.baseY-buffer.viewportY):null;
     const tracked=frame.context?C.historyFrameBytes(frame.context,frame.bytes,pane.historyCursor):{bytes:frame.bytes,position:null,reset:replay};
     if(!tracked){
@@ -264,8 +297,9 @@
       if(lease?.owner||lease?.busy===false){pane.redrawAfterReplay=true;pane.wantControl=true;}
     }
     frame.bytes=tracked.bytes;
+    const gridChanged=!!size&&(pane.lastSize!==size.cols+'x'+size.rows||pane.term.cols!==size.cols||pane.term.rows!==size.rows);
     if(tracked.reset||(size&&(pane.term.cols!==size.cols||pane.term.rows!==size.rows)))capturePaneHistory(pane,true);
-    applyGrid(pane,size);
+    if(tracked.reset||gridChanged)applyGrid(pane,size);
     pane.writing=true;
     pane.questions?.beforeOutput({replay});
     if(tracked.reset){
@@ -327,7 +361,7 @@
       if(next)pane.host.agents.set(pane.raw,next);else pane.host.agents.delete(pane.raw);
       session.learnedAgent=next;aggregateCatalog();const info=sessionInfo(pane.sid);if(info)pane.title.textContent=info.win.title+'（'+agentType(info.session,info.win.title)+'）';renderTree();return false;
     });
-    pane.highlighter=C.createHighlighter(term,{enabled:highlightEnabled});
+    pane.highlighter=C.createHighlighter(term,{enabled:highlightEnabled,isVisible:()=>!document.hidden&&visibleIDs().includes(pane.sid),minIntervalMs:120});
     pane.questions=window.TerminalQuestions?.create(pane,{enabled:highlightEnabled,isCurrent:livePane});
     panes.set(sid,pane);setRenderer(pane,false);updateAgentMode(pane);watchAgentContent(pane);
     pane.followOutput=true;pane.followFrame=0;pane.followGeometry=viewportGeometry(pane);pane.userScrollUntil=0;
@@ -387,8 +421,8 @@
     };
     pane.bindInput();
     term.textarea.addEventListener('compositionstart',()=>{pane.composing=true;});term.textarea.addEventListener('compositionend',()=>{pane.composing=false;pane.lastInputAt=performance.now();});
-    el.addEventListener('pointerdown',()=>{if(livePane(pane))activate(sid,false);});
-    screen.addEventListener('pointerdown',event=>{if(event.target===screen&&livePane(pane)){event.preventDefault();activate(sid,false);term.focus();}});
+    el.addEventListener('pointerdown',event=>{if(livePane(pane))activate(sid,false,desktopMode()&&!event.target.closest('.pane-header button,.pane-scroll button'));});
+    screen.addEventListener('pointerdown',event=>{if(event.target===screen&&livePane(pane)){event.preventDefault();activate(sid,false,desktopMode());term.focus();}});
     pane.bindObserver=()=>{
       pane.observer?.disconnect();const context=owner(pane.host);
       pane.observer=new ResizeObserver(()=>{if(validOwner(context)&&livePane(pane)){keepFollowing(pane);scheduleFit(pane);}});pane.observer.observe(screen);
@@ -616,7 +650,7 @@
     if(!layout)layout=sid;
     else if(!visibleIDs().includes(sid)){layout=replaceLeaf(layout,active,sid);}
     active=sid;selectedHost=panes.get(sid).host.id;panes.get(sid).host.selectedGroup=sessionInfo(sid).win.group;updateConnection();renderHosts();
-    if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;}
+    if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;}
     renderTree();renderTabs();renderLayout();subscribe();panes.get(sid).term.focus();
     $('app').classList.remove('mobile-sidebar');
   }
@@ -631,7 +665,16 @@
     if(active&&panes.has(active)){selectedHost=panes.get(active).host.id;updateConnection();renderHosts();}
     if(redraw){renderTree();renderTabs();renderLayout();subscribe();}
   }
-  function activate(sid,focus=true){if(active===sid)return;active=sid;selectedHost=panes.get(sid).host.id;updateConnection();renderHosts();renderTree();renderTabs();if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);updateFooter();if(focus)panes.get(sid)?.term.focus();repaintPane(panes.get(sid));}
+  function activate(sid,focus=true,takeover=false){
+    const pane=panes.get(sid);if(!pane)return;
+    const changed=active!==sid;
+    if(changed){
+      active=sid;selectedHost=pane.host.id;updateConnection();renderHosts();renderTree();renderTabs();
+      if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);
+      updateFooter();if(focus)pane.term.focus();repaintPane(pane);pane.highlighter?.request();
+    }
+    if(takeover&&!pane.host.controls[pane.raw]?.owner){pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;fitPane(pane,true);}
+  }
   function split(direction){
     const candidate=openTabs.find(id=>id!==active&&!visibleIDs().includes(id))||catalog.flatMap(w=>w.sessions||[]).find(s=>s.id!==active&&!visibleIDs().includes(s.id))?.id;
     if(!active||!candidate){notice('先新建另一个终端，再使用分屏。');return;}
@@ -655,7 +698,7 @@
     };
     draw(mobile()||maximized?active:layout,$('stage'));
     scheduleVisibleFit();updateFooter();
-    for(const p of panes.values())if(!p.el.hidden)repaintPane(p);
+    for(const p of panes.values())if(!p.el.hidden){repaintPane(p);p.highlighter?.request();}
   }
   function subscribe(){
     for(const host of hosts.values()){
@@ -672,7 +715,7 @@
   function renderTabs(){
     $('tabs').replaceChildren();
     for(const id of openTabs){const info=sessionInfo(id);if(!info)continue;const context=owner(info.win.host),guard=action=>()=>{if(validOwner(context))action();};const tab=node('div','tab');tab.dataset.current=String(id===active);tab.setAttribute('role','presentation');
-      const pick=button(info.win.title||info.session.shell,'切换到 '+(info.win.title||info.session.shell),guard(()=>openView(id)));pick.setAttribute('role','tab');pick.setAttribute('aria-selected',String(id===active));
+      const pick=button(info.win.title||info.session.shell,'切换到 '+(info.win.title||info.session.shell),guard(()=>openView(id,desktopMode())));pick.setAttribute('role','tab');pick.setAttribute('aria-selected',String(id===active));
       TabThemes.apply(tab,info.win.tab_theme);
       tab.oncontextmenu=event=>tabMenu(event,info.win,context);
       tab.append(pick,button('×','关闭视图（保留后台进程）',guard(()=>removeView(id))));$('tabs').append(tab);
@@ -692,7 +735,7 @@
     for(const [host,items] of groups){
       menu.append(node('div','tab-picker-heading',(host.identity.machine||host.name)+(host.config.code?' · '+host.config.code:'')));
       for(const {id,info} of items){
-        const context=owner(host),row=button('','切换到 '+(info.win.title||info.session.shell),()=>{closeTabPicker();if(validOwner(context)&&sessionInfo(id))openView(id);});
+        const context=owner(host),row=button('','切换到 '+(info.win.title||info.session.shell),()=>{closeTabPicker();if(validOwner(context)&&sessionInfo(id))openView(id,desktopMode());});
         row.className='tab-picker-row';row.setAttribute('role','menuitemradio');row.setAttribute('aria-checked',String(id===active));row.dataset.host=host.id;row.dataset.session=info.session.raw;
         row.append(node('span','session-dot'),node('span','tab-picker-title',info.win.title||info.session.shell),node('span','',id===active?'✓':''));menu.append(row);
       }
@@ -735,7 +778,7 @@
     const appendEntry=(parent,host,win,session)=>{
       count++;const context=owner(host),row=node('div','session-row');row.dataset.current=String(session.id===active);row.dataset.host=host.id;row.dataset.session=session.raw;
       const type=agentType(session,win.title),machine=windowOrder==='hot'?' · '+(host.identity.machine||host.name):'';
-      const open=button('','打开 '+win.title+'（'+type+machine+'）',()=>{if(validOwner(context))openView(session.id);});open.className='session-open';const text=node('span','session-label',win.title),agent=node('span','session-shell','（'+type+machine+'）');agent.title=type;const dot=node('i','session-dot');dot.setAttribute('role','img');open.append(dot,text,agent);
+      const open=button('','打开 '+win.title+'（'+type+machine+'）',()=>{if(validOwner(context))openView(session.id,desktopMode());});open.className='session-open';const text=node('span','session-label',win.title),agent=node('span','session-shell','（'+type+machine+'）');agent.title=type;const dot=node('i','session-dot');dot.setAttribute('role','img');open.append(dot,text,agent);
       row.append(open,button('···','重命名窗口',()=>rename(win.id,context)));TabThemes.apply(row,win.tab_theme);row.oncontextmenu=event=>tabMenu(event,win,context);parent.append(row);
     };
     if(windowOrder==='hot'){
@@ -935,7 +978,7 @@
     $('daemon-monitor-log').textContent='';$('daemon-monitor-status').textContent='';$('daemon-monitor-dialog').showModal();requestDaemonLogs();daemonMonitor.timer=setInterval(requestDaemonLogs,2000);
   }
   function cancelRelayProbe(clear=true){
-    const probe=relayProbe;relayProbe=null;if(probe){clearTimeout(probe.timer);probe.socket.onclose=null;probe.socket.close();}
+    const probe=relayProbe;relayProbe=null;if(probe){clearTimeout(probe.timer);if(probe.socket){probe.socket.onclose=null;probe.socket.close();}}
     $('relay-profile-connect').disabled=true;$('relay-profile-connect').textContent='连接所选房间';$('relay-profile-form').querySelector('button[type=submit]').disabled=false;
     if(clear){$('relay-probe-rooms').replaceChildren();$('relay-probe-status').textContent='';}
   }
@@ -1003,10 +1046,9 @@
       function updateToggle(){toggle.textContent=host.collapsed?'▸':'▾';toggle.setAttribute('aria-expanded',String(!host.collapsed));toggle.title=(host.collapsed?'展开':'收起')+'窗口列表';toggle.setAttribute('aria-label',toggle.title+' '+(host.identity.machine||host.name));}
       updateToggle();row.append(toggle);
       const pick=button('','切换到'+(host.id==='local'?host.name:' '+host.name),()=>switchHost(host.id));pick.className='workspace-host-pick';pick.setAttribute('aria-current',String(host.id===selectedHost));
-      const rooms=host.config.code?[host.config.code]:host.id==='local'?[...new Set(homeRelays.map(relay=>relay.code).filter(code=>typeof code==='string'&&code))]:[];
-      pick.append(node('span','workspace-host-name',host.identity.machine||host.name),node('small','muted',rooms.length?'房间号：'+rooms.join('、'):'未配置房间号'));
-      pick.append(node('span','workspace-host-status',(host.connected?'已连接':host.phase)+' · '+(host.meter.rtt===null?'—':Math.round(host.meter.rtt)+' ms')),
-        node('small','host-rates','↑ '+C.formatRate(host.rates.tx)+' ↓ '+C.formatRate(host.rates.rx)));row.append(pick);
+      const terminals=host.catalog.reduce((count,win)=>count+(win.sessions||[]).length,0);
+      pick.append(node('span','workspace-host-name',(host.identity.machine||host.name)+'（'+terminals+' 个终端）'));
+      pick.append(node('small','host-rates workspace-host-status',(host.connected?'已连接':host.phase)+' · '+(host.meter.rtt===null?'—':Math.round(host.meter.rtt)+' ms')+' · ↑ '+C.formatRate(host.rates.tx)+' ↓ '+C.formatRate(host.rates.rx)));row.append(pick);
       const actions=button('···','房间菜单 '+(host.identity.machine||host.name),event=>showRoomMenu(event,host));actions.className='workspace-host-edit';row.append(actions);return row;
   }
   function renderHosts(){
@@ -1129,6 +1171,7 @@
         if(!live()||typeof event.data!=='string'||event.data.length>1048576)return;
         try{
           const data=JSON.parse(event.data);if(data.op!=='directory'||!Array.isArray(data.hosts)||data.hosts.length>64)return;
+          if(Number.isSafeInteger(data.revision)&&data.revision>=0)probe.snapshot=event.data;
           clearTimeout(probe.timer);$('relay-profile-form').querySelector('button[type=submit]').disabled=false;
           const seen=new Set();probe.rooms=data.hosts.filter(room=>room&&room.online===true&&typeof room.code==='string'&&room.code.length>0&&room.code.length<=128&&!/[\x00-\x1f\x7f]/.test(room.code)&&(!code||room.code===code)&&(data.capabilities?.token_discovery===true?room.token_index===0:!!code&&room.code===code)).filter(room=>{if(seen.has(room.code))return false;seen.add(room.code);return true;}).map(room=>({code:room.code,machine:String(room.machine||'').slice(0,40)}));
           renderRelayProbe(probe);
@@ -1155,7 +1198,7 @@
       const binding=profileBinding(profile),key='sma.workspace.profile-token.'+profile.id;save(sessionStorage,key,token);save(sessionStorage,key+'.target',binding);
       save(localStorage,key,$('relay-profile-remember').checked?token:'');save(localStorage,key+'.target',$('relay-profile-remember').checked?binding:'');
       save(localStorage,'sma.workspace.profile-remember',$('relay-profile-remember').checked?'on':'off');
-      save(localStorage,'sma.workspace.relay-profiles',JSON.stringify(relayProfiles));cancelRelayProbe();prefilledTokenTarget=target;defaultTokenEdited=true;$('relay-profile-error').textContent='';refreshDirectories();renderRelayProfiles();
+      save(localStorage,'sma.workspace.relay-profiles',JSON.stringify(relayProfiles));prefilledTokenTarget=target;defaultTokenEdited=true;$('relay-profile-error').textContent='';refreshDirectories(probe);cancelRelayProbe();renderRelayProfiles();
     }catch(error){$('relay-profile-error').textContent=error.message;}
   };
   $('relay-profile-token').addEventListener('input',()=>{prefilledTokenTarget='';defaultTokenEdited=true;});
@@ -1383,7 +1426,7 @@
     const count=directories.size+relayAccounts.size;
     status(count?'已请求刷新 '+count+' 个中继的授权房间及窗口列表。':'尚未配置可用中继，请先连接工作区。');
   }
-  function refreshDirectories(){
+  function refreshDirectories(probe=null){
     const wanted=new Map();
     // Invalid saved scope bindings must not reopen a broader implicit home scope.
     const explicitScope=(url,token)=>relayProfiles.some(profile=>profile.endpoint===url&&(profileToken(profile)===token||[sessionStorage,localStorage].some(storage=>read(storage,'sma.workspace.profile-token.'+profile.id)===token)));
@@ -1405,22 +1448,26 @@
     for(const [url,rooms] of wanted){
       let directory=directories.get(url);
       if(!directory){directory={url,rooms:[],generation:0,ws:null,retry:0,retryTimer:0,signature:'',hosts:[],phase:'connecting',revision:0};directories.set(url,directory);}
-      const signature=JSON.stringify(rooms);if(directory.signature===signature)continue;
       const oldTokens=directory.tokens||[],tokens=[...new Set(rooms.map(room=>room.token))].slice(0,32);
+      const watchRooms=rooms.filter((room,index)=>room.code&&rooms.findIndex(item=>item.code===room.code)===index).map(({code,token})=>({code,token}));
+      const reuse=probe?.target===url&&probe.snapshot&&probe.socket?.readyState===WebSocket.OPEN&&
+        tokens.length===1&&tokens[0]===probe.token&&
+        (probe.code?watchRooms.length===1&&watchRooms[0].code===probe.code&&watchRooms[0].token===probe.token:watchRooms.length===0);
+      const signature=JSON.stringify(rooms);if(directory.signature===signature&&!reuse)continue;
       const retained=(directory.hosts||[]).filter(host=>Number.isInteger(host.token_index)&&tokens.includes(oldTokens[host.token_index])&&rooms.some(scope=>scope.token===oldTokens[host.token_index]&&roomAllowed(scope,host.code))).map(host=>({...host,token_index:tokens.indexOf(oldTokens[host.token_index])}));
       directory.availableHosts=(directory.availableHosts||directory.hosts||[]).filter(host=>tokens.includes(oldTokens[host.token_index])&&rooms.some(scope=>scope.token===oldTokens[host.token_index]&&(!scope.onlyRoom||scope.code===host.code))).map(host=>({...host,token_index:tokens.indexOf(oldTokens[host.token_index])}));
-      directory.rooms=rooms.filter((room,index)=>room.code&&rooms.findIndex(item=>item.code===room.code)===index).map(({code,token})=>({code,token}));directory.scopes=rooms;directory.tokens=tokens;directory.signature=signature;directory.hosts=retained;directory.selfRooms??=new Set();directory.revision=0;
+      directory.rooms=watchRooms;directory.scopes=rooms;directory.tokens=tokens;directory.signature=signature;directory.hosts=retained;directory.selfRooms??=new Set();directory.revision=0;
       syncDiscoveredHosts(directory,retained);
-      // Close before replacing credentials, so stale authorized metadata cannot be displayed.
-      connectDirectory(directory);
+      // A successful probe already watches this exact authority and request.
+      connectDirectory(directory,reuse?probe:null);
     }
     renderDiscovery();
   }
-  function connectDirectory(directory){
+  function connectDirectory(directory,probe=null){
     stopDirectory(directory);const generation=directory.generation;directory.phase='connecting';
     const live=()=>directories.get(directory.url)===directory&&directory.generation===generation;
-    const socket=new WebSocket(directory.url);directory.ws=socket;
-    socket.onopen=()=>{if(live())socket.send(JSON.stringify({op:'watch',rooms:directory.rooms,tokens:directory.tokens}));};
+    const socket=probe?probe.socket:new WebSocket(directory.url);directory.ws=socket;
+    socket.onopen=probe?null:()=>{if(live())socket.send(JSON.stringify({op:'watch',rooms:directory.rooms,tokens:directory.tokens}));};
     socket.onmessage=event=>{
       if(!live()||typeof event.data!=='string'||event.data.length>1048576)return;
       try{
@@ -1441,6 +1488,10 @@
       if(!live())return;directory.hosts=[];directory.availableHosts=[];directory.phase=[4000,4001,4003].includes(event.code)?'unsupported':'offline';syncDiscoveredHosts(directory,[]);renderDiscovery();
       if(directory.phase!=='unsupported')directory.retryTimer=setTimeout(()=>{if(live())connectDirectory(directory);},C.retryDelay(directory.retry++));
     };
+    if(probe){
+      probe.socket=null;
+      socket.onmessage({data:probe.snapshot});
+    }
   }
   function homeRelayAccess(){
     const local=hosts.get('local');if(!local||local.config.code||local.config.authMode==='account')return false;
@@ -1519,9 +1570,10 @@
     socket.onmessage=event=>{try{const data=JSON.parse(event.data),host=data.op==='directory'&&data.hosts?.find(host=>host.code===code&&host.online);finish(host?'已验证在线电脑：'+[String(host.machine||'').slice(0,40),String(host.project||'').slice(0,40)].filter(Boolean).join(' / '):'无法验证此电脑的在线身份。');}catch{finish('中继不支持已知电脑目录。');}};
     socket.onerror=()=>finish('无法连接电脑目录。');socket.onclose=()=>finish('无法验证此电脑的在线身份。');
   };
-  const meterTimer=setInterval(()=>{for(const host of hosts.values())host.rates=host.meter.sample(performance.now());updateConnection();renderHosts();},1000);
-  const activityTimer=setInterval(updateSessionDots,300);
+  const meterTimer=setInterval(()=>{const now=performance.now();for(const host of hosts.values())host.rates=host.meter.sample(now);if(!document.hidden){updateConnection();renderHosts();}},1000);
+  const activityTimer=setInterval(()=>{if(!document.hidden)updateSessionDots();},300);
   const repaintTimer=setInterval(()=>{if(!document.hidden)repaintPane(panes.get(active));},15000);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)return;updateConnection();renderHosts();updateSessionDots();for(const p of panes.values())if(!p.el.hidden){repaintPane(p);p.highlighter?.request();}});
   addEventListener('beforeunload',()=>{closeDaemonMonitor();cancelRelayProbe();clearInterval(meterTimer);clearInterval(activityTimer);clearInterval(repaintTimer);for(const host of hosts.values())stopHost(host);for(const directory of directories.values())stopDirectory(directory);cancelAccountLogin();for(const account of relayAccounts.values()){stopAccountDirectory(account);clearTimeout(account.expiryTimer);}});
   // Launch secrets are consumed once. Fragments never reach HTTP access logs.
   if(params.has('token')||launch.has('token')){
