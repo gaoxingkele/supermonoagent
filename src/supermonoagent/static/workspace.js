@@ -1448,10 +1448,18 @@
               metrics.outputFrames++;
             }else{
               pane.hiddenBufferedBytes=0;
+              if(op===8&&pane.frames.length){
+                let droppedReplays=0;
+                for(const queued of pane.frames)if(queued.op===8||['snapshot','resume'].includes(queued.context?.kind))droppedReplays++;
+                pane.frames.length=0;
+                if(droppedReplays)pane.replayPending=Math.max(0,pane.replayPending-droppedReplays);
+                pane.chunkedReplay=false;
+              }
               pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
               if(replay){
                 pane.replayPending++;
-                if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
+                if(op===8)pane.chunkedReplay=false;
+                else if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
                   pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
                 pane.ready=false;pane.term.options.disableStdin=true;
                 if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
@@ -1568,6 +1576,27 @@
     // Catalog updates can arrive while an earlier write is parsing. Keep each
     // frame on the grid confirmed when it arrived, including queued erase/cursor sequences.
     const frame=pane.frames.shift(),replay=frame.op===8||['snapshot','resume'].includes(frame.context?.kind),size=frame.grid||pane.host.controls[pane.raw],buffer=pane.term.buffer.active;
+    if(!replay&&pane.frames.length){
+      const batch=[frame.bytes];let total=frame.bytes.length,endPos=frame.context?.v===2?frame.context.end_position:null;
+      while(pane.frames.length&&total<65536){
+        const next=pane.frames[0];
+        if(next.op!==frame.op||next.op===8||['snapshot','resume'].includes(next.context?.kind))break;
+        if((next.grid?.cols||0)!==(frame.grid?.cols||0)||(next.grid?.rows||0)!==(frame.grid?.rows||0))break;
+        if(frame.context){
+          if(!next.context||next.context.v!==frame.context.v||next.context.kind!==frame.context.kind||next.context.epoch!==frame.context.epoch)break;
+          if(frame.context.v===2&&(next.context.stream_id!==frame.context.stream_id||next.context.end_position-next.bytes.length!==endPos))break;
+        }else if(next.context)break;
+        if(total+next.bytes.length>65536)break;
+        pane.frames.shift();batch.push(next.bytes);total+=next.bytes.length;
+        if(frame.context?.v===2)endPos=next.context.end_position;
+      }
+      if(batch.length>1){
+        const merged=new Uint8Array(total);let offset=0;
+        for(const chunk of batch){merged.set(chunk,offset);offset+=chunk.length;}
+        frame.bytes=merged;
+        if(frame.context?.v===2)frame.context={...frame.context,end_position:endPos};
+      }
+    }
     const readingDistance=!pane.followOutput&&buffer.type==='normal'&&Number.isFinite(buffer.viewportY)?Math.max(0,buffer.baseY-buffer.viewportY):null;
     const tracked=frame.context?C.historyFrameBytes(frame.context,frame.bytes,pane.historyCursor):{bytes:frame.bytes,position:null,reset:replay};
     if(!tracked){
@@ -1586,8 +1615,9 @@
       if(lease?.owner||lease?.busy===false){pane.redrawAfterReplay=true;pane.wantControl=true;}
     }
     frame.bytes=tracked.bytes;
+    const gridChanged=!!size&&(pane.lastSize!==size.cols+'x'+size.rows||pane.term.cols!==size.cols||pane.term.rows!==size.rows);
     if(tracked.reset||(size&&(pane.term.cols!==size.cols||pane.term.rows!==size.rows)))capturePaneHistory(pane,true);
-    applyGrid(pane,size);
+    if(tracked.reset||gridChanged)applyGrid(pane,size);
     pane.writing=true;
     pane.questions?.beforeOutput({replay});
     if(tracked.reset){
@@ -1662,7 +1692,7 @@
       session.learnedAgent=next;aggregateCatalog();const info=sessionInfo(pane.sid);if(info)pane.title.textContent=info.win.title+'（'+agentType(info.session,info.win.title)+'）';renderTree();return false;
     });
     pane.localDraftRaw=data.session.interaction_mode!=='managed';
-    pane.highlighter=C.createHighlighter(term,{enabled:highlightEnabled,presentationStyle:'codex'});
+    pane.highlighter=C.createHighlighter(term,{enabled:highlightEnabled,presentationStyle:'codex',isVisible:()=>isPaneRendered(pane),minIntervalMs:120});
     pane.questions=window.TerminalQuestions?.create(pane,{enabled:highlightEnabled,isCurrent:livePane});
     panes.set(sid,pane);setRenderer(pane,false);updateAgentMode(pane);watchAgentContent(pane);
     pane.journalLayer=node('div','pane-journal-layer');pane.journalLayer.hidden=true;screen.append(pane.journalLayer);
@@ -2234,7 +2264,7 @@
     if(changed){
       workspaceSelection++;active=sid;selectedHost=pane.host.id;updateConnection();renderHosts();renderTree();renderTabs();
       if(mobile()||maximized)renderLayout();else for(const p of panes.values())p.el.classList.toggle('active',p.sid===active);
-      updateFooter();focusPaneInput(pane,focus);repaintPane(pane);calibrateManagedJournal(pane);
+      updateFooter();focusPaneInput(pane,focus);repaintPane(pane);pane.highlighter?.request();calibrateManagedJournal(pane);
     }
     if(takeover&&!pane.host.controls[pane.raw]?.owner){pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;fitPane(pane,true);}
   }
@@ -2272,7 +2302,7 @@
       // xterm still holds the user's scrollback row. Sync before accepting input.
       p.term._core?.viewport?.syncScrollArea(true);
       wakeRenderedPane(p);
-      repaintPane(p);
+      repaintPane(p);p.highlighter?.request();
     }
   }
   function isInternalPilotHost(host){
@@ -3428,7 +3458,7 @@
   document.addEventListener('visibilitychange',()=>{
     document.documentElement.toggleAttribute('data-page-hidden',document.hidden);
     if(!document.hidden){
-      for(const p of panes.values())if(!p.el.hidden){wakeRenderedPane(p);repaintPane(p);}
+      for(const p of panes.values())if(!p.el.hidden){wakeRenderedPane(p);repaintPane(p);p.highlighter?.request();}
       updateSessionDots();updateConnection();renderHosts();
       if(cockpitLiveMonitoring)scheduleAllPendingLiveMonitors();
     }

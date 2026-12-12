@@ -331,9 +331,10 @@
     }
     return spans;
   }
-  function createHighlighter(term,{enabled=true,profile=commonAgentProfile,presentationStyle='native',schedule=root.requestAnimationFrame||((fn)=>setTimeout(fn,0)),cancel=root.cancelAnimationFrame||clearTimeout}={}){
+  function createHighlighter(term,{enabled=true,profile=commonAgentProfile,presentationStyle='native',schedule=root.requestAnimationFrame||((fn)=>setTimeout(fn,0)),cancel=root.cancelAnimationFrame||clearTimeout,isVisible=()=>true,minIntervalMs=0}={}){
     profile=validateAgentProfile(profile);
-    let entries=[],buffer=null,frame=null,dead=false,cachedCols=0;
+    let entries=[],buffer=null,frame=null,timer=null,lastRun=-Infinity,dead=false,cachedCols=0;
+    const nowMs=()=>typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():Date.now();
     const rowCache=new Map();
     const remove=entry=>{for(const decoration of entry.decorations)decoration.dispose();entry.marker.dispose();};
     function clear(){for(const entry of entries)remove(entry);entries=[];rowCache.clear();}
@@ -360,6 +361,8 @@
     }
     function refresh(){
       frame=null;if(dead)return;
+      if(!isVisible())return;
+      lastRun=nowMs();
       const active=term.buffer.active;if(buffer!==active){clear();buffer=active;}
       if(cachedCols!==term.cols){rowCache.clear();cachedCols=term.cols;}
       if(!enabled){clear();term.refresh(0,term.rows-1);return;}
@@ -419,10 +422,16 @@
       for(const entry of previous.values()){remove(entry);changed=true;}
       if(changed)term.refresh(0,term.rows-1);
     }
-    function request(){if(!dead&&frame===null)frame=schedule(refresh);}
+    function request(){
+      if(dead||frame!==null||timer!==null)return;
+      if(!isVisible())return;
+      const wait=minIntervalMs>0?minIntervalMs-(nowMs()-lastRun):0;
+      if(wait>0){timer=setTimeout(()=>{timer=null;request();},wait);return;}
+      frame=schedule(refresh);
+    }
     const listeners=[term.onWriteParsed(request),term.onScroll(request),term.onResize(request),term.buffer.onBufferChange(()=>{clear();buffer=null;request();})];
     request();
-    return {setEnabled(value){enabled=!!value;request();},setPresentation(value){if(dead)return;presentationStyle=value==='codex'?'codex':'native';clear();buffer=null;request();},setProfile(value){if(dead)return;profile=validateAgentProfile(value);clear();buffer=null;term.refresh(0,term.rows-1);request();},dispose(){if(dead)return;dead=true;if(frame!==null)cancel(frame);for(const listener of listeners)listener.dispose();clear();}};
+    return {request,setEnabled(value){enabled=!!value;request();},setPresentation(value){if(dead)return;presentationStyle=value==='codex'?'codex':'native';clear();buffer=null;request();},setProfile(value){if(dead)return;profile=validateAgentProfile(value);clear();buffer=null;term.refresh(0,term.rows-1);request();},dispose(){if(dead)return;dead=true;if(frame!==null)cancel(frame);if(timer!==null)clearTimeout(timer);for(const listener of listeners)listener.dispose();clear();}};
   }
 
   function pack(op, payload = new Uint8Array()) {

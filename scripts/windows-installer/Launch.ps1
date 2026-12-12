@@ -161,7 +161,7 @@ function Get-SmaLaunchPlan([string]$Root) {
     $arguments = @('workspace')
     if (!$desktop) { $arguments = @('browser', '--workspace') }
     $arguments += @('--relay', $configuration.relay, '--token-file', $tokenFile, '--state-dir', $state)
-    if ($profile) { $arguments += @('--cockpit-profile', $profile, '--renderer', 'dom') }
+    if ($profile) { $arguments += @('--cockpit-profile', $profile) }
     $directStun = $null
     if (Get-SmaDirectEnabled $rootPath $plan.Executable $configuration) {
         $stun = $configuration.PSObject.Properties['direct_stun_servers']
