@@ -64,7 +64,8 @@ def launch_cli(path):
     environment = {name: value for name, value in os.environ.items()
                    if not name.upper().startswith('SUPERMONO_COORDINATOR_')
                    and name.upper() not in {'GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'KIMI_API_KEY',
-                                            'DOUBAO_API_KEY', 'GLM_API_KEY'}}
+                                            'DOUBAO_API_KEY', 'GLM_API_KEY', 'QWEN_API_KEY',
+                                            'MINIMAX_API_KEY'}}
     try:
         subprocess.Popen([str(path)], cwd=Path.home(), env=environment,
                          creationflags=subprocess.CREATE_NEW_CONSOLE)

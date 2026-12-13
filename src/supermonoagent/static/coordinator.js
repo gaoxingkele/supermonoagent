@@ -13,7 +13,7 @@
     error:'出现错误',ambiguous:'状态待核实',cancelled:'已取消',cancelling:'正在取消',unknown:'未知',
   };
   const providers={deepseek_api:'DeepSeek API',kimi_api:'Kimi API',doubao_api:'豆包 API',
-    glm_api:'智谱 GLM API',gemini_api:'Gemini API'};
+    glm_api:'智谱 GLM API',qwen_api:'千问 Qwen API',minimax_api:'MiniMax API',gemini_api:'Gemini API'};
   const errors={
     busy:'后台任务繁忙，请稍后刷新。',timeout:'请求超时，请刷新确认状态。',
     disconnected:'连接已切换，请重新打开查看。',context_changed:'证据已变化，请重新预览。',

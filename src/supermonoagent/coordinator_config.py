@@ -7,7 +7,7 @@ from .assistant_provider import AnalysisError
 
 FILE_LIMIT = 16 * 1024
 _ASSIGNMENT = re.compile(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*')
-_PROVIDERS = ('deepseek', 'kimi', 'doubao', 'glm', 'gemini')
+_PROVIDERS = ('deepseek', 'kimi', 'doubao', 'glm', 'qwen', 'minimax', 'gemini')
 _FIELDS = {alias: identity for vendor in _PROVIDERS for alias, identity in (
     (vendor, (vendor, 'key')), (f'{vendor}_api_key', (vendor, 'key')),
     (f'{vendor}_model', (vendor, 'model')),

@@ -26,7 +26,7 @@
   const recordingStates={unbound:'尚未绑定记录',bound:'已核实绑定',managed:'已核实托管',
     unverified:'记录待核实',unavailable:'记录不可用',capture_gap:'记录有缺口'};
   const providerNames={deepseek_api:'DeepSeek',kimi_api:'Kimi',doubao_api:'豆包',glm_api:'智谱 GLM',
-    gemini_api:'Gemini',agy_cli:'Antigravity'};
+    qwen_api:'千问 Qwen',minimax_api:'MiniMax',gemini_api:'Gemini',agy_cli:'Antigravity'};
   const messageLimit=512;
   const pendingQuestionKey='sma.workspace.cockpit.pending-question';
   const automaticUnconfirmed='自动建议设置尚未确认，正在刷新。';

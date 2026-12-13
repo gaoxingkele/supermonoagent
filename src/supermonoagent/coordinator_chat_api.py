@@ -17,16 +17,22 @@ _API_URLS = {
     'kimi_api': 'https://api.moonshot.cn/v1/chat/completions',
     'glm_api': 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
     'doubao_api': 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
+    'qwen_api': 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions',
+    'minimax_api': 'https://api.minimaxi.com/v1/chat/completions',
 }
 DEFAULT_MODELS = {
     'kimi_api': 'kimi-k2.6',
     'glm_api': 'glm-5.3',
     'doubao_api': 'doubao-seed-2-1-pro-260915',
+    'qwen_api': 'qwen4-max',
+    'minimax_api': 'MiniMax-M4',
 }
 ALLOWED_MODELS = {
     'kimi_api': frozenset({'kimi-k2.6', 'kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'}),
     'glm_api': frozenset({'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3', 'glm-5.4'}),
     'doubao_api': frozenset({'doubao-seed-2-1-pro-260915'}),
+    'qwen_api': frozenset({'qwen4-max'}),
+    'minimax_api': frozenset({'MiniMax-M4'}),
 }
 # Standard GLM bearer keys can contain a dot separating the key ID and secret.
 _BEARER_KEY = re.compile(r'[A-Za-z0-9_.-]{1,8192}')
@@ -95,6 +101,8 @@ class CoordinatorChatApiProvider:
                    'response_format': {'type': 'json_object'}}
         if self._provider == 'glm_api':
             payload.update(max_tokens=MAX_OUTPUT_TOKENS, reasoning_effort='low')
+        elif self._provider in ('qwen_api', 'minimax_api'):
+            payload['max_tokens'] = MAX_OUTPUT_TOKENS
         else:
             payload['max_completion_tokens'] = MAX_OUTPUT_TOKENS
             if self._provider == 'doubao_api' or self._model == 'kimi-k2.6':
@@ -106,7 +114,7 @@ class CoordinatorChatApiProvider:
             raise AnalysisError('request_too_large')
         outbound = Request(_API_URLS[self._provider], data=raw, method='POST', headers={
             'Authorization': f'Bearer {key}', 'Content-Type': 'application/json',
-            'Accept': 'application/json',
+            'Accept': 'application/json', 'User-Agent': 'SuperMonoAgent/0.3',
         })
         cancelled = RequestCancellation(cancel, self._closed)
         result = _parse_reply(read_response(outbound, self._timeout, cancelled), key)
