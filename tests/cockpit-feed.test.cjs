@@ -949,39 +949,46 @@ test('live windows mode lists working left-sidebar windows chronologically with 
   assert.equal(dock.button('实时窗口').attributes['aria-pressed'],'true');
   const liveSection=dock.all('section').find(s=>s.attributes['aria-label']==='实时窗口状态');
   assert.equal(liveSection.hidden,false);
-  const cards=liveSection.all('article');
-  assert.equal(cards.length,2);
-  // Preserves exact left-sidebar order regardless of timestamp: ewan:s1 first, local:s2 second!
-  assert.match(cards[0].text,/Ewan \(804e8e\) · 窗口 1/u);
-  assert.equal(cards[0].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'claude');
-  assert.match(cards[0].text,/已完成等待指令/u);
-  assert.match(cards[0].text,/已完成鉴权缺陷修复并通过全部测试/u);
-  assert.equal('data-live-streaming' in cards[0].attributes,false);
-  assert.match(cards[1].text,/redmi-16-2026 \(本机\) · 项目申报/u);
-  assert.equal(cards[1].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'gemini');
-  assert.match(cards[1].text,/初稿已完成/u);
-  assert.match(cards[1].text,/已完成项目申报书预算章节初稿编写/u);
-  assert.equal('data-live-streaming' in cards[1].attributes,false);
+  const tab=prefix=>liveSection.all('button').find(b=>b.attributes.role==='tab'&&b.textContent.startsWith(prefix));
+  // Per-computer tabs: with no active window the local computer comes first and is selected
+  assert.deepEqual(liveSection.all('button').filter(b=>b.attributes.role==='tab').map(b=>b.textContent),
+    ['redmi-16-2026 (本机) (1)','Ewan (1)']);
+  let cards=liveSection.all('article');
+  assert.equal(cards.length,1);
+  const localCard=cards[0];
+  assert.match(localCard.text,/redmi-16-2026 \(本机\) · 项目申报/u);
+  assert.equal(localCard.all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'gemini');
+  assert.match(localCard.text,/初稿已完成/u);
+  assert.match(localCard.text,/已完成项目申报书预算章节初稿编写/u);
+  assert.equal('data-live-streaming' in localCard.attributes,false);
+  tab('Ewan').dispatch('click');
+  cards=liveSection.all('article');
+  assert.equal(cards.length,1);
+  const ewanCard=cards[0];
+  assert.match(ewanCard.text,/Ewan \(804e8e\) · 窗口 1/u);
+  assert.equal(ewanCard.all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'claude');
+  assert.match(ewanCard.text,/已完成等待指令/u);
+  assert.match(ewanCard.text,/已完成鉴权缺陷修复并通过全部测试/u);
+  assert.equal('data-live-streaming' in ewanCard.attributes,false);
   // Ensure history_question was never sent (assistant history remains clean)
   assert.equal(askRequests.some(r=>'history_question' in r),false);
-  // Clicking the first card opens live window ewan:s1 directly
-  cards[0].all('button').find(b=>b.className==='cockpit-feed-message').dispatch('click');
+  // Clicking the card opens live window ewan:s1 directly
+  ewanCard.all('button').find(b=>b.className==='cockpit-feed-message').dispatch('click');
   assert.deepEqual(liveOpened,['ewan:s1']);
-  // Activity lights up the corresponding card with breathing-light attribute without reordering!
+  // Activity lights up the corresponding card with breathing-light attribute
   liveRows=[
     {...liveRows[0],streaming:false,timestamp:1764700000000},
     {...liveRows[1],streaming:true,timestamp:1764700999000},
   ];
   liveChangeCb();
   await drainShortTimers();
-  const updatedCards=liveSection.all('article');
-  assert.match(updatedCards[0].text,/Ewan \(804e8e\) · 窗口 1/u);
-  assert.match(updatedCards[1].text,/redmi-16-2026 \(本机\) · 项目申报/u);
-  assert.equal('data-live-streaming' in updatedCards[0].attributes,false);
-  assert.equal('data-live-streaming' in updatedCards[1].attributes,true);
+  assert.equal('data-live-streaming' in ewanCard.attributes,false);
+  tab('redmi').dispatch('click');
+  assert.strictEqual(liveSection.all('article')[0],localCard);
+  assert.equal('data-live-streaming' in localCard.attributes,true);
 });
 
-test('live windows preserve open details, filter by status, track unread, and retry failed cards smoothly',async()=>{
+test('live windows group conversations into per-computer tabs, preserve open details, track unread, and retry failed cards smoothly',async()=>{
   const liveOpened=[];
   let liveChangeCb=null, failEwan=true;
   let liveRows=[
@@ -1038,53 +1045,61 @@ test('live windows preserve open details, filter by status, track unread, and re
   await drainShortTimers();
   const [dock]=main.all('aside');
   const liveSection=dock.all('section').find(s=>s.attributes['aria-label']==='实时窗口状态');
-  const cards=liveSection.all('article');
-  assert.equal(cards.length,2);
+  const tabs=()=>liveSection.all('button').filter(b=>b.attributes.role==='tab');
+  const tab=prefix=>tabs().find(b=>b.textContent.startsWith(prefix));
+  // One tab per computer; old status filters are gone; active window's computer is selected first
+  assert.deepEqual(tabs().map(b=>b.textContent),['redmi-16-2026 (本机) (1)','Ewan (1)']);
+  assert.equal(liveSection.all('button').some(b=>/^(全部|需关注|运行中|未读)/u.test(b.textContent)),false);
+  assert.equal(tab('redmi').attributes['aria-selected'],'true');
+  let cards=liveSection.all('article');
+  assert.equal(cards.length,1);
+  const localCard=cards[0];
   // Distinct local workspace name & active highlight on codex:s1 (title shows machine + window only, tool is icon)
-  assert.match(cards[0].text,/Local Codex \(本机\) · 窗口 1/u);
-  assert.equal(cards[0].all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'codex');
-  assert.equal('data-live-active' in cards[0].attributes,true);
-  assert.equal('data-live-active' in cards[1].attributes,false);
+  assert.match(localCard.text,/Local Codex \(本机\) · 窗口 1/u);
+  assert.equal(localCard.all('span').find(s=>s.className==='cockpit-feed-avatar').attributes['data-tool'],'codex');
+  assert.equal('data-live-active' in localCard.attributes,true);
 
-  // Open <details> on card 0 and verify DOM node & open state are preserved across live updates
-  const rawDetails=cards[0].all('details')[0];
+  // Open <details> on the local card and verify DOM node & open state survive tab switches
+  const rawDetails=localCard.all('details')[0];
   rawDetails.open=true;
   rawDetails.dispatch('toggle');
 
-  // Card 1 failed summarization -> shows 重试总结; retry succeeds without wiping card 0
-  const retryBtn=cards[1].all('button').find(b=>b.className==='cockpit-live-retry');
+  // Switch to Ewan: its failed card shows 重试总结; retry succeeds
+  tab('Ewan').dispatch('click');
+  assert.equal(tab('Ewan').attributes['aria-selected'],'true');
+  cards=liveSection.all('article');
+  assert.equal(cards.length,1);
+  const ewanCard=cards[0];
+  assert.match(ewanCard.text,/Ewan \(804e8e\) · Agent演化/u);
+  assert.equal('data-alert' in tab('Ewan').attributes,true);
+  const retryBtn=ewanCard.all('button').find(b=>b.className==='cockpit-live-retry');
   assert.equal(retryBtn.textContent,'重试总结');
   failEwan=false;
   retryBtn.dispatch('click');
   await drainShortTimers();
-  assert.strictEqual(liveSection.all('article')[0],cards[0]);
+  assert.match(ewanCard.text,/运行出现报错/u);
+  assert.match(ewanCard.text,/脚本在第二步抛出异常/u);
+
+  // Back to the local computer keeps the same card node and open details
+  tab('redmi').dispatch('click');
+  assert.strictEqual(liveSection.all('article')[0],localCard);
   assert.equal(rawDetails.open,true);
-  assert.match(cards[1].text,/运行出现报错/u);
-  assert.match(cards[1].text,/脚本在第二步抛出异常/u);
 
-  // Filter to 需关注 -> only ewan:s2 appears
-  const attentionBtn=liveSection.all('button').find(b=>b.textContent.startsWith('需关注'));
-  assert.equal(attentionBtn.textContent,'需关注 (1)');
-  assert.equal('data-alert' in attentionBtn.attributes,true);
-  attentionBtn.dispatch('click');
-  assert.equal(liveSection.all('article').length,1);
-  assert.strictEqual(liveSection.all('article')[0],cards[1]);
-
-  // Background output on ewan:s2 marks it unread, and clicking opens + marks read
-  liveSection.all('button').find(b=>b.textContent.startsWith('全部')).dispatch('click');
+  // Background output on ewan:s2 marks its tab unread; opening the card marks it read
   liveRows[1]={...liveRows[1],screenText:'Traceback: ERROR in step 3',timestamp:1764700300000};
   liveChangeCb();
   await drainShortTimers();
-  const unreadBtn=liveSection.all('button').find(b=>b.textContent.startsWith('未读'));
-  assert.equal(unreadBtn.hidden,false);
-  assert.equal(unreadBtn.textContent,'未读 (1)');
-  cards[1].all('button').find(b=>b.className==='cockpit-feed-message').dispatch('click');
+  assert.equal(tab('Ewan').textContent,'Ewan (1) •');
+  assert.match(tab('Ewan').title,/1 个未读/u);
+  tab('Ewan').dispatch('click');
+  ewanCard.all('button').find(b=>b.className==='cockpit-feed-message').dispatch('click');
   assert.deepEqual(liveOpened,['ewan:s2']);
-  assert.equal(liveSection.all('button').find(b=>b.textContent.startsWith('未读')).hidden,true);
+  assert.equal(tab('Ewan').textContent,'Ewan (1)');
 
   // Non-destructive 重新总结 keeps previous Chinese summary visible while refreshing
+  tab('redmi').dispatch('click');
   liveSection.button('重新总结').dispatch('click');
-  assert.match(cards[0].text,/已完成本机 Codex 任务/u);
+  assert.match(localCard.text,/已完成本机 Codex 任务/u);
   await drainShortTimers();
 });
 

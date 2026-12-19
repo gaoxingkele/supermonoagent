@@ -113,8 +113,8 @@
 .cockpit-live-section{flex:1;display:flex;flex-direction:column;min-height:0;background:var(--chat-background)}
 .cockpit-live-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;border-bottom:1px solid var(--chat-border);background:var(--chat-toolbar);font-size:11px;color:var(--chat-muted)}
 .cockpit-live-bar button{border:1px solid var(--chat-border);border-radius:6px;min-height:24px;font-size:11px;padding:2px 8px;flex:none}
-.cockpit-live-filters{display:flex;flex-wrap:wrap;gap:5px;padding:5px 12px;border-bottom:1px solid var(--chat-border);background:var(--chat-panel)}
-.cockpit-live-filters button{font-size:11px;padding:2px 8px;min-height:22px;border-radius:11px;border:1px solid var(--chat-border);background:transparent;color:var(--chat-muted)}
+.cockpit-live-filters{display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;gap:5px;padding:5px 12px;border-bottom:1px solid var(--chat-border);background:var(--chat-panel)}
+.cockpit-live-filters button{flex:none;white-space:nowrap;max-width:180px;overflow:hidden;text-overflow:ellipsis;font-size:11px;padding:2px 8px;min-height:22px;border-radius:11px;border:1px solid var(--chat-border);background:transparent;color:var(--chat-muted)}
 .cockpit-live-filters button[aria-pressed=true]{background:#2d3b52;border-color:#56729d;color:#e6f0ff}
 .cockpit-live-filters button[data-alert]{border-color:#733b44;color:#f7b5be}
 .cockpit-live-filters button[data-alert][aria-pressed=true]{background:#4a262c;border-color:#9e515d;color:#ffe6ea}
@@ -436,12 +436,8 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
     const liveRefreshBtn=button('重新总结',()=>forceRefreshLiveSummaries());
     const liveBar=node('div',undefined,'cockpit-live-bar');liveBar.append(liveBarText,liveRefreshBtn);
     const liveFilterBar=node('div',undefined,'cockpit-live-filters');
-    liveFilterBar.setAttribute('role','group');liveFilterBar.setAttribute('aria-label','筛选实时窗口');
-    const liveFilterAll=button('全部',()=>setLiveFilter('all'));
-    const liveFilterAttention=button('需关注',()=>setLiveFilter('attention'));
-    const liveFilterRunning=button('运行中',()=>setLiveFilter('running'));
-    const liveFilterUnread=button('未读',()=>setLiveFilter('unread'));
-    liveFilterBar.append(liveFilterAll,liveFilterAttention,liveFilterRunning,liveFilterUnread);
+    liveFilterBar.setAttribute('role','tablist');liveFilterBar.setAttribute('aria-label','按电脑分组的实时窗口');
+    let liveMachineTabs=new Map();
     const liveList=node('div',undefined,'cockpit-feed-list');liveList.tabIndex=0;
     liveList.setAttribute('role','list');liveList.setAttribute('aria-label','实时工作窗口');
     liveSection.append(liveBar,liveFilterBar,liveList);
@@ -450,7 +446,7 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
 
     let timer, refreshing=false, dirty=false, openVersion=0, enabled=false, snapshot, fingerprint='';
     let currentView='feed', userPickedView=false, liveSummarizerBusy=false, liveFingerprint='', liveSettleTimer=0;
-    let liveFilter='all', livePrioritySid='', liveSummarizingSid='';
+    let liveMachine='', liveMachinePicked=false, livePrioritySid='', liveSummarizingSid='';
     const liveSummaryStorageKey='sma.workspace.cockpit.live-summaries.v1';
     const liveSummaryCache=new Map(), lastSummaryBySid=new Map(), failedLiveKeys=new Set();
     const liveAdviceCache=new Map(), liveAdviceBusySids=new Set(), liveAdviceErrors=new Map();
@@ -713,8 +709,23 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       scheduleLiveSettleCheck();
     }
 
-    function setLiveFilter(next){
-      liveFilter=next;
+    function liveMachineKey(item){
+      const machine=typeof item.machine==='string'?item.machine.trim().toLowerCase():'';
+      if(machine)return 'm:'+machine;
+      const hostName=typeof item.hostName==='string'?item.hostName.trim().toLowerCase():'';
+      if(hostName)return 'h:'+hostName;
+      return 'id:'+String(item.hostId||item.room||(item.isLocal?'local':'unknown'));
+    }
+
+    function liveMachineName(item){
+      const machine=typeof item.machine==='string'?item.machine.trim():'';
+      const hostName=typeof item.hostName==='string'?item.hostName.trim():'';
+      const room=typeof item.room==='string'?item.room.trim():'';
+      return machine||hostName||room||(item.isLocal?'本机':'未知电脑');
+    }
+
+    function setLiveMachine(next){
+      liveMachine=next;liveMachinePicked=true;
       liveFingerprint='';
       renderLivePanel();
     }
@@ -1001,17 +1012,26 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       for(const sid of [...liveCardNodes.keys()])if(!activeSids.has(sid)){liveCardNodes.delete(sid);liveOpenRawDetails.delete(sid);}
       const totalWithText=enriched.filter(e=>e.norm).length;
       const doneCount=enriched.filter(e=>e.norm&&(liveSummaryCache.has(e.cKey)||failedLiveKeys.has(e.cKey))).length;
-      const attentionCount=enriched.filter(e=>e.meta.needsAttention).length;
-      const runningCount=enriched.filter(e=>e.meta.isRunning).length;
-      const unreadCount=enriched.filter(e=>e.meta.isUnread).length;
-      const filtered=enriched.filter(e=>{
-        if(liveFilter==='attention')return e.meta.needsAttention;
-        if(liveFilter==='running')return e.meta.isRunning;
-        if(liveFilter==='unread')return e.meta.isUnread;
-        return true;
-      });
-      const sig=JSON.stringify([liveSummarizerBusy,liveSummarizingSid,liveFilter,doneCount,totalWithText,
-        attentionCount,runningCount,unreadCount,liveAdviceBusySids.size,
+      const machines=new Map();
+      for(const e of enriched){
+        const k=liveMachineKey(e.item);
+        let group=machines.get(k);
+        if(!group){group={key:k,name:liveMachineName(e.item),isLocal:false,hasActive:false,items:[],attention:0,unread:0};machines.set(k,group);}
+        group.items.push(e);
+        if(e.item.isLocal)group.isLocal=true;
+        if(e.item.active)group.hasActive=true;
+        if(e.meta.needsAttention)group.attention++;
+        if(e.meta.isUnread)group.unread++;
+      }
+      const machineList=[...machines.values()].sort((a,b)=>(b.isLocal-a.isLocal)||a.name.localeCompare(b.name,'zh-CN'));
+      if(!machines.has(liveMachine))liveMachinePicked=false;
+      if(!liveMachinePicked){
+        const preferred=machineList.find(g=>g.hasActive)||machineList.find(g=>g.isLocal)||machineList[0];
+        liveMachine=preferred?preferred.key:'';
+      }
+      const filtered=machines.get(liveMachine)?.items||[];
+      const sig=JSON.stringify([liveSummarizerBusy,liveSummarizingSid,liveMachine,doneCount,totalWithText,
+        machineList.map(g=>[g.key,g.name,g.isLocal,g.items.length,g.attention,g.unread,g.hasActive]),liveAdviceBusySids.size,
         filtered.map(({item:r,cKey,meta:m})=>[r.sid,r.window,r.agent,r.hostName||'',r.connected,Boolean(r.active),
           Boolean(r.replaying),r.streaming,Boolean(r.streaming||m.isRunning),Math.floor((r.timestamp||0)/1000),cKey,
           m.badgeText,m.badgeTone,m.isUnread,
@@ -1025,27 +1045,30 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
         liveAdviceBusySids.size?'正在生成智能建议…':'';
       liveBarText.textContent=statusText;
       liveRefreshBtn.disabled=liveSummarizerBusy||!rows.length;
-      liveFilterAll.textContent=`全部 (${rows.length})`;
-      liveFilterAll.setAttribute('aria-pressed',String(liveFilter==='all'));
-      liveFilterAttention.textContent=`需关注 (${attentionCount})`;
-      liveFilterAttention.setAttribute('aria-pressed',String(liveFilter==='attention'));
-      liveFilterAttention.toggleAttribute('data-alert',attentionCount>0);
-      liveFilterRunning.textContent=`运行中 (${runningCount})`;
-      liveFilterRunning.setAttribute('aria-pressed',String(liveFilter==='running'));
-      liveFilterUnread.textContent=`未读 (${unreadCount})`;
-      liveFilterUnread.setAttribute('aria-pressed',String(liveFilter==='unread'));
-      liveFilterUnread.hidden=unreadCount===0&&liveFilter!=='unread';
+      const nextTabs=new Map();
+      for(const g of machineList){
+        const tab=liveMachineTabs.get(g.key)||button('',()=>setLiveMachine(g.key));
+        tab.setAttribute('role','tab');
+        const label=g.isLocal&&g.name!=='本机'?`${g.name} (本机)`:g.name;
+        tab.textContent=`${label} (${g.items.length})${g.unread?' •':''}`;
+        const notes=[`${g.items.length} 个对话`];
+        if(g.attention)notes.push(`${g.attention} 个需关注`);
+        if(g.unread)notes.push(`${g.unread} 个未读`);
+        tab.title=`${label}：${notes.join('，')}`;
+        tab.setAttribute('aria-selected',String(g.key===liveMachine));
+        tab.setAttribute('aria-pressed',String(g.key===liveMachine));
+        tab.toggleAttribute('data-alert',g.attention>0);
+        nextTabs.set(g.key,tab);
+      }
+      liveMachineTabs=nextTabs;
+      liveFilterBar.replaceChildren(...nextTabs.values());
       liveFilterBar.hidden=!rows.length;
       if(!rows.length){
         liveList.replaceChildren(node('p','当前左栏暂无活动窗口。','cockpit-feed-empty'));
         return;
       }
       if(!filtered.length){
-        const emptyMsg=liveFilter==='attention'?'当前没有需要关注或报错的窗口。':
-          liveFilter==='running'?'当前没有正在输出的运行中窗口。':'当前没有未读的新进展窗口。';
-        const emptyBox=node('div',undefined,'cockpit-feed-empty');
-        emptyBox.append(node('p',emptyMsg),button('查看全部窗口',()=>setLiveFilter('all')));
-        liveList.replaceChildren(emptyBox);
+        liveList.replaceChildren(node('p','这台电脑当前没有对话。','cockpit-feed-empty'));
         return;
       }
       const nodes=[];
