@@ -1119,6 +1119,7 @@ test('live windows hide feed/assistant tabs and completed cards offer 智能建�
     cockpit_feed_snapshot:async()=>({enabled:true,sources:[],messages:[],providers:[
       {provider:'deepseek_api',model:'deepseek-flash'},
       {provider:'glm_api',model:'glm-5.3'},
+      {provider:'qwen_api',model:'qwen4-max'},
     ]}),
     cockpit_feed_read:async()=>({ok:true}),
     cockpit_feed_ask:async params=>{
@@ -1178,7 +1179,8 @@ test('live windows hide feed/assistant tabs and completed cards offer 智能建�
   assert.deepEqual(copied,['请先运行 git diff 核对改动，再用独立用例证伪边界条件后再提交。']);
   assert.deepEqual(filled,['请先运行 git diff 核对改动，再用独立用例证伪边界条件后再提交。']);
   assert.match(cards[0].text,/已复制提示词并展开确认框/u);
-  assert.equal(askedProviders.every(p=>p==='glm_api'),true);
+  // Qwen token plan is the default group-chat model even when listed last
+  assert.equal(askedProviders.every(p=>p==='qwen_api'),true);
   assert.ok(dock.all('div').find(d=>d.className==='cockpit-feed-resizer'));
 
   // Settled summary vs updating summary & tone-colored subtitle
