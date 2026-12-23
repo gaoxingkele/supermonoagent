@@ -170,10 +170,17 @@
     if(!host?.ws||host.ws.readyState!==WebSocket.OPEN)return false;
     host.ws.send(message);metrics.transmittedBytes+=host.meter.sent(message);return true;
   }
-  function send(context,op,value){
+  function send(context,op,value,allowPartialRedraw=true){
     if(!validOwner(context))return false;
     const host=context.host;if(!host.connected||!host.supported||host.directFrozen)return false;
+    if(op===16&&allowPartialRedraw&&Array.isArray(value?.sessions))markReplayRequested(host,value.sessions);
     return socketSend(host,C.pack(op,value instanceof Uint8Array?value:encoder.encode(JSON.stringify(value))));
+  }
+  // A subscribe/refresh request expects one replay per listed session; that replay may
+  // repaint even when it is partial. Unsolicited live snapshots are rate-limited instead.
+  function markReplayRequested(host,sessions){
+    const now=performance.now();
+    for(const pane of panes.values())if(pane.host===host&&sessions.includes(pane.raw))pane.replayRequestedAt=now;
   }
   // Journal reads have a separate negotiated RPC; they never enter the PTY parser.
   const journalPending=new Map();let journalSequence=0, feedArchive=null;
@@ -1568,7 +1575,7 @@
     if(pane.replayPending||pane.recoveryPending)return;
     pane.recoveryPending=true;pane.recoveryGeneration=pane.host.generation;
     const sessions=openTabs.map(id=>panes.get(id)).filter(item=>item?.host===pane.host&&sessionInfo(item.sid)).map(item=>item.raw);
-    if(send(pane,16,{sessions,refresh:true}))metrics.historyRecoveries++;
+    if(send(pane,16,{sessions,refresh:true},false))metrics.historyRecoveries++;
     else pane.recoveryPending=false;
   }
   function drainPane(pane){
@@ -1610,9 +1617,16 @@
       pane.pendingRefreshOnFollow=true;pane.history.textContent='正在阅读历史，返回底部后同步当前画面';pane.history.hidden=false;
       drainPane(pane);return;
     }
+    const solicitedReplay=tracked.reset&&performance.now()-(pane.replayRequestedAt??-1e9)<15000;
+    if(tracked.reset)pane.replayRequestedAt=-1e9;
     if(tracked.reset&&frame.context?.partial){
       const lease=pane.host.controls[pane.raw];
-      if(lease?.owner||lease?.busy===false){pane.redrawAfterReplay=true;pane.wantControl=true;}
+      // Every snapshot after the first PTY resize is "partial" for the session's lifetime,
+      // and a redraw (resize out/back) makes full-screen TUIs such as Codex repaint enough
+      // to overflow into another partial snapshot. Only replays this view asked for (attach,
+      // reconnect, split, explicit refresh) auto-repaint; unsolicited live overflow/resync
+      // snapshots must not bounce PTY dimensions or loop redraw -> snapshot.
+      if((lease?.owner||lease?.busy===false)&&solicitedReplay){pane.redrawAfterReplay=true;pane.wantControl=true;}
     }
     frame.bytes=tracked.bytes;
     const gridChanged=!!size&&(pane.lastSize!==size.cols+'x'+size.rows||pane.term.cols!==size.cols||pane.term.rows!==size.rows);
@@ -3633,7 +3647,7 @@
     for(const host of hosts.values()){
       if(!host.connected||isInternalPilotHost(host))continue;
       const sessions=host.catalog.flatMap(w=>(w.sessions||[]).map(s=>s.id)).slice(0,24);
-      if(sessions.length)send(owner(host),16,{sessions,refresh:true});
+      if(sessions.length)send(owner(host),16,{sessions,refresh:true},false);
     }
   }
   window.smaWorkspace={get activeSession(){return active;},get terminal(){return panes.get(active)?.term;},get panes(){return panes;},metrics,
