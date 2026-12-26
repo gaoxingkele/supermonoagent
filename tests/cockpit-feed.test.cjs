@@ -1205,6 +1205,48 @@ test('live windows hide feed/assistant tabs and completed cards offer 智能建�
   assert.equal(liveBarSpan.textContent,'');
   assert.doesNotMatch(liveBar.text,/与左栏顺序一致/u);
   assert.ok(liveBarRefresh);
+  // Top "设置/收起" toolbar is hidden in live mode; tabs sit at the top with inline settings/close
+  const topToolbar=dock.all('div').find(d=>d.className==='cockpit-feed-toolbar');
+  assert.equal(topToolbar.hidden,true);
+  const tabRow=liveSection.all('div').find(d=>d.className==='cockpit-live-tabrow');
+  assert.ok(tabRow);
+  assert.ok(tabRow.all('button').find(b=>b.attributes['aria-label']==='群聊设置'));
+  assert.ok(tabRow.all('button').find(b=>b.attributes['aria-label']==='收起'));
+});
+
+test('right-rail 聊 button toggles floating live chat overlay and stays synced',async()=>{
+  const head=new Element('head'),main=new Element('main'),menu=new Element('nav');
+  const stage=new Element('section'),railChat=new Element('button');
+  railChat.id='rail-cockpit-chat';railChat.hidden=true;railChat.setAttribute('aria-expanded','false');
+  main.append(stage,railChat);
+  const doc={head,createElement:tag=>new Element(tag),
+    getElementById:id=>({'stage':stage,'app-menu':menu,'rail-cockpit-chat':railChat})[id],addEventListener(){}};
+  const api={
+    cockpit_feed_snapshot:async()=>({enabled:true,sources:[],messages:[],providers:[{provider:'qwen_api',model:'qwen4-max'}]}),
+    cockpit_feed_read:async()=>({ok:true}),
+  };
+  const root={
+    document:doc,AbortController,URL,addEventListener(){},setTimeout:()=>1,clearTimeout(){},
+    smaWorkspace:{cockpitFeed:{initiallyOpen:false,fit(){},openTarget:async()=>false,copy:async()=>{},
+      liveWindows:()=>[{sid:'local:1',machine:'redmi-16-2026',hostName:'redmi-16-2026',isLocal:true,
+        window:'窗口 1',agent:'Codex',connected:true,active:true,streaming:false,timestamp:1764700100000,screenText:'ok'}],
+      openLiveWindow:()=>true,setLiveMonitoring(){},refreshLiveWindows(){}}},
+    pywebview:{api},
+  };
+  runInNewContext(script,root);
+  await flush();await flush();
+  assert.equal(railChat.hidden,false);
+  assert.equal(railChat.attributes['aria-expanded'],'false');
+  railChat.dispatch('click');
+  await flush();
+  const [dock]=main.all('aside');
+  assert.equal(dock.hidden,false);
+  assert.equal(railChat.attributes['aria-expanded'],'true');
+  assert.equal(dock.all('div').find(d=>d.className==='cockpit-feed-toolbar').hidden,true);
+  railChat.dispatch('click');
+  await flush();
+  assert.equal(dock.hidden,true);
+  assert.equal(railChat.attributes['aria-expanded'],'false');
 });
 
 

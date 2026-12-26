@@ -69,7 +69,7 @@ async def check(playwright, renderer):
 
         # The page buttons keep using the same native paging route.
         written_before = len(pty.written)
-        clicked = await page.evaluate("()=>{const b=[...smaWorkspace.activePane.el.querySelectorAll('.pane-scroll button')].find(b=>b.textContent.includes('上翻屏'));if(b)b.click();return b?b.title:null;}")
+        clicked = await page.evaluate("()=>{const b=document.getElementById('rail-page-up');if(b)b.click();return b?b.title:null;}")
         assert clicked, 'page-up button missing'
         await page.wait_for_timeout(400)
         written = bytes(pty.written[written_before:])

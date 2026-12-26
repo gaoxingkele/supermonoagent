@@ -1766,24 +1766,7 @@
         pane.followOutput=C.localHistoryPolicy('observe',{following:pane.followOutput,atBottom:term.buffer.active.viewportY===term.buffer.active.baseY,userInitiated:true}).follow;
       if(normal&&pane.followOutput&&pane.unreadOutput){pane.unreadOutput=false;pane.history.hidden=true;}
     });
-    const scrollBar=node('div','pane-scroll');
-    const scrollAction=fn=>{
-      return()=>{
-        // The pane survives reconnects and receives the current generation.
-        if(!livePane(pane))return;
-        pane.userScrollGeometry=viewportGeometry(pane);pane.userScrollUntil=performance.now()+500;
-        cancelAnimationFrame(pane.followFrame);pane.followFrame=0;
-        fn();
-      };
-    };
-    scrollBar.append(
-      history,
-      button('▲ 上翻屏','向上翻动一页历史',scrollAction(()=>pageHistory(pane,'up'))),
-      button('▼ 下翻屏','向下翻动一页历史',scrollAction(()=>pageHistory(pane,'down'))),
-      button('⤒ 到开头','翻到最早的历史输出',scrollAction(()=>pageHistory(pane,'start'))),
-      button('⤓ 到末尾','翻到最新输出并恢复自动跟随',scrollAction(()=>pageHistory(pane,'end')))
-    );
-    el.append(scrollBar);
+    el.append(history);
     pane.bindHeader=()=>{
       const context=owner(pane.host),guard=action=>(...args)=>{if(validOwner(context)&&livePane(pane))action(...args);};
       header.replaceChildren(title,own);
@@ -2430,6 +2413,18 @@
     updateWindowOrderButton();updateSessionDots();
   }
   if($('window-order'))$('window-order').onclick=()=>{windowOrder=windowOrder==='hot'?'grouped':'hot';save(localStorage,'sma.workspace.window-order',windowOrder);updateWindowOrderButton();renderTree();};
+  const railPageButtons=[['rail-page-up','up'],['rail-page-down','down'],['rail-page-start','start'],['rail-page-end','end']];
+  for(const [id,direction] of railPageButtons){
+    const btn=$(id);
+    if(!btn)continue;
+    btn.onclick=()=>{
+      const pane=panes.get(active);
+      if(!livePane(pane))return;
+      pane.userScrollGeometry=viewportGeometry(pane);pane.userScrollUntil=performance.now()+500;
+      cancelAnimationFrame(pane.followFrame);pane.followFrame=0;
+      pageHistory(pane,direction);
+    };
+  }
   function updateFooter(){
     const pane=panes.get(active),info=sessionInfo(active),host=currentHost();
     $('dimensions').textContent=pane?pane.term.cols+' × '+pane.term.rows:'—';$('effective-renderer').textContent=pane?pane.renderer.toUpperCase():'—';
@@ -2437,6 +2432,7 @@
     for(const pane of panes.values()){const lease=pane.host.controls[pane.raw];pane.own.textContent=lease?(lease.owner?'尺寸主控':'共享观看'):'';}
     $('take-control').disabled=!pane||!pane.host.connected;
     $('ctrl-key').disabled=!pane;
+    for(const [id] of railPageButtons)if($(id))$(id).disabled=!pane;
     for(const id of ['journal-history','journal-conversation'])if($(id))$(id).disabled=!pane;
     $('agent-mode').value=pane?.agentMode||'auto';$('agent-mode').disabled=!pane;
     for(const id of ['new-session','empty-new'])$(id).disabled=!host?.connected;

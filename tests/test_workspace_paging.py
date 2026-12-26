@@ -52,7 +52,7 @@ async def check_paging(playwright,boundary):
                       service.scrollLines=function(...args){bufferScrolls.push({args,stack:new Error().stack});return scroll.apply(this,args);};
                       const resize=t.resize.bind(t);t.resize=(cols,rows)=>{resizeCalls.push({cols,rows,stack:new Error().stack});resize(cols,rows);};
                     }""")
-                    await page.get_by_role('button',name='向上翻动一页历史',exact=True).click()
+                    await page.get_by_role('button',name='上',exact=True).click()
                     await page.wait_for_function('smaWorkspace.terminal.buffer.active.viewportY<smaWorkspace.terminal.buffer.active.baseY',timeout=2000)
                     before=await page.evaluate('''()=>{const b=smaWorkspace.terminal.buffer.active;return {viewport:b.viewportY,line:b.getLine(b.viewportY)?.translateToString(true)};}''')
                     session.pty.inbox.put(b'\r\nFRESH_WHILE_READING')
@@ -62,9 +62,9 @@ async def check_paging(playwright,boundary):
                     assert await page.evaluate('''()=>{const b=smaWorkspace.terminal.buffer.active;return {viewport:b.viewportY,line:b.getLine(b.viewportY)?.translateToString(true)};}''')==before, await page.evaluate('({followChanges,scrollCalls,resetCalls,bufferScrolls,resizeCalls})')
                     assert not await page.evaluate('resetCalls.length')
                     assert not await page.evaluate('resizeCalls.length')
-                    await page.get_by_role('button',name='翻到最早的历史输出',exact=True).click()
+                    await page.get_by_role('button',name='顶',exact=True).click()
                     await page.wait_for_function('smaWorkspace.terminal.buffer.active.viewportY===0')
-                    await page.get_by_role('button',name='翻到最新输出并恢复自动跟随',exact=True).click()
+                    await page.get_by_role('button',name='底',exact=True).click()
                     await page.wait_for_function('smaWorkspace.activePane.followOutput&&smaWorkspace.terminal.buffer.active.viewportY===smaWorkspace.terminal.buffer.active.baseY')
                     assert not session.pty.written
                 finally:
@@ -97,7 +97,7 @@ async def check_alternate(playwright,agent):
                     session.pty.inbox.put(marker+b'\x1b[?1049h\x1b[HALTERNATE_PAGING')
                     await page.wait_for_function('smaWorkspace.terminal.buffer.active.type==="alternate"&&!smaWorkspace.activePane.writing')
                     assert not session.pty.written
-                    for title in ('向上翻动一页历史','向下翻动一页历史','翻到最早的历史输出','翻到最新输出并恢复自动跟随'):
+                    for title in ('上','下','顶','底'):
                         await page.get_by_role('button',name=title,exact=True).click()
                     expected=b'\x1b[5~\x1b[6~\x1b[1;5H\x1b[1;5F' if agent=='codex' else b''
                     async with asyncio.timeout(3):

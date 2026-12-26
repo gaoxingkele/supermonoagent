@@ -31,10 +31,9 @@
   const pendingQuestionKey='sma.workspace.cockpit.pending-question';
   const automaticUnconfirmed='自动建议设置尚未确认，正在刷新。';
   const styles=`
-.cockpit-feed-layout{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-height:0;min-width:0}
-.cockpit-feed-layout[data-open]{grid-template-columns:minmax(0,1fr) var(--cockpit-dock-width,min(clamp(290px,38%,400px),46%))}
-.cockpit-feed-layout>#stage{min-width:0}
-.cockpit-feed{--chat-panel:#171d25;--chat-toolbar:#1b232d;--chat-background:#141a22;--chat-bubble:#252f3c;--chat-border:#33404f;--chat-ink:#e7eef7;--chat-muted:#a7b5c6;--chat-advice:#252d4c;position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;border-inline-start:1px solid var(--chat-border);background:var(--chat-panel);color:var(--chat-ink)}
+.cockpit-feed-layout{position:relative;display:flex;flex:1;min-height:0;min-width:0}
+.cockpit-feed-layout>#stage{flex:1;min-width:0;min-height:0}
+.cockpit-feed{--chat-panel:#171d25;--chat-toolbar:#1b232d;--chat-background:#141a22;--chat-bubble:#252f3c;--chat-border:#33404f;--chat-ink:#e7eef7;--chat-muted:#a7b5c6;--chat-advice:#252d4c;position:absolute;top:0;right:0;bottom:0;width:var(--cockpit-dock-width,min(clamp(320px,42%,460px),calc(100% - 12px)));max-width:calc(100% - 8px);z-index:30;display:flex;flex-direction:column;min-width:0;min-height:0;border-inline-start:1px solid var(--chat-border);background:var(--chat-panel);color:var(--chat-ink);box-shadow:-12px 0 36px rgba(0,0,0,.55)}
 .cockpit-feed-resizer{position:absolute;top:0;bottom:0;left:-3px;width:6px;cursor:col-resize;z-index:8;touch-action:none}
 .cockpit-feed-resizer::after{content:"";position:absolute;top:0;bottom:0;left:2px;width:2px;background:transparent;transition:background .12s ease}
 .cockpit-feed-resizer:hover::after,.cockpit-feed-layout[data-resizing] .cockpit-feed-resizer::after{background:#5e8de6}
@@ -111,9 +110,14 @@
 .cockpit-feed-raw summary{cursor:pointer;user-select:none;color:#9fc0f5;font-size:11px}
 .cockpit-feed-raw p{margin:6px 0 2px;color:var(--chat-ink);font-size:12px}
 .cockpit-live-section{flex:1;display:flex;flex-direction:column;min-height:0;background:var(--chat-background)}
-.cockpit-live-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;border-bottom:1px solid var(--chat-border);background:var(--chat-toolbar);font-size:11px;color:var(--chat-muted)}
-.cockpit-live-bar button{border:1px solid var(--chat-border);border-radius:6px;min-height:24px;font-size:11px;padding:2px 8px;flex:none}
-.cockpit-live-filters{position:relative;flex:none;display:flex;align-items:flex-end;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;gap:2px;min-height:34px;box-sizing:border-box;padding:6px 8px 0;border-bottom:1px solid var(--chat-border);background:var(--chat-toolbar)}
+.cockpit-live-tabrow{flex:none;display:flex;align-items:stretch;min-height:34px;border-bottom:1px solid var(--chat-border);background:var(--chat-toolbar)}
+.cockpit-live-tab-actions{flex:none;display:flex;align-items:center;gap:2px;padding:0 5px 0 2px;margin-inline-start:auto;border-inline-start:1px solid #263140}
+.cockpit-live-icon-btn{width:26px;height:26px;min-height:26px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--chat-muted);font-size:14px;line-height:1}
+.cockpit-live-icon-btn:hover{background:#ffffff12;color:var(--chat-ink)}
+.cockpit-live-icon-btn[aria-expanded=true]{background:#344155;color:#e0ebff}
+.cockpit-live-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;border-bottom:1px solid var(--chat-border);background:var(--chat-panel);font-size:11px;color:var(--chat-muted)}
+.cockpit-live-bar button{border:1px solid var(--chat-border);border-radius:6px;min-height:22px;font-size:11px;padding:1px 8px;flex:none}
+.cockpit-live-filters{position:relative;flex:1;min-width:0;display:flex;align-items:flex-end;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;gap:2px;min-height:34px;box-sizing:border-box;padding:5px 6px 0;background:transparent}
 .cockpit-live-filters::-webkit-scrollbar{display:none}
 .cockpit-live-filters button{flex:none;white-space:nowrap;max-width:180px;overflow:hidden;text-overflow:ellipsis;font-size:12px;line-height:18px;padding:4px 12px;min-height:28px;margin-bottom:-1px;border-radius:8px 8px 0 0;border:1px solid transparent;border-bottom:none;background:transparent;color:var(--chat-muted)}
 .cockpit-live-filters button:hover{background:#ffffff0d;color:var(--chat-ink)}
@@ -268,6 +272,12 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
     toggle.setAttribute('aria-expanded','false');
     toggle.setAttribute('aria-controls','cockpit-feed');
     menu.append(toggle);
+    const railToggle=doc.getElementById?.('rail-cockpit-chat')||null;
+    const railDot=railToggle?.querySelector?.('.rail-dot')||null;
+    if(railToggle){
+      railToggle.addEventListener('click',()=>setOpen(dock.hidden));
+      railToggle.hidden=true;
+    }
 
     const layout=node('div',undefined,'cockpit-feed-layout');
     const dock=node('aside',undefined,'cockpit-feed');
@@ -307,11 +317,10 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       if(resizePointerId===null)return;
       const rect=layout.getBoundingClientRect?.();
       if(!rect||!rect.width)return;
-      const maxW=Math.max(280,Math.floor(rect.width*0.72));
+      const maxW=Math.max(280,Math.floor(rect.width*0.82));
       const nextW=Math.max(240,Math.min(maxW,Math.round(rect.right-event.clientX)));
       applyDockWidth(nextW);
       try{root.localStorage?.setItem(dockWidthStorageKey,String(nextW));}catch{}
-      fit();
     });
     resizer.addEventListener('pointerup',stopResize);
     resizer.addEventListener('pointercancel',stopResize);
@@ -445,9 +454,23 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       if(!event||Math.abs(event.deltaY||0)<=Math.abs(event.deltaX||0))return;
       liveFilterBar.scrollLeft+=event.deltaY;event.preventDefault?.();
     },{passive:false});
+    const liveTabRow=node('div',undefined,'cockpit-live-tabrow');
+    const liveSettingsBtn=button('⚙',()=>setSettings(settings.hidden));
+    liveSettingsBtn.className='cockpit-live-icon-btn';
+    liveSettingsBtn.setAttribute('aria-label','群聊设置');
+    liveSettingsBtn.setAttribute('aria-controls',settings.id);
+    liveSettingsBtn.setAttribute('aria-expanded','false');
+    liveSettingsBtn.title='群聊设置';
+    const liveCloseBtn=button('×',()=>{setOpen(false);(railToggle||doc.getElementById('app-menu-toggle'))?.focus?.();});
+    liveCloseBtn.className='cockpit-live-icon-btn';
+    liveCloseBtn.setAttribute('aria-label','收起');
+    liveCloseBtn.title='收起终端群聊';
+    const liveTabActions=node('div',undefined,'cockpit-live-tab-actions');
+    liveTabActions.append(liveSettingsBtn,liveCloseBtn);
+    liveTabRow.append(liveFilterBar,liveTabActions);
     const liveList=node('div',undefined,'cockpit-feed-list');liveList.tabIndex=0;
     liveList.setAttribute('role','list');liveList.setAttribute('aria-label','实时工作窗口');
-    liveSection.append(liveFilterBar,liveBar,liveList);
+    liveSection.append(liveTabRow,liveBar,liveList);
     settings.append(controls,automaticPanel,inspection,sources,enrolledPanel,refreshButton);
     dock.append(resizer,toolbar,modes,settings,status,liveSection,transcript,assistant);
 
@@ -497,6 +520,7 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
 
     function updateMenu(){
       toggle.hidden=!enabled;
+      if(railToggle)railToggle.hidden=!enabled;
       if(toggle.hidden&&!dock.hidden)setOpen(false);
     }
 
@@ -1070,6 +1094,12 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       liveMachineTabs=nextTabs;
       liveFilterBar.replaceChildren(...nextTabs.values());
       liveFilterBar.hidden=!rows.length;
+      if(railDot){
+        const totalAttention=machineList.reduce((n,g)=>n+g.attention,0);
+        const totalUnread=machineList.reduce((n,g)=>n+g.unread,0);
+        railDot.hidden=!(totalAttention||totalUnread);
+        railDot.toggleAttribute?.('data-alert',totalAttention>0);
+      }
       const shownTab=nextTabs.get(liveMachine);
       if(shownTab&&Number.isFinite(shownTab.offsetLeft)&&liveFilterBar.clientWidth>0){
         const left=shownTab.offsetLeft,right=left+shownTab.offsetWidth;
@@ -1185,6 +1215,10 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       dock.hidden=!open;
       layout.toggleAttribute('data-open',open);
       toggle.setAttribute('aria-expanded',String(open));
+      if(railToggle){
+        railToggle.setAttribute('aria-expanded',String(open));
+        railToggle.setAttribute('aria-pressed',String(open));
+      }
       if(open){
         if(hasLiveMode){
           setView('live',false);
@@ -1217,6 +1251,7 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       activityMode.setAttribute('aria-pressed',String(view==='feed'));
       assistantMode.setAttribute('aria-pressed',String(view==='assistant'));
       liveSection.hidden=view!=='live';
+      toolbar.hidden=view==='live';
       transcript.hidden=view!=='feed';
       assistant.hidden=view!=='assistant';
       unreadBadge.hidden=view!=='feed'||((supportsUnread()?!snapshot?.unread_count:true)&&!unreadOnly);
@@ -1518,6 +1553,7 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
     function setSettings(open){
       settings.hidden=!open;
       settingsButton.setAttribute('aria-expanded',String(open));
+      liveSettingsBtn.setAttribute('aria-expanded',String(open));
       if(!open){closeInspection();automaticReview=null;renderAutomatic();}
     }
 

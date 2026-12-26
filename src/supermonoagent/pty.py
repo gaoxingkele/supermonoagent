@@ -78,8 +78,10 @@ class WinPty:
         from winpty import PtyProcess
 
         env = os.environ.copy()
-        env.setdefault("TERM", "xterm-256color")
+        if not env.get("TERM") or env.get("TERM", "").strip().lower() == "dumb":
+            env["TERM"] = "xterm-256color"
         env.setdefault("COLORTERM", "truecolor")
+        env.pop("NO_COLOR", None)
         self._proc = PtyProcess.spawn(command, cwd=cwd, env=env, dimensions=(rows, cols))
         self._lock = threading.Lock()
         self._input = ConptyInputFilter()
