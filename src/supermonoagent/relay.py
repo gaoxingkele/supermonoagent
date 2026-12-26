@@ -21,6 +21,14 @@ from websockets.exceptions import ConnectionClosed
 
 from . import web
 from .relay_identity import RelayIdentity, normalize_public_url
+from .relay_stream import (
+    FANOUT_PHONE_ID,
+    PriorityFrameQueue,
+    SessionStreamBuffer,
+    is_control_lane_frame,
+    is_priority_frame,
+    unpack_fanout,
+)
 
 QUEUE_FRAMES = 32
 FLOW_HIGH_WATER = 24
@@ -42,6 +50,11 @@ class Room:
     phone_sessions: dict = field(default_factory=dict)
     joins: dict = field(default_factory=dict)
     flow_control: bool = False
+    stream_fanout: bool = False
+    control_channel: bool = False
+    host_ctrl: object | None = None
+    ctrl_token: str = ""
+    stream_buffer: SessionStreamBuffer = field(default_factory=SessionStreamBuffer)
     paused: set[int] = field(default_factory=set)
     resync: set[int] = field(default_factory=set)
     next_id: int = 1
@@ -302,7 +315,7 @@ class Relay:
         return result
 
     async def _watch(self, ws, hello):
-        queue = asyncio.Queue(QUEUE_FRAMES)
+        queue = PriorityFrameQueue(QUEUE_FRAMES)
         sender = asyncio.create_task(self._drain(ws, queue))
         updates = []
         try:
@@ -421,10 +434,19 @@ class Relay:
             return
         code = hello.get("code")
         role = hello.get("op")
-        if not isinstance(code, str) or not code or len(code) > 128 or role not in {"host", "phone", "register", "login", "rotate"}:
+        if not isinstance(code, str) or not code or len(code) > 128 or role not in {"host", "host_ctrl", "phone", "register", "login", "rotate"}:
             await ws.close(code=4000)
             return
         room = self.rooms.get(code)
+        if role == "host_ctrl":
+            token = str(hello.get("ctrl_token") or "")
+            if (room is None or room.host is None or not room.control_channel
+                    or not room.ctrl_token or not token
+                    or not hmac.compare_digest(room.ctrl_token, token)):
+                await ws.close(code=4001)
+                return
+            await self._host_ctrl(ws, room)
+            return
         if role == "host":
             owner_secret = str(hello.get('owner_secret') or '')
             tokens = hello.get('tokens') or []
@@ -441,6 +463,8 @@ class Relay:
                 room.project = str(hello.get("project") or "默认")[:40] or "默认"
                 room.service = 'notifications' if hello.get('service') == 'notifications' else 'terminal'
                 room.flow_control = hello.get('flow_control') == 1
+                room.stream_fanout = hello.get('stream_fanout') == 1
+                room.control_channel = hello.get('control_channel') == 1
             await self._host(ws, code, room)
         elif role in {"register", "login", "rotate"}:
             await self._account(ws, code, hello)
@@ -461,15 +485,45 @@ class Relay:
                 return
             await self._phone(ws, code, room, token, hello.get("reliable") is True)
 
+    async def _host_ctrl(self, ws, room: Room) -> None:
+        previous = room.host_ctrl
+        room.host_ctrl = ws
+        if previous is not None and previous is not ws:
+            asyncio.create_task(previous.close(code=4003, reason='Control channel replaced'))
+        try:
+            await ws.send(json.dumps({"op": "ready"}))
+            async for message in ws:
+                if isinstance(message, str) or len(message) < 4:
+                    continue
+                if len(message) > 1024 * 1024:
+                    await ws.close(code=1009)
+                    break
+                phone_id = struct.unpack_from("<I", message)[0]
+                if phone_id != FANOUT_PHONE_ID:
+                    self._enqueue(room, phone_id, message[4:])
+        except ConnectionClosed:
+            pass
+        finally:
+            if room.host_ctrl is ws:
+                room.host_ctrl = None
+
     async def _host(self, ws, code: str, room: Room) -> None:
         if room.host is not None:
             await ws.close(code=4003)
             return
         room.host = ws
+        room.ctrl_token = secrets.token_urlsafe(32) if room.control_channel else ""
+        room.stream_buffer.clear()
         self._publish()
         try:
             from . import __version__
-            await ws.send(json.dumps({"op": "ready", "version": __version__, "flow_control": 1 if room.flow_control else 0}))
+            ready_body = {"op": "ready", "version": __version__, "flow_control": 1 if room.flow_control else 0}
+            if room.stream_fanout:
+                ready_body["stream_fanout"] = 1
+            if room.control_channel and room.ctrl_token:
+                ready_body["control_channel"] = 1
+                ready_body["ctrl_token"] = room.ctrl_token
+            await ws.send(json.dumps(ready_body))
             async for message in ws:
                 if isinstance(message, str):
                     try:
@@ -502,10 +556,36 @@ class Relay:
                 if len(message) < 4:
                     continue
                 phone_id = struct.unpack_from("<I", message)[0]
+                if phone_id == FANOUT_PHONE_ID and room.stream_fanout:
+                    try:
+                        targets, frame, meta = unpack_fanout(message[4:])
+                    except (ValueError, UnicodeError):
+                        continue
+                    delivered = 0
+                    for target_pid in targets:
+                        if target_pid in room.phones:
+                            self._enqueue(room, target_pid, frame)
+                            delivered += 1
+                    room.stream_buffer.record(
+                        str(meta.get('s') or ''),
+                        int(meta.get('seq') or 0),
+                        int(meta.get('ep') or 0),
+                        str(meta.get('k') or 'output'),
+                        frame,
+                        wire_bytes=len(message),
+                        deliveries=delivered,
+                    )
+                    continue
                 self._enqueue(room, phone_id, message[4:])
         finally:
             if room.host is ws:
                 room.host = None
+                room.ctrl_token = ""
+                ctrl_ws = room.host_ctrl
+                room.host_ctrl = None
+                if ctrl_ws is not None:
+                    asyncio.create_task(ctrl_ws.close(code=1000, reason='Host disconnected'))
+                room.stream_buffer.clear()
                 for phone_id in list(room.phones):
                     self._drop_phone(room, phone_id)
                 await self._replace_tokens(room, [])
@@ -544,7 +624,7 @@ class Relay:
             return
         phone_id = room.next_id
         room.next_id += 1
-        queue = asyncio.Queue(QUEUE_FRAMES)
+        queue = PriorityFrameQueue(QUEUE_FRAMES)
         room.phones[phone_id] = ws
         room.phone_tokens[phone_id] = token
         room.queues[phone_id] = queue
@@ -581,7 +661,16 @@ class Relay:
                     self._drop_phone(room,phone_id)
                     break
                 body = message if isinstance(message,bytes) else message.encode()
-                await host.send(struct.pack('<I',phone_id)+body)
+                framed = struct.pack('<I',phone_id)+body
+                ctrl_ws = room.host_ctrl
+                if ctrl_ws is not None and is_control_lane_frame(body):
+                    try:
+                        await ctrl_ws.send(framed)
+                        continue
+                    except ConnectionClosed:
+                        if room.host_ctrl is ctrl_ws:
+                            room.host_ctrl = None
+                await host.send(framed)
         except ConnectionClosed as exc:
             # Only our already-revoked route's expected auth/overflow closure is routine.
             if phone_id in room.queues or exc.sent is None or exc.sent.code not in {4001,1013}:
@@ -641,6 +730,9 @@ class Relay:
         queue = room.queues.get(phone_id)
         if queue is None:
             return
+        if isinstance(message, bytes) and is_priority_frame(message) and isinstance(queue, PriorityFrameQueue):
+            queue.put_nowait(message)
+            return
         if room.flow_control and phone_id not in room.paused and queue.qsize() >= FLOW_HIGH_WATER:
             self._schedule_flow(room, phone_id, True)
         if queue.full():
@@ -653,10 +745,13 @@ class Relay:
                 if phone is not None:
                     asyncio.create_task(phone.close(code=1013, reason="Slow relay subscriber; reconnect for bounded history replay"))
                 return
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
+            if isinstance(queue, PriorityFrameQueue):
+                queue.drop_oldest_data()
+            else:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
         try:
             queue.put_nowait(message)
         except asyncio.QueueFull:

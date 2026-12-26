@@ -25,8 +25,8 @@
     timeout:'检查超时',timed_out:'检查超时',unavailable:'记录源不可用'};
   const recordingStates={unbound:'尚未绑定记录',bound:'已核实绑定',managed:'已核实托管',
     unverified:'记录待核实',unavailable:'记录不可用',capture_gap:'记录有缺口'};
-  const providerNames={deepseek_api:'DeepSeek',kimi_api:'Kimi',doubao_api:'豆包',glm_api:'智谱 GLM',
-    qwen_api:'千问 Qwen',minimax_api:'MiniMax',gemini_api:'Gemini',agy_cli:'Antigravity'};
+  const providerNames={codex_cli:'Codex CLI',agy_cli:'Antigravity',deepseek_api:'DeepSeek',kimi_api:'Kimi',doubao_api:'豆包',glm_api:'智谱 GLM',
+    qwen_api:'千问 Qwen',minimax_api:'MiniMax',gemini_api:'Gemini'};
   const messageLimit=512;
   const pendingQuestionKey='sma.workspace.cockpit.pending-question';
   const automaticUnconfirmed='自动建议设置尚未确认，正在刷新。';
@@ -795,19 +795,26 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       return {exactCached,fallbackCached,localState,badgeText,badgeTone,needsAttention,isRunning,isUnread};
     }
 
-    // Default group-chat model order: Qwen token plan first, then GLM, DeepSeek, then anything else configured.
-    const defaultProviderOrder=['qwen_api','glm_api','deepseek_api'];
-    function preferredProviders(includeQuestion=false){
+    // Default group-chat decision order: local Codex CLI first, then Antigravity CLI, then API fallbacks.
+    // Respects the user's explicit selection in 群聊设置 → 建议模型.
+    const decisionProviderStorageKey='sma.workspace.cockpit.decision-provider.v1';
+    const defaultProviderOrder=['codex_cli','agy_cli','qwen_api','glm_api','deepseek_api'];
+    let savedDecisionProvider='';
+    try{savedDecisionProvider=String(root.localStorage?.getItem(decisionProviderStorageKey)||'');}catch{}
+    function preferredProviders(includeQuestion=false,respectSelected=true){
       const has=key=>profiles.has(key)||(includeQuestion&&questionProfiles.has(key));
-      const rest=[...profiles.keys(),...(includeQuestion?questionProfiles.keys():[])].filter(k=>k!=='agy_cli');
-      return [...new Set([...defaultProviderOrder.filter(has),...rest])];
+      const picked=respectSelected&&models.value&&has(models.value)?[models.value]:[];
+      const rest=[...profiles.keys(),...(includeQuestion?questionProfiles.keys():[])]
+        .filter(k=>includeQuestion||!questionProfiles.get(k)?.question_only);
+      return [...new Set([...picked,...defaultProviderOrder.filter(has),...rest])];
     }
 
     async function pumpLiveSummaries(){
       if(liveSummarizerBusy||dock.hidden||currentView!=='live'||!hasLiveMode)return;
       const api=bridge();
       if(typeof api?.cockpit_feed_ask!=='function')return;
-      const providerKey=preferredProviders(true)[0]||'qwen_api';
+      const providerKey=preferredProviders(true)[0];
+      if(!providerKey)return;
       const rows=(liveWindows()||[]).slice().sort((a,b)=>{
         if(livePrioritySid){
           if(a.sid===livePrioritySid&&b.sid!==livePrioritySid)return -1;
@@ -999,7 +1006,7 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
         liveFingerprint='';renderLivePanel();return;
       }
       const candidates=preferredProviders(true);
-      if(!candidates.length)candidates.push('qwen_api');
+      if(!candidates.length)candidates.push('codex_cli');
       liveAdviceBusySids.add(sid);
       liveAdviceErrors.delete(sid);
       liveFingerprint='';renderLivePanel();
@@ -2336,11 +2343,12 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       models.replaceChildren(...profileOptions(profiles));
       questionModels.replaceChildren(...(questionProfiles.size?profileOptions(questionProfiles):[node('option','暂无可用模型')]));
       if(profiles.has(prior))models.value=prior;
+      else if(savedDecisionProvider&&profiles.has(savedDecisionProvider))models.value=savedDecisionProvider;
       else if(profiles.has(snapshot?.automatic?.provider))models.value=snapshot.automatic.provider;
-      else{const preferred=preferredProviders().find(key=>profiles.has(key));if(preferred)models.value=preferred;}
+      else{const preferred=preferredProviders(false,false).find(key=>profiles.has(key));if(preferred)models.value=preferred;}
       if(questionProfiles.has(priorQuestion))questionModels.value=priorQuestion;
       else if(questionProfiles.has(models.value))questionModels.value=models.value;
-      controls.hidden=!profiles.size||(!manual&&typeof api?.cockpit_feed_set_automatic!=='function');
+      controls.hidden=!profiles.size||(!manual&&typeof api?.cockpit_feed_set_automatic!=='function'&&typeof api?.cockpit_feed_ask!=='function');
       renderAutomatic();
       updateQuestion();
       renderMessages(listed,manual?profiles:new Map());
@@ -2360,6 +2368,8 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       render();
     }
     models.addEventListener('change',()=>{
+      savedDecisionProvider=models.value||'';
+      try{if(savedDecisionProvider)root.localStorage?.setItem(decisionProviderStorageKey,savedDecisionProvider);}catch{}
       if(!questionProfiles.get(questionModels.value)?.question_only&&questionProfiles.has(models.value))questionModels.value=models.value;
       modelChanged();
     });

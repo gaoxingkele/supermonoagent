@@ -1320,7 +1320,7 @@
     host.daemonInfo=null;
     invalidateDaemonMonitorHost(host);
     if(host.id==='local'){runtimeDefaultToken='';if(prefilledTokenTarget){$('relay-profile-token').value='';prefilledTokenTarget='';}}
-    host.pendingNewSession=null;host.generation++;clearTimeout(host.retryTimer);clearInterval(host.pingTimer);
+    host.pendingNewSession=null;host.generation++;clearTimeout(host.retryTimer);clearInterval(host.pingTimer);clearTimeout(host.pingRetryTimer);host.pingRetryTimer=0;
     if(host.ws){host.ws.onclose=null;host.ws.close();host.ws=null;}host.connected=false;host.supported=false;host.activity.clear();updateSessionDots();
     for(const pane of panes.values())if(pane.host===host){pane.ready=false;pane.term.options.disableStdin=true;clearTimeout(pane.redrawTimer);clearTimeout(pane.resizeRequest?.timer);pane.resizeRequest=null;cancelAnimationFrame(pane.followFrame);pane.followFrame=0;cancelAnimationFrame(pane.scrollIntentFrame);pane.scrollIntentFrame=0;}
   }
@@ -1477,7 +1477,7 @@
         }else if(op===11){
           const reply=decoder.decode(payload),barrier=/^resize:(\d+):(.+)$/.exec(reply);
           if(barrier){const pane=panes.get(key(host,barrier[2]));if(livePane(pane)&&pane.resizeRequest?.id===Number(barrier[1])){pane.resizeRequest.barrier=true;acceptResize(pane,{},false);drainPane(pane);scheduleFit(pane);}}
-          else if(Number(reply)===host.pingSentAt){host.meter.pong(performance.now()-host.pingSentAt,performance.now());updateConnection();updateFooter();}
+          else if(Number(reply)===host.pingSentAt){const sample=performance.now()-host.pingSentAt;host.meter.pong(sample,performance.now());updateConnection();updateFooter();if(sample>1500&&!host.pingRetryTimer){host.pingRetryTimer=setTimeout(()=>{host.pingRetryTimer=0;if(validOwner(context)&&host.connected)ping(host);},3000);}}
         }
       }catch(error){if(directSocket&&!host.connected){fallback('直连握手未完成，正在回退中继。');return;}
         host.error='终端协议错误：'+error.message;updateConnection();}

@@ -1249,4 +1249,56 @@ test('right-rail 聊 button toggles floating live chat overlay and stays synced'
   assert.equal(railChat.attributes['aria-expanded'],'false');
 });
 
+test('group chat defaults to local Codex CLI and respects switching to Antigravity CLI in settings',async()=>{
+  const askedProviders=[];
+  const store=new Map();
+  const localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const head=new Element('head'),main=new Element('main'),menu=new Element('nav');
+  const stage=new Element('section');
+  main.append(stage);
+  const doc={head,createElement:tag=>new Element(tag),getElementById:id=>({'stage':stage,'app-menu':menu})[id],addEventListener(){}};
+  const liveRows=[{sid:'local:1',machine:'redmi-16-2026',hostName:'redmi-16-2026',isLocal:true,
+    window:'窗口 1',agent:'Codex',connected:true,active:true,streaming:false,timestamp:1764700100000,screenText:'All tests passed.\n> '}];
+  const api={
+    cockpit_feed_snapshot:async()=>({enabled:true,sources:[],messages:[],providers:[
+      {provider:'qwen_api',model:'qwen4-max'},
+      {provider:'agy_cli',model:'CLI 1.6.2'},
+      {provider:'codex_cli',model:'CLI 0.179.0'},
+    ]}),
+    cockpit_feed_read:async()=>({ok:true}),
+    cockpit_feed_ask:async params=>{
+      askedProviders.push(params.provider);
+      if(params.approve===false)return {ok:true,revision:11};
+      return {ok:true,answer:'当前状态：已完成\n情况总结：由 '+params.provider+' 生成。',provider:{provider:params.provider,model:'CLI'}};
+    },
+  };
+  const liveTimers=new Map();let nextTid=0;
+  const drain=async()=>{
+    for(let r=0;r<6;r++){await flush();for(const [id,{cb,ms}] of [...liveTimers])if(ms<1000){liveTimers.delete(id);cb();}}
+    await flush();
+  };
+  const root={
+    document:doc,localStorage,AbortController,URL,addEventListener(){},
+    setTimeout:(cb,ms=0)=>{const id=++nextTid;liveTimers.set(id,{cb,ms});return id;},
+    clearTimeout:id=>liveTimers.delete(id),
+    smaWorkspace:{cockpitFeed:{initiallyOpen:true,fit(){},openTarget:async()=>false,copy:async()=>{},
+      liveWindows:()=>liveRows,openLiveWindow:()=>true,setLiveMonitoring(){},refreshLiveWindows(){}}},
+    pywebview:{api},
+  };
+  runInNewContext(script,root);
+  await drain();
+  const [dock]=main.all('aside');
+  const select=dock.all('select').find(s=>s.id==='cockpit-feed-provider');
+  assert.equal(select.value,'codex_cli');
+  assert.equal(askedProviders[0],'codex_cli');
+  // Switch decision engine to Antigravity CLI in 群聊设置
+  select.value='agy_cli';
+  select.dispatch('change');
+  assert.equal(store.get('sma.workspace.cockpit.decision-provider.v1'),'agy_cli');
+  askedProviders.length=0;
+  dock.button('重新总结').dispatch('click');
+  await drain();
+  assert.equal(askedProviders[0],'agy_cli');
+});
+
 

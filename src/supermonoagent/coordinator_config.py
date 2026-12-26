@@ -50,7 +50,7 @@ def configured_providers(path, *, enabled=None, gemini_key=None, gemini_model=No
     vendors = _PROVIDERS
     if enabled is not None:
         vendors = tuple(dict.fromkeys(name.strip().casefold() for name in enabled.split(',')))
-        options = (*_PROVIDERS, 'agy') if allow_agy else _PROVIDERS
+        options = (*_PROVIDERS, 'codex', 'agy') if allow_agy else _PROVIDERS
         if any(name not in options for name in vendors):
             raise AnalysisError('invalid_config')
     values = read_provider_file(path)
@@ -58,6 +58,13 @@ def configured_providers(path, *, enabled=None, gemini_key=None, gemini_model=No
         values['gemini'] = {'key': gemini_key, 'model': gemini_model}
     providers = []
     for vendor in vendors:
+        if vendor == 'codex':
+            from .coordinator_codex import CodexCliProvider, installed_cli as installed_codex_cli
+            try:
+                providers.append(CodexCliProvider(installed_codex_cli()))
+            except AnalysisError:
+                continue
+            continue
         if vendor == 'agy':
             from .coordinator_agy import AgyQuestionProvider, installed_cli
             try:

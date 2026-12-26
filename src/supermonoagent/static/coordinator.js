@@ -12,7 +12,7 @@
     waiting_permission:'等待权限',permission:'等待权限',ended:'会话结束',closing:'正在关闭',
     error:'出现错误',ambiguous:'状态待核实',cancelled:'已取消',cancelling:'正在取消',unknown:'未知',
   };
-  const providers={deepseek_api:'DeepSeek API',kimi_api:'Kimi API',doubao_api:'豆包 API',
+  const providers={codex_cli:'Codex CLI',agy_cli:'Antigravity CLI',deepseek_api:'DeepSeek API',kimi_api:'Kimi API',doubao_api:'豆包 API',
     glm_api:'智谱 GLM API',qwen_api:'千问 Qwen API',minimax_api:'MiniMax API',gemini_api:'Gemini API'};
   const errors={
     busy:'后台任务繁忙，请稍后刷新。',timeout:'请求超时，请刷新确认状态。',

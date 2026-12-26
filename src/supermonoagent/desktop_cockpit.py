@@ -25,7 +25,8 @@ from .token_config import read_default_token
 
 _HOST = '127.0.0.1'
 _PORT_RANGE = range(1024, 65536)
-_PROVIDERS = frozenset({'deepseek', 'kimi', 'doubao', 'glm', 'qwen', 'minimax', 'gemini', 'agy'})
+_PROVIDERS = frozenset({'codex', 'agy', 'deepseek', 'kimi', 'doubao', 'glm', 'qwen', 'minimax', 'gemini'})
+_CLI_PROVIDER_IDS = {'codex': 'codex_cli', 'agy': 'agy_cli'}
 _PROFILE_FIELDS = {'version', 'workspace_routes_file', 'ui_update_dir', 'collector', 'targets'}
 _COLLECTOR_FIELDS = {'port', 'state_dir', 'sources_file', 'provider_file', 'project_dir', 'providers'}
 _COLLECTOR_OPTIONAL = {'previous_sources_file'}
@@ -269,7 +270,7 @@ async def _probe(companion, installation, token):
                 if len(actual_sources) != len(companion.sources) or set(actual_sources) != companion.sources:
                     raise ValueError
                 actual_providers = {row['provider'] for row in result.get('question_providers', result['providers'])}
-                if not actual_providers <= {'agy_cli' if name == 'agy' else f'{name}_api'
+                if not actual_providers <= {_CLI_PROVIDER_IDS.get(name, f'{name}_api')
                                             for name in companion.providers}:
                     raise ValueError
             return pid

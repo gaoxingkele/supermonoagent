@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ from threading import Event
 
 from .assistant_provider import AnalysisError
 from .conversation_sources import private_directory
+from .coordinator_codex import _cli_environment, _detect_version, format_request_prompt, run_cli_process, sanitize_cli_answer
 from .coordinator_http import RequestCancellation
 from .managed_process import JsonLineProcess, ManagedProcessError, verify_version
 
@@ -32,6 +34,11 @@ _PROMPT_PREFIX = (
 
 
 def installed_cli():
+    found = shutil.which('agy')
+    if found:
+        candidate = Path(found).resolve()
+        if candidate.is_file():
+            return candidate
     if sys.platform != 'win32':
         return None
     local = os.environ.get('LOCALAPPDATA')
@@ -175,45 +182,48 @@ async def _headless_answer(cli, work, env, prompt, cancelled):
 
 
 class AgyQuestionProvider:
-    """Manually approved desktop questions using the current user's local AGY login."""
+    """Decision and summary adapter using the current user's already-logged-in local Antigravity CLI."""
 
-    def __init__(self, path):
-        if path is None or not _google_signed(path):
+    def __init__(self, path, *, timeout: float = 55.0):
+        if path is None or not Path(path).is_file():
             raise AnalysisError('provider_unavailable')
-        self._path = path
+        self._path = Path(path)
+        self._timeout = timeout
+        self._version = _detect_version(self._path) or _VERIFIED_VERSION
         self._closed = Event()
 
     def capabilities(self):
-        return {'provider': AGY_PROVIDER, 'model': f'CLI {_VERIFIED_VERSION}',
-                'structured_output': False, 'tools': False, 'question_only': True}
+        return {'provider': AGY_PROVIDER, 'model': f'CLI {self._version}',
+                'structured_output': False, 'tools': False}
 
     def analyze(self, request, *, cancel):
-        if request.get('kind') != 'question' or request.get('evidence') != []:
-            raise AnalysisError('invalid_input')
-        question = request.get('question')
-        if not isinstance(question, str) or not 0 < len(question.strip()) <= 1200:
-            raise AnalysisError('invalid_input')
+        if self._closed.is_set():
+            raise AnalysisError('provider_closed')
         cancelled = RequestCancellation(cancel, self._closed)
         if cancelled.is_set():
             raise AnalysisError('cancelled')
-        if not _google_signed(self._path):
-            raise AnalysisError('provider_unavailable')
-
-        async def run():
-            with TemporaryDirectory(prefix='sma-agy-question-') as directory:
-                root = private_directory(directory)
-                work = private_directory(root / 'work').resolve()
-                env = _private_environment(root)
-                await verify_version(self._path, _VERIFIED_VERSION, cwd=work, env=env)
-                prompt = _PROMPT_PREFIX + json.dumps({'question': question}, ensure_ascii=False)
-                return await _headless_answer(self._path, work, env, prompt, cancelled)
-
-        try:
-            answer = asyncio.run(run())
-        except AnalysisError:
-            raise
-        except (ManagedProcessError, OSError, ValueError):
-            raise AnalysisError('provider_unavailable') from None
+        prompt = format_request_prompt(request)
+        env = _cli_environment()
+        with TemporaryDirectory(prefix='sma-agy-decision-') as directory:
+            root = private_directory(directory)
+            work = private_directory(root / 'work').resolve()
+            argv = [
+                str(self._path),
+                '-p', prompt,
+                '--disable-slash-commands',
+                '--effort', 'low',
+                '--print-timeout', f'{max(10, int(self._timeout - 5))}s',
+                '--output-format', 'text',
+            ]
+            rc, stdout, _stderr = run_cli_process(
+                argv, cwd=work, env=env, stdin_text=None,
+                timeout=self._timeout, cancelled=cancelled,
+            )
+            if cancelled.is_set():
+                raise AnalysisError('cancelled')
+            if rc != 0:
+                raise AnalysisError('provider_unavailable')
+            answer = sanitize_cli_answer(stdout)
         return {'schema_version': 1, 'scope_revision': request['scope_revision'], 'summary': answer,
                 'items': [], 'limitations': []}
 

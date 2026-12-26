@@ -531,7 +531,7 @@
   }
   class ConnectionMeter{
     constructor(now=0){this.reset(now);}
-    reset(now,retries=0){this.tx=0;this.rx=0;this.previousTx=0;this.previousRx=0;this.sampleAt=now;this.sessionAt=now;this.retries=retries;this.rtt=null;this.pongAt=null;}
+    reset(now,retries=0){this.tx=0;this.rx=0;this.previousTx=0;this.previousRx=0;this.sampleAt=now;this.sessionAt=now;this.retries=retries;this.rtt=null;this.pongAt=null;this._rttSamples=[];}
     sent(message){const bytes=messageBytes(message);this.tx+=bytes;return bytes;}
     received(message){const bytes=messageBytes(message);this.rx+=bytes;return bytes;}
     sample(now){
@@ -539,7 +539,16 @@
       const result=elapsed>0?{tx:Math.max(0,this.tx-this.previousTx)*1000/elapsed,rx:Math.max(0,this.rx-this.previousRx)*1000/elapsed}:{tx:0,rx:0};
       this.previousTx=this.tx;this.previousRx=this.rx;this.sampleAt=now;return result;
     }
-    pong(rtt,now){if(Number.isFinite(rtt)&&rtt>=0){this.rtt=rtt;this.pongAt=now;}}
+    pong(rtt,now){
+      if(Number.isFinite(rtt)&&rtt>=0){
+        this._rttSamples.push(rtt);
+        if(this._rttSamples.length>3)this._rttSamples.shift();
+        const sorted=[...this._rttSamples].sort((a,b)=>a-b);
+        // Report median of recent samples so one trans-Pacific TCP retransmit spike does not mask baseline RTT.
+        this.rtt=sorted[Math.floor((sorted.length-1)/2)];
+        this.pongAt=now;
+      }
+    }
     quality(now,phase){
       if(phase!=='connected')return {bars:0,label:{connecting:'连接中',reconnecting:'重连中','auth-failed':'验证失败',offline:'离线',unsupported:'协议不兼容'}[phase]||'未连接'};
       if(this.pongAt===null)return {bars:0,label:'等待测量'};

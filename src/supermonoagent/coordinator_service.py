@@ -47,7 +47,7 @@ class _Prepared(NamedTuple):
 
 
 class CoordinatorService:
-    def __init__(self, provider, store, *, alternatives=(), enabled=lambda: True, timeout=35.0):
+    def __init__(self, provider, store, *, alternatives=(), enabled=lambda: True, timeout=65.0):
         self.provider, self.store, self.enabled = provider, store, enabled
         self.profile = provider.capabilities()
         self._providers = {}

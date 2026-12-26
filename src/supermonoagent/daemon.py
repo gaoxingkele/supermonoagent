@@ -33,6 +33,11 @@ from .hub import Hub
 from .history_context import unpack_history_context, valid_stream_id
 from .task_events import TaskEventStore
 
+from .relay_stream import (
+    COMPRESS_MIN_BYTES,
+    is_control_lane_frame,
+    pack_fanout,
+)
 from .protocol import (
     OP_CLOSE,
     OP_DAEMON_LOGS,
@@ -139,6 +144,43 @@ class RelayUplinkScheduler:
                 else:
                     self._bulk.pop(phone_id, None)
                 return item
+            self._ready.clear()
+            await self._ready.wait()
+
+    async def get_batch(self) -> tuple[list[tuple[int, object]], bytes]:
+        """Pop the highest-priority frame, coalescing identical live frames across phones in strict per-phone FIFO order."""
+        while True:
+            if self._control:
+                phone_id, client, frame = self._control.popleft()
+                return [(phone_id, client)], frame
+            if self._live:
+                phone_id, client, frame = self._live.popleft()
+                targets = [(phone_id, client)]
+                if self._live:
+                    seen_pids = {phone_id}
+                    remaining: deque[tuple[int, object, bytes]] = deque()
+                    while self._live:
+                        pid, cli, other = self._live.popleft()
+                        if pid not in seen_pids and (other is frame or (len(other) == len(frame) and other == frame)):
+                            targets.append((pid, cli))
+                            seen_pids.add(pid)
+                        else:
+                            remaining.append((pid, cli, other))
+                            seen_pids.add(pid)
+                    self._live = remaining
+                return targets, frame
+            while self._bulk_order:
+                phone_id = self._bulk_order.popleft()
+                queue = self._bulk.get(phone_id)
+                if not queue:
+                    self._bulk.pop(phone_id, None)
+                    continue
+                item = queue.popleft()
+                if queue:
+                    self._bulk_order.append(phone_id)
+                else:
+                    self._bulk.pop(phone_id, None)
+                return [(item[0], item[1])], item[2]
             self._ready.clear()
             await self._ready.wait()
 
@@ -1803,16 +1845,22 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                         "machine": daemon.hub.machine,
                         "project": daemon.hub.project,
                         "flow_control": 1,
+                        "stream_fanout": 1,
+                        "control_channel": 1,
                     }))
                     ack = json.loads(await ws.recv())
                     if ack.get("op") != "ready":
                         raise RuntimeError(ack)
                     flow_control = ack.get("flow_control") == 1
+                    stream_fanout = ack.get("stream_fanout") == 1
+                    ctrl_token = str(ack.get("ctrl_token") or "") if ack.get("control_channel") == 1 else ""
+                    ctrl_ws_box: list[object | None] = [None]
                     generation = object()
                     daemon._relay_generations[url] = generation
                     daemon._relay_sockets[url] = ws
                     daemon.relay_live.add(url)
-                    LOGGER.info('relay_connected server=%s room=%s', log_endpoint(url), code)
+                    LOGGER.info('relay_connected server=%s room=%s fanout=%d ctrl=%d',
+                                log_endpoint(url), code, int(stream_fanout), int(bool(ctrl_token)))
                     daemon.publish_status()
                     uplink = RelayUplinkScheduler()
                     phones: dict[int, tuple[object, asyncio.Task]] = {}
@@ -1840,11 +1888,91 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                         await ws.send(json.dumps({"op": "disconnect", "id": phone_id,
                                                   "code": close_code, "reason": reason}))
 
+                    async def handle_phone_binary(phone_id: int, raw_frame: bytes) -> None:
+                        route = phones.get(phone_id)
+                        if route is None:
+                            return
+                        client = route[0]
+                        if not route_valid(phone_id, client):
+                            await disconnect(phone_id, "Relay authorization ended")
+                            return
+                        try:
+                            op, payload = unpack(raw_frame)
+                        except ProtocolError:
+                            return
+                        if op in (OP_FILE_TRANSFER, OP_ASSISTANT_CONTEXT, OP_JOURNAL):
+                            async def close_sidecar(close_code, phone_id=phone_id, attached=client):
+                                if phones.get(phone_id, (None,))[0] is attached:
+                                    await disconnect(phone_id, 'Invalid credentials', close_code)
+                            daemon.queue_sidecar_request(client, op, payload, close_sidecar)
+                            return
+                        frames, _close = await daemon._op(client, op, payload)
+                        if _close:
+                            await disconnect(phone_id, "Invalid credentials", _close)
+                            continue_noop = None
+                            return
+                        for frame in frames:
+                            daemon.hub._send(client, frame)
+
+                    async def control_lane() -> None:
+                        if not ctrl_token:
+                            return
+                        while daemon._relay_generations.get(url) is generation:
+                            try:
+                                async with websockets.connect(url, max_size=1024 * 1024) as cws:
+                                    await cws.send(json.dumps({
+                                        "op": "host_ctrl",
+                                        "code": code,
+                                        "ctrl_token": ctrl_token,
+                                    }))
+                                    cack = json.loads(await asyncio.wait_for(cws.recv(), timeout=8))
+                                    if cack.get("op") != "ready":
+                                        return
+                                    ctrl_ws_box[0] = cws
+                                    try:
+                                        async for cmsg in cws:
+                                            if isinstance(cmsg, str) or len(cmsg) < 5:
+                                                continue
+                                            cpid = struct.unpack_from("<I", cmsg)[0]
+                                            await handle_phone_binary(cpid, cmsg[4:])
+                                    finally:
+                                        if ctrl_ws_box[0] is cws:
+                                            ctrl_ws_box[0] = None
+                            except asyncio.CancelledError:
+                                return
+                            except Exception:
+                                ctrl_ws_box[0] = None
+                                await asyncio.sleep(1.5)
+
                     async def outbound() -> None:
                         while True:
-                            phone_id, client, frame = await uplink.get()
-                            if route_valid(phone_id, client) and daemon._queued_frame_current(client, frame):
-                                await ws.send(struct.pack("<I", phone_id) + frame)
+                            if stream_fanout and len(uplink._live) == 1 and not uplink._control:
+                                # Let sibling bridge coroutines woken in the same _flushed() tick deposit their frame.
+                                await asyncio.sleep(0)
+                            targets, frame = await uplink.get_batch()
+                            valid = [
+                                (pid, cli) for pid, cli in targets
+                                if route_valid(pid, cli) and daemon._queued_frame_current(cli, frame)
+                            ]
+                            if not valid:
+                                continue
+                            if len(valid) == 1 and is_control_lane_frame(frame):
+                                cws = ctrl_ws_box[0]
+                                framed = struct.pack("<I", valid[0][0]) + frame
+                                if cws is not None:
+                                    try:
+                                        await cws.send(framed)
+                                        continue
+                                    except Exception:
+                                        if ctrl_ws_box[0] is cws:
+                                            ctrl_ws_box[0] = None
+                                await ws.send(framed)
+                                continue
+                            if stream_fanout and (len(valid) > 1 or (len(frame) >= COMPRESS_MIN_BYTES and not is_control_lane_frame(frame))):
+                                await ws.send(pack_fanout([pid for pid, _ in valid], frame, compress=True))
+                            else:
+                                for pid, _ in valid:
+                                    await ws.send(struct.pack("<I", pid) + frame)
 
                     async def bridge(phone_id: int, client) -> None:
                         try:
@@ -1873,6 +2001,7 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
 
                     task = asyncio.create_task(outbound())
                     guard = asyncio.create_task(monitor())
+                    ctrl_task = asyncio.create_task(control_lane()) if ctrl_token else None
                     try:
                         async for message in ws:
                             if isinstance(message, str):
@@ -1921,29 +2050,7 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                             if len(message) < 5:
                                 continue
                             phone_id = struct.unpack_from("<I", message)[0]
-                            route = phones.get(phone_id)
-                            if route is None:
-                                continue
-                            client = route[0]
-                            if not route_valid(phone_id, client):
-                                await disconnect(phone_id, "Relay authorization ended")
-                                continue
-                            try:
-                                op, payload = unpack(message[4:])
-                            except ProtocolError:
-                                continue
-                            if op in (OP_FILE_TRANSFER, OP_ASSISTANT_CONTEXT, OP_JOURNAL):
-                                async def close_sidecar(close_code, phone_id=phone_id, attached=client):
-                                    if phones.get(phone_id, (None,))[0] is attached:
-                                        await disconnect(phone_id, 'Invalid credentials', close_code)
-                                daemon.queue_sidecar_request(client, op, payload, close_sidecar)
-                                continue
-                            frames, _close = await daemon._op(client, op, payload)
-                            if _close:
-                                await disconnect(phone_id, "Invalid credentials", _close)
-                                continue
-                            for frame in frames:
-                                daemon.hub._send(client, frame)
+                            await handle_phone_binary(phone_id, message[4:])
                     finally:
                         if daemon._relay_generations.get(url) is generation:
                             daemon._relay_generations.pop(url, None)
@@ -1951,12 +2058,15 @@ async def relay_uplink(daemon: Daemon, url: str, code: str, slot: str) -> None:
                             LOGGER.info('relay_disconnected server=%s', log_endpoint(url))
                         if daemon._relay_sockets.get(url) is ws:
                             daemon._relay_sockets.pop(url, None)
+                        ctrl_ws_box[0] = None
                         daemon.publish_status()
                         for phone_id in list(phones):
                             remove_route(phone_id, "Host uplink disconnected")
                         task.cancel()
                         guard.cancel()
-                        await asyncio.gather(task, guard, return_exceptions=True)
+                        if ctrl_task is not None:
+                            ctrl_task.cancel()
+                        await asyncio.gather(*(t for t in (task, guard, ctrl_task) if t is not None), return_exceptions=True)
                 except asyncio.CancelledError:
                     # Cancellation is an intentional host shutdown. Close before the client
                     # context manager interprets the exception as an internal error (1011).

@@ -1233,6 +1233,7 @@ class Hub:
         if not targets:
             return
         op = OP_SNAPSHOT if overflow else OP_OUTPUT
+        packed_cache: dict[tuple, bytes] = {}
         for client in targets:
             if session_id in client.pending_replays:
                 continue
@@ -1248,12 +1249,14 @@ class Hub:
                     continue
             chunk = data
             end = session.pump.flushed_position
+            chunk_offset = 0
             if client.multiplex and not overflow and end:
                 # A new subscriber's snapshot can already contain this pending batch.
                 seen = client.feed_offsets.get(session_id, 0)
                 if seen >= end:
                     continue
-                chunk = data[max(0, seen - (end - len(data))):]
+                chunk_offset = max(0, seen - (end - len(data)))
+                chunk = data[chunk_offset:]
                 client.feed_offsets[session_id] = end
             if client.multiplex and client.history_context:
                 try:
@@ -1261,10 +1264,14 @@ class Hub:
                         self._send_snapshot(client, session)
                         continue
                     else:
-                        context = session.pump.flushed_history_context()
-                        if client.history_resume:
-                            context.update(v=2, end_position=end, stream_id=session.pump.stream_id)
-                        frame = pack_history_context(session_id, context, chunk)
+                        cache_key = (client.history_resume, chunk_offset)
+                        frame = packed_cache.get(cache_key)
+                        if frame is None:
+                            context = session.pump.flushed_history_context()
+                            if client.history_resume:
+                                context.update(v=2, end_position=end, stream_id=session.pump.stream_id)
+                            frame = pack_history_context(session_id, context, chunk)
+                            packed_cache[cache_key] = frame
                 except ProtocolError:
                     self.fail_client(client, 'History output frame overflow; reconnect for bounded replay')
                     continue
