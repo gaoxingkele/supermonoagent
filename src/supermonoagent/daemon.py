@@ -1977,6 +1977,7 @@ async def log_daemon_status(daemon: Daemon, interval: float = 15) -> None:
     while True:
         if daemon.file_receiver is not None:
             await daemon._sidecar_io(daemon.file_receiver.expire)
+        daemon.hub.save_terminal_memory()
         LOGGER.info('heartbeat uptime_seconds=%d windows=%d terminals=%d clients=%d relays_online=%d relays_configured=%d',
                     int(time.monotonic()-started), len(daemon.hub.windows), len(daemon.hub.sessions),
                     len(daemon.hub.clients), len(daemon.relay_live), len(daemon.relay_targets))

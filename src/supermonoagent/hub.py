@@ -29,6 +29,12 @@ from .protocol import (
 from .pty import PtyClosed, PtyCloseError, WinPty, default_cwd, shell_command
 from .pump import FullRepaintDeduplicator, OutputPump
 from .history_context import pack_history_context
+from .session_memory import (
+    InputCommandTracker,
+    TerminalMemoryStore,
+    classify_submitted_command,
+    extract_cwd_from_output,
+)
 from .task_events import DEFAULT_SUMMARY, TaskEventStore, TaskStateDetector
 
 
@@ -55,6 +61,9 @@ class Session:
     managed_snapshot: Callable | None = field(default=None, repr=False)
     worker: dict | None = field(default=None, repr=False)
     reader_done: threading.Event = field(default_factory=threading.Event, repr=False)
+    last_cwd: str = ""
+    last_command: str = ""
+    input_tracker: InputCommandTracker = field(default_factory=InputCommandTracker, repr=False)
 
 
 @dataclass
@@ -187,12 +196,59 @@ class Hub:
         self.decorate_catalog = None
         self.machine = ""
         self.project = "默认"
+        self.terminal_memory: TerminalMemoryStore | None = None
         self._ensure_default()
 
     def set_identity(self, machine: str, project: str) -> None:
         """Name this computer and the one project it belongs to. Windows stay here."""
         self.machine = str(machine or "")[:40]
         self.project = str(project or "默认")[:40] or "默认"
+        if self.terminal_memory is not None:
+            self.terminal_memory.machine = self.machine or self.terminal_memory.machine
+
+    def _observe_input(self, session: Session, data: bytes) -> None:
+        try:
+            current_cwd = session.last_cwd or session.cwd
+            changed = False
+            for line in session.input_tracker.feed(data):
+                new_cwd, tool_cmd = classify_submitted_command(current_cwd, line)
+                if new_cwd and new_cwd != session.last_cwd:
+                    session.last_cwd = new_cwd
+                    current_cwd = new_cwd
+                    changed = True
+                if tool_cmd and tool_cmd != session.last_command:
+                    session.last_command = tool_cmd
+                    changed = True
+            if changed:
+                self.save_terminal_memory()
+        except Exception:
+            pass
+
+    def save_terminal_memory(self, *, force: bool = False) -> None:
+        if not self.persist and not force:
+            return
+        try:
+            entries = []
+            for window in list(self.windows.values()):
+                for session in list(window.sessions.values()):
+                    entries.append({
+                        "window_id": window.id,
+                        "window_title": window.title,
+                        "session_id": session.id,
+                        "shell": session.shell,
+                        "cwd": session.last_cwd or session.cwd,
+                        "tool": session.task_detector.app or session.provider or "",
+                        "command": session.last_command,
+                    })
+            if not entries:
+                return
+            if self.terminal_memory is None:
+                self.terminal_memory = TerminalMemoryStore(machine=self.machine)
+            elif self.machine:
+                self.terminal_memory.machine = self.machine
+            self.terminal_memory.save(entries, force=force)
+        except Exception:
+            pass
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
@@ -416,6 +472,7 @@ class Hub:
             return
         window.title = label
         self._catalog()
+        self.save_terminal_memory()
 
     def autotitle(self, window_id: str) -> None:
         window = self.windows.get(window_id or "")
@@ -428,6 +485,7 @@ class Hub:
             return
         window.title = short_title(session.shell, session.pump.snapshot())
         self._catalog()
+        self.save_terminal_memory()
 
     def set_tab_theme(self, window_id: str, theme: str) -> None:
         window = self.windows.get(window_id)
@@ -495,6 +553,7 @@ class Hub:
             shell=shell,
             cwd=workdir,
             pty=pty,
+            last_cwd=workdir,
         )
         session.pump.mark_grid(session.cols, session.rows)
         if self.journals is not None:
@@ -512,6 +571,7 @@ class Hub:
         self.sessions[session.id] = session
         threading.Thread(target=self._read, args=(session,), name=f"pty-{session.id}", daemon=True).start()
         self._catalog()
+        self.save_terminal_memory()
         return session
 
     def add_managed_session(self, session: Session, *, group_id: str, title: str) -> None:
@@ -563,6 +623,7 @@ class Hub:
             if self.view(client) is session:
                 session.repaint_filter.reset()
                 session.pty.write(data)
+                self._observe_input(session, data)
 
     def set_subscriptions(self, client: Client, session_ids: list[str], *, replay: bool = True,
                           history_after: dict | None = None) -> None:
@@ -724,6 +785,7 @@ class Hub:
                 return False
             session.repaint_filter.reset()
             session.pty.write(data)
+            self._observe_input(session, data)
         return True
 
     def resize_session(self, client: Client, session_id: str, cols: int, rows: int, take_control: bool = False) -> bool:
@@ -993,8 +1055,13 @@ class Hub:
             return
         previous_app = session.task_detector.app
         completed = session.task_detector.feed(data)
+        detected_cwd = extract_cwd_from_output(data)
+        if detected_cwd and detected_cwd != session.last_cwd:
+            session.last_cwd = detected_cwd
+            self.save_terminal_memory()
         if session.task_detector.app != previous_app:
             self._catalog()
+            self.save_terminal_memory()
         window = self.windows.get(session.window_id)
         group = self.groups.get(window.group_id) if window is not None else None
         if group is None:

@@ -76,15 +76,29 @@
   const presentationProfiles=new WeakMap();
   const neutralPresentationRGB=new Set(['foreground','black','white','brightBlack','brightWhite'].map(key=>parseInt(commonAgentProfile.theme[key].slice(1),16)));
   const codeKeywordPattern='\\b(?:const|let|var|function|async|await|class|def|import|from|return|export|interface|type|public|private|static|void|new|throw|try|catch)\\b';
+  const unifiedPresentationTokens=Object.freeze([
+    {pattern:'^[ \\t]*[❯›>][ \\t]+\\S[^\\n]*',flags:'gu',color:'#82cfff'},
+    {pattern:'^[ \\t]*(?:\\d+[ \\t]+\\+[^\\n]*|│[ \\t]*\\+[^\\n]*|\\+{3}[ \\t]+\\S[^\\n]*)',flags:'gu',color:'#98c379'},
+    {pattern:'^[ \\t]*(?:\\d+[ \\t]+-[^\\n]*|│[ \\t]*-[^\\n]*|-{3}[ \\t]+\\S[^\\n]*)',flags:'gu',color:'#e06c75'},
+    {pattern:'^[ \\t]*(?:│[ \\t]*)?@@[^@\\n]+@@',flags:'gu',color:'#56b6c2'},
+    {pattern:'https?://[^\\s<>"\'\\x60]+',flags:'giu',color:'#56b6c2'},
+    {pattern:'(?:^[ \\t]*[⏺●•][ \\t]+)?\\b(?:Read|Write|Edit|MultiEdit|Update|Bash|Task|Glob|Grep|Search|WebSearch|WebFetch|Fetch|List|Agent|Skill|MCP|TodoWrite|NotebookEdit|Shell|Execute|Exec|Run|View|Create|StrReplace|ApplyPatch|KillShell|BashOutput)(?:\\s*\\(|\\s*:)',flags:'giu',color:'#c678dd'},
+    {pattern:'^[ \\t]*⎿(?:[ \\t]+(?:Read|Wrote|Updated|Edited|Found|Listed|Searched|Running|Waiting|Interrupted|Done|No matches)\\b)?',flags:'gu',color:'#56b6c2'},
+    {pattern:'\\b(?:Ran|Running|Explored|Updated|Edited|Thinking|Working|Plan|Planning|Codex|Claude|Kimi|Grok|Cursor|Hermes)\\b',flags:'giu',color:'#82cfff'},
+    {pattern:'\\b(?:cmd(?:\\.exe)?|powershell(?:\\.exe)?|pwsh|bash|git|python3?|pytest|node|npm|pnpm|yarn|cargo|docker|ssh|curl|adb)\\b',flags:'giu',color:'#56b6c2'},
+    {pattern:'[✓✔]|\\bAdded[ \\t]+\\d+[ \\t]+lines?\\b',flags:'gu',color:'#98c379'},
+    {pattern:'[✗✘]|\\bremoved[ \\t]+\\d+[ \\t]+lines?\\b|\\[exit [1-9]\\d*\\]',flags:'gu',color:'#e06c75'},
+    {pattern:'(?:警告)|\\b(?:Warning|Caution)\\b',flags:'giu',color:'#e5c07b'},
+  ]);
   function presentationPolicy(profile=commonAgentProfile,actualAgent='auto'){
     profile=validateAgentProfile(profile);
     let shared=presentationProfiles.get(profile);
     if(!shared){
       const seen=new Set(),tokens=[...profile.tokens,...commonAgentProfile.tokens,
-        {pattern:codeKeywordPattern,flags:'gu',color:'#c678dd'}]
+        {pattern:codeKeywordPattern,flags:'gu',color:'#c678dd'},...unifiedPresentationTokens]
         .filter(token=>{const key=token.pattern+'\0'+token.flags;if(seen.has(key))return false;seen.add(key);return true;}).slice(0,32);
       // Keep the original CLI's recognition rules and label. This derived
-      // profile changes presentation, never executable identity or controls.
+      // profile unifies visual presentation across all windows without changing identity or controls.
       shared=validateAgentProfile({id:profile.id,label:profile.label,theme:{...commonAgentProfile.theme},tokens});presentationProfiles.set(profile,shared);
     }
     return {actualAgent,profile:shared,terminalOptions:{theme:{...commonAgentProfile.theme},cursorStyle:'block',cursorBlink:false,
@@ -277,12 +291,10 @@
           const max=Math.max(...channels),min=Math.min(...channels);
           neutral=max===min||neutralPresentationRGB.has(value)||(min>=140&&max-min<=10);
         }
-        if(profile.id==='claude-code'){
-          if(cell.isBgPalette?.()){const bg=cell.getBgColor?.();promptBg=bg>=233&&bg<=239;}
-          else if(cell.isBgRGB?.()){
-            const bg=cell.getBgColor?.(),bc=[bg>>>16&255,bg>>>8&255,bg&255],bmax=Math.max(...bc),bmin=Math.min(...bc);
-            promptBg=bmax>=22&&bmax<=78&&bmax-bmin<=8;
-          }
+        if(cell.isBgPalette?.()){const bg=cell.getBgColor?.();promptBg=bg>=233&&bg<=239;}
+        else if(cell.isBgRGB?.()){
+          const bg=cell.getBgColor?.(),bc=[bg>>>16&255,bg>>>8&255,bg&255],bmax=Math.max(...bc),bmin=Math.min(...bc);
+          promptBg=bmax>=22&&bmax<=78&&bmax-bmin<=8;
         }
       }
       const eligible=(cell.isFgDefault()||neutral)&&(cell.isBgDefault()||promptBg)&&!cell.isInverse()&&!cell.isInvisible()&&!cell.isDim();
@@ -310,13 +322,13 @@
     for(const {expression,color} of compiledProfiles.get(profile)){
       // Generic words such as "return" are code only with code-shaped context.
       if(expression.source===codeKeywordPattern&&!/[=;{}()]|^\s*(?:import\s+[\w.*]+|from\s+[\w.]+\s+import|(?:def|class)\s+\w+.*:)/.test(text))continue;
-      const promptRule=expression.source.startsWith('^[ \\t]*[❯>]');
+      const promptRule=expression.source.startsWith('^[ \\t]*[❯');
       for(const match of text.matchAll(expression)){
       const matched=match[0].replace(/[ \t]+$/,'');
       if(!matched)continue;
       const start=columns[match.index],end=columns[match.index+matched.length];
       if(promptRule){
-        const prefix=/^[ \t]*[❯>][ \t]+/.exec(matched);
+        const prefix=/^[ \t]*[❯›>][ \t]+/.exec(matched);
         if(!prefix||prefix[0].length>=matched.length)continue;
         let hasPlainBody=false;
         for(let i=prefix[0].length;i<matched.length;i++){
@@ -338,7 +350,7 @@
     const rowCache=new Map();
     const remove=entry=>{for(const decoration of entry.decorations)decoration.dispose();entry.marker.dispose();};
     function clear(){for(const entry of entries)remove(entry);entries=[];rowCache.clear();}
-    const isPromptHead=(line,spans)=>profile.id==='claude-code'&&spans.some(s=>s.foregroundColor==='#82cfff')&&/^[ \t]*[❯>][ \t]+\S/.test(line.translateToString?.(true)||'');
+    const isPromptHead=(line,spans)=>presentationStyle==='codex'&&spans.some(s=>s.foregroundColor==='#82cfff')&&/^[ \t]*[❯›>][ \t]+\S/.test(line.translateToString?.(true)||'');
     function rowKey(line,cols,continuationBlue){
       const limit=Math.min(500,Math.max(0,Math.floor(cols)||0));
       let text='',styleHash=continuationBlue?17:31;
@@ -350,10 +362,8 @@
         if(presentationStyle==='codex'){
           if(cell.isFgPalette?.())flags|=32|((cell.getFgColor()&511)<<8);
           else if(cell.isFgRGB?.())styleHash=(Math.imul(styleHash,33)^(cell.getFgColor()|0))|0;
-          if(profile.id==='claude-code'){
-            if(cell.isBgPalette?.())flags|=64|((cell.getBgColor?.()&511)<<18);
-            else if(cell.isBgRGB?.())styleHash=(Math.imul(styleHash,37)^(cell.getBgColor?.()|0))|0;
-          }
+          if(cell.isBgPalette?.())flags|=64|((cell.getBgColor?.()&511)<<18);
+          else if(cell.isBgRGB?.())styleHash=(Math.imul(styleHash,37)^(cell.getBgColor?.()|0))|0;
         }
         styleHash=(Math.imul(styleHash,31)^flags)|0;
       }
@@ -386,7 +396,7 @@
         while(inputEnd+1<upper){const line=lineAt(inputEnd+1);if(line&&!line.isWrapped)break;inputEnd++;}
       }
       let wrappedPrompt=false;
-      if(profile.id==='claude-code'&&!(visibleStart>=inputStart&&visibleStart<=inputEnd)&&lineAt(visibleStart)?.isWrapped){
+      if(presentationStyle==='codex'&&!(visibleStart>=inputStart&&visibleStart<=inputEnd)&&lineAt(visibleStart)?.isWrapped){
         for(let r=visibleStart-1;r>=lower;r--){
           if(r>=inputStart&&r<=inputEnd)break;
           const ctx=lineAt(r);if(!ctx)break;
