@@ -154,6 +154,60 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
 .cockpit-live-advice-text{margin:0;white-space:pre-wrap;color:#ebf0ff;user-select:text}
 .cockpit-live-advice-actions{display:flex;gap:6px;flex-wrap:wrap}
 .cockpit-live-advice-actions button{border:1px solid #556591;border-radius:6px;min-height:23px;padding:1px 8px;font-size:11px;background:#303d61;color:#ebf0ff}
+.cockpit-advice-backdrop{position:fixed;inset:0;z-index:95;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(6,10,18,.72);backdrop-filter:blur(3px)}
+.cockpit-advice-backdrop[hidden]{display:none}
+.cockpit-advice-dialog{width:min(760px,94vw);max-height:88vh;display:flex;flex-direction:column;background:#161d27;color:#e7eef7;border:1px solid #3c4f69;border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.65);overflow:hidden}
+.cockpit-advice-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;background:#1b2432;border-bottom:1px solid #314157;flex-wrap:wrap}
+.cockpit-advice-head-title{min-width:0;flex:1}
+.cockpit-advice-head-title h3{margin:0;font-size:15px;font-weight:650;color:#eef4ff}
+.cockpit-advice-head-title p{margin:2px 0 0;font-size:11px;color:#9eb0c9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cockpit-advice-head-tools{display:flex;align-items:center;gap:6px;flex:none}
+.cockpit-advice-head-tools select,.cockpit-advice-head-tools button{border:1px solid #3e526e;border-radius:7px;background:#222e40;color:#e7eef7;font-size:12px;min-height:29px;padding:3px 9px}
+.cockpit-advice-head-tools button:hover:enabled{background:#2d3e57;border-color:#5f83b5}
+.cockpit-advice-close{min-width:30px;font-size:16px;line-height:1;padding:0 7px}
+.cockpit-advice-status-wrap{flex:none;padding:8px 16px 0}
+.cockpit-advice-status-box{padding:6px 10px;border:1px solid #304159;border-radius:8px;background:#101620;height:4.9em;min-height:4.9em;max-height:4.9em;overflow-y:auto;scroll-behavior:smooth}
+.cockpit-advice-status-box[data-state=loading]{border-color:#4b74b8;background:#111a2b}
+.cockpit-advice-status-box[data-state=ok]{border-color:#2f6348}
+.cockpit-advice-status-box[data-state=err]{border-color:#8a434d;background:#241619}
+.cockpit-advice-status-log{display:flex;flex-direction:column;gap:2px;font-size:11px;line-height:1.45;color:#b8c7dc}
+.cockpit-advice-status-line{display:flex;align-items:flex-start;gap:6px;overflow-wrap:anywhere}
+.cockpit-advice-status-line.is-active{color:#dbeafe;font-weight:500}
+.cockpit-advice-status-line.is-ok{color:#9be7b9}
+.cockpit-advice-status-line.is-err{color:#fca5a5}
+.cockpit-advice-dot{flex:none;width:6px;height:6px;margin-top:5px;border-radius:50%;background:#60a5fa}
+@keyframes cockpit-advice-pulse{50%{opacity:.25}}
+.cockpit-advice-status-box[data-state=loading] .cockpit-advice-status-line:last-child .cockpit-advice-dot{background:#5edc8b;animation:cockpit-advice-pulse .9s ease-in-out infinite}
+.cockpit-advice-status-line.is-ok .cockpit-advice-dot{background:#5edc8b}
+.cockpit-advice-status-line.is-err .cockpit-advice-dot{background:#f87171}
+.cockpit-advice-body{flex:1;min-height:0;overflow-y:auto;padding:10px 16px 14px;display:grid;gap:10px;align-content:start}
+.cockpit-advice-card{border:1px solid #2e3d52;border-radius:9px;background:#1b2431;padding:9px 11px;display:grid;gap:6px}
+.cockpit-advice-card label{font-size:11px;color:#9eb0c9;font-weight:600}
+.cockpit-advice-title-row{display:flex;align-items:center;gap:8px}
+.cockpit-advice-title-row input{flex:1;min-width:0;padding:6px 9px;border:1px solid #3a4c66;border-radius:6px;background:#111720;color:#eef4ff;font-size:13px}
+.cockpit-advice-title-row button{flex:none;min-height:31px;padding:4px 12px;border:1px solid #4a689c;border-radius:6px;background:#263b5e;color:#e6f0ff;font-size:12px;font-weight:600}
+.cockpit-advice-title-row button:hover:enabled{background:#314d7b}
+.cockpit-advice-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+@media (max-width:620px){.cockpit-advice-grid{grid-template-columns:1fr}}
+.cockpit-advice-kv{border:1px solid #2c3a4e;border-radius:8px;background:#151d28;padding:7px 9px;display:grid;gap:3px}
+.cockpit-advice-kv.is-wide{grid-column:1/-1}
+.cockpit-advice-kv.is-discussion{border-color:#445a82;background:#1a2436}
+.cockpit-advice-kv strong{font-size:11px;color:#9ec5fe;font-weight:600}
+.cockpit-advice-kv p{margin:0;font-size:12px;line-height:1.5;color:#e8eff9;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.cockpit-advice-research summary{cursor:pointer;font-size:12px;font-weight:600;color:#b8d7ff}
+.cockpit-advice-list{margin:6px 0 0;padding-left:18px;display:grid;gap:5px;font-size:12px;line-height:1.45;color:#dce8f7}
+.cockpit-advice-list li{overflow-wrap:anywhere;user-select:text}
+.cockpit-advice-list strong{color:#f3f7ff}
+.cockpit-advice-list a{color:#8cc2ff;text-decoration:underline}
+.cockpit-advice-prompt-box{display:grid;gap:5px}
+.cockpit-advice-prompt-box label{font-size:12px;color:#b6c6dc;font-weight:600}
+.cockpit-advice-prompt-box textarea{width:100%;min-height:120px;max-height:30vh;resize:vertical;padding:8px 10px;border:1px solid #3d506b;border-radius:8px;background:#101620;color:#eef4ff;font:13px/1.55 inherit;box-sizing:border-box}
+.cockpit-advice-foot{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 16px;background:#1b2432;border-top:1px solid #314157;flex-wrap:wrap}
+.cockpit-advice-foot button{min-height:33px;padding:5px 14px;border-radius:7px;border:1px solid #485e7e;background:#243349;color:#e8f0ff;font-size:12px;font-weight:600}
+.cockpit-advice-foot button:hover:enabled{background:#2f4463}
+.cockpit-advice-foot .cockpit-advice-send{background:#d8eadf;color:#11261a;border-color:#b5d6c1}
+.cockpit-advice-foot .cockpit-advice-send:hover:enabled{background:#c5e1d0}
+.cockpit-advice-foot button:disabled,.cockpit-advice-head-tools button:disabled,.cockpit-advice-title-row button:disabled{opacity:.55}
 .cockpit-feed-actions{display:flex;flex-wrap:wrap;gap:5px}
 .cockpit-feed-message-action{justify-self:start;margin-inline-start:33px;padding:2px 4px;min-height:23px;color:#a9c7fc;font-size:11px}
 .cockpit-feed-advice{justify-self:end;max-width:calc(100% - 20px);background:var(--chat-advice);border:1px solid #3d4971;border-radius:12px 5px 12px 12px;padding:8px 10px;line-height:1.5}
@@ -262,7 +316,7 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
   }
 
   function install({stage,menu,target,waitForTarget,openTarget,openArchive,bindTarget,copy,fit,openLocalAgy,
-    liveWindows,openLiveWindow,setLiveMonitoring,refreshLiveWindows,
+    liveWindows,openLiveWindow,collectLiveDialogue,renameLiveWindow,setLiveMonitoring,refreshLiveWindows,
     initiallyOpen=false,native=()=>root.pywebview?.api}){
     const hasLiveMode=typeof liveWindows==='function'&&typeof openLiveWindow==='function';
     const toggle=button('终端群聊',()=>setOpen(dock.hidden));
@@ -906,13 +960,13 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       });
       const retryBtn=button('刷新总结',()=>retryLiveSummary(sid,card.cKey));
       retryBtn.className='cockpit-live-retry';
-      const suggestBtn=button('智能建议',()=>void requestLiveSmartAdvice(sid));
+      const suggestBtn=button('智能建议',()=>void openDesktopAdviceModal(sid));
       suggestBtn.className='cockpit-live-suggest';
       suggestBtn.hidden=true;
       const toolsRow=node('div',undefined,'cockpit-live-card-tools');
       toolsRow.append(rawBox,suggestBtn,retryBtn);
       const adviceHead=node('div',undefined,'cockpit-live-advice-head');
-      const adviceTitle=node('strong','下一步智能建议 · metaRSI');
+      const adviceTitle=node('strong','下一步目标优化建议');
       const adviceStatus=node('span','');
       const adviceCloseBtn=button('×',()=>{
         liveAdviceCache.delete(sid);
@@ -927,6 +981,14 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       adviceHeadRight.append(adviceStatus,adviceCloseBtn);
       adviceHead.append(adviceTitle,adviceHeadRight);
       const adviceText=node('p','','cockpit-live-advice-text');
+      const adviceOpenModalBtn=button('查看讨论弹窗',()=>void openDesktopAdviceModal(sid,{preferCached:true}));
+      const adviceRenameBtn=button('应用建议名',()=>{
+        const suggested=String(card.suggestedTitle||'').trim();
+        if(!suggested)return;
+        const ok=typeof renameLiveWindow==='function'&&renameLiveWindow(sid,suggested);
+        adviceStatus.textContent=ok?('已应用窗口名：'+suggested):'修改窗口名失败，请检查连接';
+      });
+      adviceRenameBtn.hidden=true;
       const adviceCopyBtn=button('复制建议',async()=>{
         const text=String(card.adviceContent||'').trim();
         if(!text)return;
@@ -957,12 +1019,12 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
           :(copied?(switched?'已复制提示词文本，请粘贴到输入框':'已复制提示词文本（窗口未切换）'):'复制失败，请手动选中复制');
       });
       const adviceActions=node('div',undefined,'cockpit-live-advice-actions');
-      adviceActions.append(adviceCopyBtn);
+      adviceActions.append(adviceOpenModalBtn,adviceCopyBtn,adviceRenameBtn);
       const adviceBox=node('div',undefined,'cockpit-live-advice');
       adviceBox.hidden=true;
       adviceBox.append(adviceHead,adviceText,adviceActions);
       article.append(authorLine,jump,toolsRow,adviceBox);
-      card={sid,cKey:'',adviceContent:'',article,avatar,speakerStrong,activeTag,badge,timeNode,readMark,bodyNode,jump,rawBox,rawText,retryBtn,suggestBtn,toolsRow,adviceBox,adviceStatus,adviceText,adviceCopyBtn,adviceActions};
+      card={sid,cKey:'',adviceContent:'',suggestedTitle:'',article,avatar,speakerStrong,activeTag,badge,timeNode,readMark,bodyNode,jump,rawBox,rawText,retryBtn,suggestBtn,toolsRow,adviceBox,adviceStatus,adviceText,adviceOpenModalBtn,adviceCopyBtn,adviceRenameBtn,adviceActions};
       liveCardNodes.set(sid,card);
       return card;
     }
@@ -990,7 +1052,387 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       return map[code]||(code?'生成智能建议失败（'+code+'），请稍后重试。':'生成智能建议失败，请稍后重试。');
     }
 
-    async function requestLiveSmartAdvice(sid){
+    function resolveRelayAdviceEndpoint(item){
+      const ws=root.smaWorkspace;
+      let relayOrigin='', token='', room=String(item?.room||'').trim();
+      const baseOrigin=/^https?:\/\//i.test(String(root.location?.origin||''))?root.location.origin:'https://127.0.0.1';
+      const readStore=(getter,k)=>{try{return getter()?.getItem?.(k)||'';}catch{return '';}};
+      if(ws?.connections){
+        const preferredHost=ws.connections.get?.(item?.hostId);
+        const ordered=preferredHost?[preferredHost,...ws.connections.values()]:[...ws.connections.values()];
+        for(const host of ordered){
+          if(!host?.config?.relay||!host?.config?.token)continue;
+          try{
+            const u=new URL(host.config.relay,baseOrigin);
+            if(!['localhost','127.0.0.1','[::1]','::1'].includes(u.hostname)){
+              relayOrigin=(u.protocol==='ws:'?'http:':'https:')+'//'+u.host;
+              token=host.config.token;
+              if(!room)room=String(host.config.code||host.identity?.room||'').trim();
+              break;
+            }
+          }catch{}
+        }
+      }
+      if(!relayOrigin){
+        const def=doc.getElementById('default-relay')?.value||'';
+        if(def){
+          try{
+            const u=new URL(def,baseOrigin);
+            relayOrigin=(u.protocol==='ws:'?'http:':'https:')+'//'+u.host;
+          }catch{}
+        }
+      }
+      if(!token){
+        token=readStore(()=>root.sessionStorage,'sma.workspace.token')||readStore(()=>root.localStorage,'sma.workspace.token');
+      }
+      if(!token){
+        try{
+          const profiles=JSON.parse(readStore(()=>root.localStorage,'sma.workspace.relay-profiles')||'[]');
+          for(const p of profiles){
+            const t=readStore(()=>root.sessionStorage,'sma.workspace.profile-token.'+p.id)||readStore(()=>root.localStorage,'sma.workspace.profile-token.'+p.id);
+            if(t){token=t;break;}
+          }
+        }catch{}
+      }
+      if(!relayOrigin||!token)return null;
+      return {url:relayOrigin+'/advice/api/v1/suggest',token,room:room||'desktop-local'};
+    }
+
+    const DESKTOP_ADVICE_PROVIDER_KEY='sma.desktop.advice.provider.v1';
+    let adviceModal=null, adviceModalSid='', adviceModalTimer=null, adviceModalStartedAt=0;
+
+    function stopAdviceModalProgress(){
+      clearInterval(adviceModalTimer);adviceModalTimer=null;
+    }
+    function ensureDesktopAdviceModal(){
+      if(adviceModal)return adviceModal;
+      if(!doc?.body?.append)return null;
+      const backdrop=node('div',undefined,'cockpit-advice-backdrop');
+      backdrop.id='cockpit-advice-modal';
+      backdrop.hidden=true;
+      const dialog=node('div',undefined,'cockpit-advice-dialog');
+      dialog.setAttribute('role','dialog');
+      dialog.setAttribute('aria-modal','true');
+      dialog.setAttribute('aria-label','三智能体讨论与目标优化建议');
+
+      const head=node('div',undefined,'cockpit-advice-head');
+      const headTitle=node('div',undefined,'cockpit-advice-head-title');
+      const h3=node('h3','三智能体讨论与目标优化建议');
+      const targetSub=node('p','');
+      headTitle.append(h3,targetSub);
+
+      const headTools=node('div',undefined,'cockpit-advice-head-tools');
+      const provSelect=doc.createElement('select');
+      provSelect.setAttribute('aria-label','选择协调模型');
+      for(const [val,lbl] of [['auto','自动（DeepSeek 优先）'],['deepseek','DeepSeek'],['qwen','千问'],['gpt','GPT'],['glm','GLM']]){
+        const opt=doc.createElement('option');opt.value=val;opt.textContent=lbl;provSelect.append(opt);
+      }
+      try{
+        const saved=root.localStorage?.getItem(DESKTOP_ADVICE_PROVIDER_KEY);
+        if(saved&&[...provSelect.options].some(o=>o.value===saved))provSelect.value=saved;
+      }catch{}
+      const refreshBtn=button('重新生成',()=>{
+        if(adviceModalSid)void requestLiveSmartAdvice(adviceModalSid,{provider:provSelect.value,force:true,openModal:true});
+      });
+      const closeBtn=button('×',()=>closeDesktopAdviceModal());
+      closeBtn.className='cockpit-advice-close';
+      closeBtn.setAttribute('aria-label','关闭弹窗');
+      headTools.append(provSelect,refreshBtn,closeBtn);
+      head.append(headTitle,headTools);
+
+      const statusWrap=node('div',undefined,'cockpit-advice-status-wrap');
+      const statusBox=node('div',undefined,'cockpit-advice-status-box');
+      statusBox.setAttribute('role','status');
+      statusBox.setAttribute('aria-live','polite');
+      statusBox.dataset.state='idle';
+      const statusLog=node('div',undefined,'cockpit-advice-status-log');
+      statusBox.append(statusLog);
+      statusWrap.append(statusBox);
+
+      const body=node('div',undefined,'cockpit-advice-body');
+
+      const titleCard=node('div',undefined,'cockpit-advice-card');
+      const titleLbl=node('label','建议窗口名称');
+      const titleRow=node('div',undefined,'cockpit-advice-title-row');
+      const titleInput=doc.createElement('input');
+      titleInput.type='text';titleInput.maxLength=40;titleInput.placeholder='由 3 智能体根据对话自动生成窗口名';
+      const applyTitleBtn=button('应用改名',()=>{
+        const newTitle=String(titleInput.value||'').trim();
+        if(!newTitle||Array.from(newTitle).length>40||/[\x00-\x1f\x7f]/.test(newTitle)){
+          appendDesktopAdviceLine('请输入 1–40 个字符的有效窗口名称。','is-err','err');return;
+        }
+        const ok=typeof renameLiveWindow==='function'&&renameLiveWindow(adviceModalSid,newTitle);
+        if(ok){
+          appendDesktopAdviceLine('✓ 已提交窗口改名：'+newTitle,'is-ok','ok');
+          const cached=liveAdviceCache.get(adviceModalSid);
+          if(cached)cached.suggestedTitle=newTitle;
+        }else{
+          appendDesktopAdviceLine('修改窗口名称失败，请检查窗口连接。','is-err','err');
+        }
+      });
+      titleRow.append(titleInput,applyTitleBtn);
+      titleCard.append(titleLbl,titleRow);
+
+      const grid=node('div',undefined,'cockpit-advice-grid');
+      grid.hidden=true;
+      const mkKv=(label,cls='')=>{
+        const box=node('div',undefined,'cockpit-advice-kv'+(cls?' '+cls:''));
+        const st=node('strong',label);
+        const p=node('p','');
+        box.append(st,p);
+        return {box,p};
+      };
+      const kvGoal=mkKv('当前目标');
+      const kvProgress=mkKv('当前进展');
+      const kvDirection=mkKv('优化方向','is-wide');
+      const kvDiscussion=mkKv('三智能体讨论收敛','is-wide is-discussion');
+      grid.append(kvGoal.box,kvProgress.box,kvDirection.box,kvDiscussion.box);
+
+      const researchBox=doc.createElement('details');
+      researchBox.className='cockpit-advice-card cockpit-advice-research';
+      researchBox.hidden=true;
+      const researchSummary=node('summary','新 Idea 与论文参考');
+      const ideasList=doc.createElement('ul');ideasList.className='cockpit-advice-list';
+      const papersList=doc.createElement('ul');papersList.className='cockpit-advice-list';
+      researchBox.append(researchSummary,ideasList,papersList);
+
+      const promptBox=node('div',undefined,'cockpit-advice-prompt-box');
+      const promptLbl=node('label','下一步可执行指令（可自由编辑确认后填入或直接发送）');
+      const promptArea=doc.createElement('textarea');
+      promptArea.rows=6;promptArea.placeholder='三智能体协作完成后将在此填入最优可执行指令…';
+      promptBox.append(promptLbl,promptArea);
+
+      body.append(titleCard,grid,researchBox,promptBox);
+
+      const foot=node('div',undefined,'cockpit-advice-foot');
+      const copyBtn=button('复制指令',async()=>{
+        const clean=sanitizePromptText(promptArea.value,16000);
+        if(!clean){appendDesktopAdviceLine('建议指令为空，无法复制。','is-err','err');return;}
+        let ok=false;
+        try{
+          if(typeof copy==='function')ok=Boolean(await copy(clean));
+          else if(typeof root.navigator?.clipboard?.writeText==='function'){await root.navigator.clipboard.writeText(clean);ok=true;}
+        }catch{}
+        appendDesktopAdviceLine(ok?'✓ 已复制编辑后的指令到剪贴板。':'复制失败，请手动全选复制。',ok?'is-ok':'is-err',ok?'ok':'err');
+      });
+      const fillBtn=button('填入对应窗口输入框',()=>applyDesktopModalAdvice(false));
+      const sendBtn=button('填入并直接发送',()=>applyDesktopModalAdvice(true));
+      sendBtn.className='cockpit-advice-send';
+      foot.append(copyBtn,fillBtn,sendBtn);
+
+      dialog.append(head,statusWrap,body,foot);
+      backdrop.append(dialog);
+      doc.body.append(backdrop);
+
+      backdrop.addEventListener('click',ev=>{if(ev.target===backdrop)closeDesktopAdviceModal();});
+      doc.addEventListener('keydown',ev=>{if(ev.key==='Escape'&&!backdrop.hidden)closeDesktopAdviceModal();});
+      provSelect.addEventListener('change',()=>{
+        try{root.localStorage?.setItem(DESKTOP_ADVICE_PROVIDER_KEY,provSelect.value);}catch{}
+        if(adviceModalSid&&!backdrop.hidden)void requestLiveSmartAdvice(adviceModalSid,{provider:provSelect.value,force:true,openModal:true});
+      });
+
+      adviceModal={backdrop,dialog,targetSub,provSelect,refreshBtn,closeBtn,statusBox,statusLog,
+        titleInput,applyTitleBtn,grid,kvGoal,kvProgress,kvDirection,kvDiscussion,
+        researchBox,researchSummary,ideasList,papersList,promptArea,copyBtn,fillBtn,sendBtn};
+      return adviceModal;
+    }
+
+    function closeDesktopAdviceModal(){
+      stopAdviceModalProgress();
+      if(adviceModal)adviceModal.backdrop.hidden=true;
+      adviceModalSid='';
+    }
+
+    function setDesktopAdviceLines(lines,state='idle'){
+      const m=adviceModal;if(!m)return;
+      m.statusBox.dataset.state=state;
+      m.statusLog.replaceChildren();
+      for(const item of lines){
+        const text=typeof item==='string'?item:item.text;
+        const cls=typeof item==='string'?'':(item.cls||'');
+        const row=node('div',undefined,'cockpit-advice-status-line'+(cls?' '+cls:''));
+        const dot=doc.createElement('i');dot.className='cockpit-advice-dot';dot.setAttribute('aria-hidden','true');
+        const span=node('span',text);
+        row.append(dot,span);m.statusLog.append(row);
+      }
+      m.statusBox.scrollTop=m.statusBox.scrollHeight;
+    }
+
+    function appendDesktopAdviceLine(text,cls='',state=null){
+      const m=adviceModal;if(!m)return;
+      if(state)m.statusBox.dataset.state=state;
+      const row=node('div',undefined,'cockpit-advice-status-line'+(cls?' '+cls:''));
+      const dot=doc.createElement('i');dot.className='cockpit-advice-dot';dot.setAttribute('aria-hidden','true');
+      const span=node('span',text);
+      row.append(dot,span);m.statusLog.append(row);
+      m.statusBox.scrollTop=m.statusBox.scrollHeight;
+    }
+
+    function startDesktopAdviceProgress(windowLabel,providerLabel){
+      stopAdviceModalProgress();
+      adviceModalStartedAt=Date.now();
+      const stages=[
+        {at:0,text:'[准备] 正在采集「'+windowLabel+'」最近对话记录与终端输出…'},
+        {at:2,text:'[中继] 已发往中继协调器（'+providerLabel+'），启动 3 智能体协作…'},
+        {at:4,text:'[1号·对话梳理] 正在提炼核心目标、已完成进展与卡点…'},
+        {at:7,text:'[2号·Idea与论文] 正在提取检索词并实时查询 arXiv 论文…'},
+        {at:12,text:'[2号·Idea与论文] 正在筛选高相关论文并构思可落地新 Idea…'},
+        {at:18,text:'[3号·讨论决策] 正在组织三方讨论，权衡并收敛最优方案…'},
+        {at:25,text:'[3号·讨论决策] 正在生成最优窗口名与可执行下一步指令…'},
+        {at:34,text:'[协作中] 正在完成最终结构化校验（异常时自动切换备用模型）…'},
+      ];
+      let idx=1;
+      setDesktopAdviceLines([{text:stages[0].text,cls:'is-active'}],'loading');
+      adviceModalTimer=setInterval(()=>{
+        if(!adviceModal||adviceModal.backdrop.hidden){stopAdviceModalProgress();return;}
+        const sec=Math.max(1,Math.floor((Date.now()-adviceModalStartedAt)/1000));
+        while(idx<stages.length&&sec>=stages[idx].at){
+          const prev=adviceModal.statusLog.lastElementChild;
+          if(prev)prev.classList.remove('is-active');
+          appendDesktopAdviceLine(stages[idx].text,'is-active','loading');
+          idx++;
+        }
+        const last=adviceModal.statusLog.lastElementChild?.querySelector('span');
+        if(last){
+          const base=stages[Math.max(0,idx-1)].text;
+          const dots='.'.repeat((sec%3)+1);
+          last.textContent=base+'（已耗时 '+sec+'s'+dots+'）';
+          adviceModal.statusBox.scrollTop=adviceModal.statusBox.scrollHeight;
+        }
+      },1000);
+    }
+
+    function renderDesktopAdviceModal(sid){
+      const m=ensureDesktopAdviceModal();if(!m)return;
+      const item=(liveWindows()||[]).find(r=>r.sid===sid);
+      const speaker=item?liveSpeakerTitle(item):sid;
+      m.targetSub.textContent=item?`${speaker} · ${item.agent||'终端'}${item.room?' · 房间 '+item.room:''}`:sid;
+      const busy=liveAdviceBusySids.has(sid);
+      const entry=liveAdviceCache.get(sid);
+      const err=liveAdviceErrors.get(sid);
+      m.refreshBtn.disabled=busy;
+      m.applyTitleBtn.disabled=busy;
+      m.copyBtn.disabled=busy;
+      m.fillBtn.disabled=busy;
+      m.sendBtn.disabled=busy;
+      if(busy){
+        const pLbl=m.provSelect.options[m.provSelect.selectedIndex]?.textContent||'自动';
+        if(!adviceModalTimer)startDesktopAdviceProgress(item?.window||speaker,pLbl);
+        return;
+      }
+      stopAdviceModalProgress();
+      if(err){
+        setDesktopAdviceLines([{text:'生成失败：'+err,cls:'is-err'}],'err');
+        return;
+      }
+      if(!entry){
+        setDesktopAdviceLines([{text:'点击“重新生成”启动 3 智能体协作讨论并生成建议。'}],'idle');
+        m.grid.hidden=true;m.researchBox.hidden=true;
+        return;
+      }
+      const raw=entry.raw||{};
+      const elapsedSec=adviceModalStartedAt?((Date.now()-adviceModalStartedAt)/1000).toFixed(1):'';
+      const turnsInfo=typeof raw.turns_used==='number'&&raw.turns_used>0?('基于最近 '+raw.turns_used+' 条对话'):'基于最新终端输出';
+      const doneLines=[];
+      if(Array.isArray(raw.agents)&&raw.agents.length>=3){
+        const [a1,a2,a3]=raw.agents;
+        doneLines.push({text:'✓ [1号·对话梳理] '+(a1.model||a1.provider||'完成')+' 已梳理核心目标与进展',cls:'is-ok'});
+        doneLines.push({text:'✓ [2号·Idea与论文] 实时检索 '+Number(a2.papers_fetched||0)+' 篇 arXiv，提出 '+Number(a2.ideas_count||0)+' 条 Idea',cls:'is-ok'});
+        doneLines.push({text:'✓ [3号·讨论决策] '+(a3.model||entry.provider)+' 已收敛最优方案（'+turnsInfo+(raw.cached?' · 缓存':(elapsedSec?' · '+elapsedSec+'s':''))+'）',cls:'is-ok'});
+      }else{
+        doneLines.push({text:'✓ '+(entry.provider||'中继协调器')+' 已完成 · '+turnsInfo,cls:'is-ok'});
+      }
+      setDesktopAdviceLines(doneLines,'ok');
+
+      m.titleInput.value=entry.suggestedTitle||raw.suggested_title||'';
+      m.kvGoal.p.textContent=raw.goal||'';m.kvGoal.box.hidden=!raw.goal;
+      m.kvProgress.p.textContent=raw.progress||'';m.kvProgress.box.hidden=!raw.progress;
+      m.kvDirection.p.textContent=raw.direction||'';m.kvDirection.box.hidden=!raw.direction;
+      m.kvDiscussion.p.textContent=raw.discussion||'';m.kvDiscussion.box.hidden=!raw.discussion;
+      m.grid.hidden=!(raw.goal||raw.progress||raw.direction||raw.discussion);
+
+      const ideas=Array.isArray(raw.ideas)?raw.ideas:[];
+      const papers=Array.isArray(raw.papers)?raw.papers:[];
+      m.ideasList.replaceChildren();m.papersList.replaceChildren();
+      for(const idea of ideas){
+        const li=doc.createElement('li');
+        const st=node('strong',(idea.title||'新思路')+'：');
+        li.append(st,doc.createTextNode(idea.detail||''));
+        if(idea.reference)li.append(doc.createTextNode('（参考：'+idea.reference+'）'));
+        m.ideasList.append(li);
+      }
+      for(const paper of papers){
+        const li=doc.createElement('li');
+        const prefix=paper.year?('['+paper.year+'] '):'';
+        if(paper.url&&/^https?:\/\/arxiv\.org\//i.test(paper.url)){
+          const a=doc.createElement('a');a.href=paper.url;a.target='_blank';a.rel='noopener noreferrer';
+          a.textContent=prefix+(paper.title||paper.url);
+          li.append(a);
+        }else{
+          li.append(node('strong',prefix+(paper.title||'论文参考')));
+        }
+        if(paper.relevance)li.append(doc.createTextNode(' — '+paper.relevance));
+        m.papersList.append(li);
+      }
+      const researchCount=ideas.length+papers.length;
+      m.researchSummary.textContent='新 Idea（'+ideas.length+'）与论文参考（'+papers.length+'）';
+      m.researchBox.hidden=researchCount===0;
+      m.researchBox.open=researchCount>0;
+      m.promptArea.value=entry.text||'';
+    }
+
+    function applyDesktopModalAdvice(autoSend){
+      const m=adviceModal;if(!m||!adviceModalSid)return;
+      const clean=sanitizePromptText(m.promptArea.value,16000);
+      if(!clean){appendDesktopAdviceLine('下一步指令为空，请先编辑或重新生成。','is-err','err');return;}
+      const targetSid=adviceModalSid;
+      const switched=openLiveWindow(targetSid);
+      closeDesktopAdviceModal();
+      const composerApi=root.SuperMonoTerminalComposer;
+      let filled=false;
+      try{
+        if(typeof composerApi?.fillPromptAndExpand==='function'){
+          filled=Boolean(composerApi.fillPromptAndExpand(clean));
+        }else{
+          const inputBox=doc.getElementById('terminal-composer-text');
+          const expandBtn=doc.getElementById('terminal-composer-expand');
+          if(inputBox){
+            inputBox.value=clean;
+            inputBox.dispatchEvent?.(new Event('input',{bubbles:true}));
+            if(expandBtn&&typeof expandBtn.click==='function')expandBtn.click();
+            filled=true;
+          }
+        }
+      }catch{}
+      if(autoSend&&filled&&typeof composerApi?.submit==='function'){
+        setTimeout(()=>{try{composerApi.submit();}catch{}},80);
+      }
+      status.textContent=filled
+        ?(autoSend?'已切换到对应窗口并提交指令。':'已切换到对应窗口并将建议填入输入框。')
+        :(switched?'已切换窗口，但未能自动填入输入框，请手动粘贴。':'未能切换到目标窗口。');
+    }
+
+    async function openDesktopAdviceModal(sid,{preferCached=false,force=false}={}){
+      const m=ensureDesktopAdviceModal();
+      if(!m){await requestLiveSmartAdvice(sid,{force});return;}
+      adviceModalSid=sid;
+      m.backdrop.hidden=false;
+      const item=(liveWindows()||[]).find(r=>r.sid===sid);
+      const norm=item?normalizeLiveScreen(item.screenText):'';
+      const cKey=norm?sid+':'+hashLiveText(norm):'';
+      const cached=liveAdviceCache.get(sid);
+      if(!force&&cached&&cached.text&&(preferCached||cached.cKey===cKey)){
+        adviceModalStartedAt=0;
+        renderDesktopAdviceModal(sid);
+        return;
+      }
+      m.titleInput.value=cached?.suggestedTitle||'';
+      m.promptArea.value='';
+      m.grid.hidden=true;m.researchBox.hidden=true;
+      await requestLiveSmartAdvice(sid,{provider:m.provSelect.value,force:true,openModal:true});
+    }
+
+    async function requestLiveSmartAdvice(sid,{provider='',force=false,openModal=false}={}){
       if(!hasLiveMode||!sid)return;
       const item=(liveWindows()||[]).find(r=>r.sid===sid);
       if(!item)return;
@@ -999,42 +1441,101 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
       if(cKey)liveSeenHash.set(sid,cKey);
       const ok=openLiveWindow(sid);
       status.textContent=ok?'':'暂时无法切换到该窗口。';
-      if(!norm||liveAdviceBusySids.has(sid)){liveFingerprint='';renderLivePanel();return;}
-      const api=bridge();
-      if(typeof api?.cockpit_feed_ask!=='function'){
-        liveAdviceErrors.set(sid,'当前未连接本机模型，暂时无法生成智能建议。');
-        liveFingerprint='';renderLivePanel();return;
+      if(!norm||liveAdviceBusySids.has(sid)){
+        liveFingerprint='';renderLivePanel();
+        if(openModal&&adviceModalSid===sid)renderDesktopAdviceModal(sid);
+        return;
       }
-      const candidates=preferredProviders(true);
-      if(!candidates.length)candidates.push('codex_cli');
       liveAdviceBusySids.add(sid);
       liveAdviceErrors.delete(sid);
       liveFingerprint='';renderLivePanel();
+      if(openModal&&adviceModalSid===sid)renderDesktopAdviceModal(sid);
+      const chosenProvider=provider||adviceModal?.provSelect?.value||'auto';
       try{
-        const speaker=liveSpeakerTitle(item);
-        const header=
-          '请遵循 metaRSI 框架（聚焦根因/前提/限速步/可观测性与可证伪验证条件），根据下面终端画面直接写一段发给该窗口 coding agent 的「下一步最佳提示词」。只写入 summary（items 和 limitations 留空），不要提证据编号、免责声明或 markdown 代码块，直接输出简体中文提示词正文（150字以内）：\n'+
-          `窗口：${speaker}\n画面内容：\n`;
-        const budget=Math.max(120,1160-header.length);
-        const prompt=sanitizePromptText(header+sanitizePromptText(item.screenText,budget),1180);
-        let lastErr='', saved=false;
-        for(const providerKey of candidates.slice(0,2)){
-          const prev=await api.cockpit_feed_ask({question:prompt,provider:providerKey,approve:false});
-          if(prev?.ok!==true||!Number.isSafeInteger(prev.revision)){lastErr=String(prev?.error||'preview_failed');continue;}
-          const nonce='advice-'+hashLiveText(cKey+':'+providerKey+':'+Date.now());
-          const ans=await api.cockpit_feed_ask({question:prompt,provider:providerKey,approve:true,revision:prev.revision,nonce});
-          const text=ans?.ok===true&&typeof ans.answer==='string'?ans.answer.trim():'';
-          if(!text){lastErr=String(ans?.error||'answer_failed');continue;}
-          liveAdviceCache.set(sid,{cKey,text,provider:ans.provider?profileLabel(ans.provider):providerNames[providerKey]||providerKey,updatedAt:Date.now()});
-          saved=true;break;
+        let saved=false;
+        const relayCfg=resolveRelayAdviceEndpoint(item);
+        if(relayCfg&&typeof root.fetch==='function'){
+          try{
+            const turns=typeof collectLiveDialogue==='function'?await collectLiveDialogue(sid,10):[];
+            const resp=await root.fetch(relayCfg.url,{
+              method:'POST',
+              headers:{'Authorization':'Bearer '+relayCfg.token,'Content-Type':'application/json','Accept':'application/json'},
+              body:JSON.stringify({
+                room:relayCfg.room,
+                window_id:item.windowId||item.sessionId||sid,
+                session_id:item.sessionId||'',
+                window_title:item.window||'',
+                agent:item.agent||'',
+                provider:chosenProvider,
+                mode:'multi_agent',
+                max_turns:10,
+                turns,
+                last_output:sanitizePromptText(item.screenText,3600),
+                force:!!force,
+              }),
+            });
+            const data=await resp.json().catch(()=>({}));
+            if(resp.ok&&data?.ok&&data.next_prompt){
+              const parts=[];
+              if(data.suggested_title)parts.push('建议窗口名：'+data.suggested_title);
+              if(data.goal)parts.push('当前目标：'+data.goal);
+              if(data.progress)parts.push('当前进展：'+data.progress);
+              if(data.direction)parts.push('优化方向：'+data.direction);
+              if(Array.isArray(data.ideas)&&data.ideas.length){
+                parts.push('新 Idea：\n'+data.ideas.map((i,idx)=>`${idx+1}. ${i.title||''}：${i.detail||''}${i.reference?'（'+i.reference+'）':''}`).join('\n'));
+              }
+              if(Array.isArray(data.papers)&&data.papers.length){
+                parts.push('论文参考：\n'+data.papers.map((p,idx)=>`${idx+1}. ${p.year?'['+p.year+'] ':''}${p.title||''}${p.url?' '+p.url:''}${p.relevance?' — '+p.relevance:''}`).join('\n'));
+              }
+              if(data.discussion)parts.push('三智能体讨论结论：'+data.discussion);
+              parts.push('下一步指令：\n'+data.next_prompt);
+              const label='中继3智能体 · '+(data.provider_label||data.provider||'DeepSeek')+(data.model?' / '+data.model:'');
+              liveAdviceCache.set(sid,{
+                cKey,
+                text:data.next_prompt,
+                displayText:parts.join('\n'),
+                suggestedTitle:data.suggested_title||'',
+                provider:label,
+                raw:data,
+                updatedAt:Date.now(),
+              });
+              saved=true;
+            }
+          }catch{}
         }
-        if(!saved)throw Error(lastErr||'answer_failed');
+        if(!saved){
+          const api=bridge();
+          if(typeof api?.cockpit_feed_ask!=='function'){
+            throw Error('provider_unavailable');
+          }
+          const candidates=preferredProviders(true);
+          if(!candidates.length)candidates.push('deepseek_api');
+          const speaker=liveSpeakerTitle(item);
+          const header=
+            '你是窗口目标优化协调器。请仅根据下面窗口的人机对话内容与最新结果（忽略内部推理过程，严禁使用 metaRSI 套话），提炼当前目标与进展偏差，直接输出一段面向目标逐步优化、可直接发给该窗口执行的简体中文下一步指令（只写入 summary，items 和 limitations 留空，不用 markdown 代码块，180字以内）：\n'+
+            `窗口：${speaker}\n最新内容：\n`;
+          const budget=Math.max(120,1160-header.length);
+          const prompt=sanitizePromptText(header+sanitizePromptText(item.screenText,budget),1180);
+          let lastErr='';
+          for(const providerKey of candidates.slice(0,2)){
+            const prev=await api.cockpit_feed_ask({question:prompt,provider:providerKey,approve:false});
+            if(prev?.ok!==true||!Number.isSafeInteger(prev.revision)){lastErr=String(prev?.error||'preview_failed');continue;}
+            const nonce='advice-'+hashLiveText(cKey+':'+providerKey+':'+Date.now());
+            const ans=await api.cockpit_feed_ask({question:prompt,provider:providerKey,approve:true,revision:prev.revision,nonce});
+            const text=ans?.ok===true&&typeof ans.answer==='string'?ans.answer.trim():'';
+            if(!text){lastErr=String(ans?.error||'answer_failed');continue;}
+            liveAdviceCache.set(sid,{cKey,text,displayText:text,suggestedTitle:'',raw:{next_prompt:text},provider:ans.provider?profileLabel(ans.provider):providerNames[providerKey]||providerKey,updatedAt:Date.now()});
+            saved=true;break;
+          }
+          if(!saved)throw Error(lastErr||'answer_failed');
+        }
       }catch(err){
         liveAdviceErrors.set(sid,adviceErrorText(String(err?.message||'')));
       }finally{
         liveAdviceBusySids.delete(sid);
         liveFingerprint='';
         if(!dock.hidden&&currentView==='live')renderLivePanel();
+        if(adviceModal&&!adviceModal.backdrop.hidden&&adviceModalSid===sid)renderDesktopAdviceModal(sid);
       }
     }
 
@@ -1187,24 +1688,33 @@ html[data-page-hidden] .cockpit-feed article[data-live-streaming] .cockpit-feed-
         if(adviceBusy){
           card.adviceBox.hidden=false;
           card.adviceContent='';
-          card.adviceStatus.textContent='生成中…';
-          card.adviceText.textContent='正在分析该窗口最新画面并生成下一步最佳建议…';
+          card.suggestedTitle='';
+          card.adviceStatus.textContent='3智能体协作中…';
+          card.adviceText.textContent='正在启动 3 智能体协作（对话梳理 + Idea/论文检索 + 讨论决策）…';
+          card.adviceRenameBtn.hidden=true;
           card.adviceActions.hidden=true;
         }else if(adviceEntry&&adviceEntry.text){
           card.adviceBox.hidden=false;
           card.adviceContent=adviceEntry.text;
+          card.suggestedTitle=adviceEntry.suggestedTitle||'';
           card.adviceStatus.textContent=adviceEntry.cKey===cKey?adviceEntry.provider:'画面已更新，可重新点击智能建议';
-          card.adviceText.textContent=adviceEntry.text;
+          card.adviceText.textContent=adviceEntry.displayText||adviceEntry.text;
+          card.adviceRenameBtn.hidden=!(card.suggestedTitle&&card.suggestedTitle!==item.window);
+          card.adviceRenameBtn.textContent=card.suggestedTitle?('改名为：'+card.suggestedTitle):'应用建议名';
           card.adviceActions.hidden=false;
         }else if(adviceErr){
           card.adviceBox.hidden=false;
           card.adviceContent='';
+          card.suggestedTitle='';
           card.adviceStatus.textContent='提示';
           card.adviceText.textContent=adviceErr;
+          card.adviceRenameBtn.hidden=true;
           card.adviceActions.hidden=true;
         }else{
           card.adviceBox.hidden=true;
           card.adviceContent='';
+          card.suggestedTitle='';
+          card.adviceRenameBtn.hidden=true;
         }
         nodes.push(card.article);
       }

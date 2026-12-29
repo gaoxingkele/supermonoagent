@@ -1,0 +1,18 @@
+[Unit]
+Description=SuperMono Relay Advice Coordinator Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=ADVICE_HOST=127.0.0.1
+Environment=ADVICE_PORT=18826
+Environment=ADVICE_DB=/var/lib/supermono-advice/history.sqlite3
+Environment=ADVICE_TOKEN_FILE=/etc/supermono-advice/tokens.txt
+Environment=ADVICE_PROVIDER_ENV=/etc/supermono-advice/providers.env
+ExecStart=/usr/bin/python3 /opt/supermono-advice/advice_service.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

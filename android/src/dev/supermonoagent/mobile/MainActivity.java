@@ -537,6 +537,14 @@ public final class MainActivity extends Activity {
             });
             terminal.setWebViewClient(new WebViewClient(){
                 @Override public WebResourceResponse shouldInterceptRequest(WebView web,WebResourceRequest request){
+                    Uri reqUri=request.getUrl();
+                    String reqMethod=request.getMethod();
+                    if(reqUri!=null&&!request.isForMainFrame()
+                            &&("GET".equals(reqMethod)||"POST".equals(reqMethod)||"OPTIONS".equals(reqMethod))
+                            &&reqUri.getPath()!=null&&reqUri.getPath().startsWith("/advice/")
+                            &&("https".equalsIgnoreCase(reqUri.getScheme())||("http".equalsIgnoreCase(reqUri.getScheme())&&isLoopbackEndpoint(reqUri)))){
+                        return null;
+                    }
                     String asset=UpdateDocument.asset(base,request.getUrl().toString(),revision);
                     if(asset==null||!"GET".equals(request.getMethod())||(asset.endsWith(".html")&&!request.isForMainFrame()))return blocked();
                     try{byte[] bytes=snapshot.get(asset);if(bytes==null)return blocked();
@@ -580,6 +588,12 @@ public final class MainActivity extends Activity {
     private void initializeUpdates(){
         try{updateTrust=RemoteUpdates.read(getAssets().open("update-trust.json"),RemoteUpdates.MANIFEST_LIMIT);updateBridge=new String(RemoteUpdates.read(getAssets().open("update-bridge.js"),128*1024),"UTF-8");
             updateStore=new RemoteUpdates.Store(getFilesDir().toPath().resolve("remote-ui"),updateTrust,updateFeed);restoreRecoveredUI=updateStore.recoveredOnStart();
+            long currentApkCode=getPackageManager().getPackageInfo(getPackageName(),0).getLongVersionCode();
+            long seenApkCode=preferences.getLong("bundled-apk-version-code",0L);
+            if(currentApkCode>seenApkCode){
+                updateStore.useBundled();
+                preferences.edit().putLong("bundled-apk-version-code",currentApkCode).putBoolean("ui-bundled-only",false).apply();
+            }
         }catch(Exception error){updateStore=null;}
     }
     private static boolean supportsRoomSelection(java.util.Map<String,byte[]> snapshot,boolean dynamic) throws Exception {

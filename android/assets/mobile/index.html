@@ -2,11 +2,10 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark"><title>SuperMonoAgent Mobile</title>
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="app.css"></head>
-<body><header><button id="sessions" aria-label="切换终端">☰</button><div class="heading" id="header-heading" title="点击修改当前窗口名称"><strong id="title">终端</strong><small id="status">正在连接</small></div><button id="rename-header" type="button" aria-label="修改当前窗口名称" title="修改当前窗口名称" aria-haspopup="dialog" disabled>改名</button><button id="group-chat-toggle" type="button" aria-expanded="false" aria-controls="group-chat-panel" title="打开终端群聊">群聊<span id="group-chat-badge" class="chat-nav-badge" hidden></span></button><button id="debug" aria-haspopup="dialog" aria-controls="debug-dialog">调试</button><button id="control" aria-pressed="false" disabled>接管</button><button id="options" aria-label="终端设置">⋯</button></header>
+<body><header><button id="sessions" aria-label="切换终端">☰</button><div class="heading" id="header-heading" title="点击修改当前窗口名称"><strong id="title">终端</strong><small id="status">正在连接</small></div><button id="rename-header" type="button" aria-label="修改当前窗口名称" title="修改当前窗口名称" aria-haspopup="dialog" disabled>改名</button><button id="debug" aria-haspopup="dialog" aria-controls="debug-dialog">调试</button><button id="control" aria-pressed="false" disabled>接管</button><button id="options" aria-label="终端设置">⋯</button></header>
 <div id="notice" role="status" hidden></div><section id="managed-panel" aria-label="独立对话状态" hidden><div class="managed-toolbar"><strong id="managed-state">独立对话记录</strong><button id="managed-edit" type="button" aria-haspopup="dialog">编辑消息</button><button id="managed-reconcile" type="button">核对状态</button><button id="managed-retry" type="button" hidden>重试原请求</button><button id="managed-retry-control" type="button" hidden>重试原操作</button><button id="managed-interrupt" type="button" disabled>中断本轮</button><button id="managed-close" type="button">结束独立会话</button></div><p id="managed-identity" class="hint"></p><p id="managed-policy" class="hint"></p><p id="managed-message" class="hint" role="status"></p><p id="managed-outcome" class="hint" role="status" hidden></p><div id="managed-permissions" aria-label="实际工具权限请求"></div></section><div id="workspace-shell"><div id="terminal-stage"><main id="screen" aria-label="远端终端"></main>
 <main id="screen-history" aria-label="本地历史画面" hidden><div id="history-terminal"></div></main>
-<section id="journal-reading" aria-label="只读对话" hidden></section></div>
-<aside id="group-chat-panel" aria-label="终端群聊" hidden><div id="group-chat-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整群聊宽度" title="左右拖动调整宽度（双击恢复默认）"></div><div class="group-chat-toolbar"><div class="group-chat-title"><h2>终端群聊</h2><span id="group-chat-mode-tag" class="group-chat-mode-tag"></span></div><div class="group-chat-toolbar-actions"><button id="group-chat-refresh" type="button">刷新</button><button id="group-chat-expand-toggle" type="button" hidden>满屏</button><button id="group-chat-close" type="button" aria-label="关闭终端群聊">×</button></div></div><div class="group-chat-filters" role="group" aria-label="筛选实时窗口"><button type="button" data-chat-filter="all" aria-pressed="true">全部</button><button type="button" data-chat-filter="attention" aria-pressed="false">需关注</button><button type="button" data-chat-filter="running" aria-pressed="false">运行中</button><button type="button" data-chat-filter="unread" aria-pressed="false" hidden>未读</button></div><p id="group-chat-summary" class="group-chat-summary" role="status"></p><div id="group-chat-list" class="group-chat-list" role="list" aria-label="实时工作窗口"></div></aside></div>
+<section id="journal-reading" aria-label="只读对话" hidden></section></div></div>
 <div id="resume" hidden><span id="history-hint">正在查看历史</span><button id="bottom">回到底部 ↓</button></div>
 <dialog id="composer" aria-labelledby="composer-heading"><div class="dialog-heading"><div><h2 id="composer-heading">编辑指令</h2><p id="composer-target" class="hint"></p></div><button id="composer-close">关闭</button></div><textarea id="draft" rows="5" aria-label="输入指令" placeholder="输入指令；Enter 发送，Shift+Enter 换行" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><div class="attachment-actions"><button id="attach-file" type="button">文件</button><button id="attach-image" type="button">图片</button><button id="upload-files" type="button" disabled>上传</button><button id="cancel-upload" type="button" hidden>取消上传</button></div><input id="attachment-files" type="file" multiple hidden><input id="attachment-images" type="file" accept="image/*" multiple hidden><ul id="attachment-list" aria-label="当前终端的附件"></ul><p id="attachment-status" class="hint" role="status">每次最多 8 个附件，单个限 32 MiB。</p><p id="composer-status" class="hint" role="status">收到终端回显后自动按一次回车。</p><div class="form-actions"><button id="composer-clear" type="button">清空</button><button id="send">发送</button></div></dialog>
 <div id="terminal-status" role="status" aria-label="Codex status" hidden></div>
@@ -14,7 +13,7 @@
 <nav id="keys" aria-label="终端辅助键"><button data-key="escape">Esc</button><button data-key="tab">Tab</button><button id="ctrl" aria-pressed="false">Ctrl</button><button data-key="f2">F2</button><button data-key="up">↑</button><button data-key="down">↓</button><button data-key="left">←</button><button data-key="right">→</button><button id="model" aria-label="发送 /model 打开模型选择">模型</button><button id="mode" type="button" aria-label="展开编辑长指令与附件" title="展开编辑长指令与附件" aria-haspopup="dialog" aria-expanded="false">编辑</button><button id="journal-code" type="button" aria-label="代码：显示" title="代码：显示" aria-pressed="true" aria-controls="journal-reading">代码</button><button id="github" aria-label="提交 GitHub" aria-haspopup="dialog">提交</button></nav>
 <div id="bottom-toolbar" aria-label="输入与终端记录">
 <form id="quick-composer" aria-label="直接输入指令"><textarea id="quick-draft" rows="1" aria-label="直接输入指令" placeholder="本地草稿" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send"></textarea><button id="raw-input" type="button" aria-pressed="false" title="显式切换到原生按键；本地草稿保持不变">原始</button><button id="tools-toggle" type="button" aria-expanded="false" aria-controls="terminal-actions keys" title="展开辅助工具栏">工具</button><button id="quick-send" type="submit">发送</button></form>
-<nav id="journal-actions" aria-label="终端记录"><button id="journal-history" type="button" aria-label="历史记录" title="历史记录">历史</button><button id="journal-conversation" type="button" aria-label="对话记录" title="对话记录">对话</button></nav>
+<nav id="journal-actions" aria-label="终端记录与建议"><button id="advice-current" type="button" aria-label="当前窗口建议" title="查看当前窗口的三智能体建议">建议</button><button id="journal-history" type="button" aria-label="历史记录" title="历史记录">历史</button><button id="journal-conversation" type="button" aria-label="对话记录" title="对话记录">对话</button></nav>
 </div>
 <dialog id="journal-source-dialog" aria-labelledby="journal-source-heading"><div class="dialog-heading"><h2 id="journal-source-heading">绑定对话源</h2><button id="journal-source-close" type="button">关闭</button></div><p class="hint">请选择此终端使用的准确会话 ID。不会根据目录或标题自动绑定。</p><label for="journal-provider">提供方<select id="journal-provider"><option value="codex">Codex</option><option value="claude">Claude Code</option></select></label><button id="journal-source-load" type="button">查找可绑定来源</button><p id="journal-source-status" class="hint" role="status"></p><div id="journal-sources"></div></dialog>
 <dialog id="debug-dialog" aria-labelledby="debug-heading">
@@ -27,9 +26,33 @@
 <form id="terminal-action-form">
 <h2 id="terminal-action-heading"></h2><p id="terminal-action-target"></p>
 <label id="terminal-action-name-label" hidden>新窗口名称<input id="terminal-action-name" maxlength="40" autocomplete="off"></label>
+<div id="terminal-action-suggestion" class="rename-suggestion-row" hidden><span class="hint">建议名称：</span><button id="terminal-action-use-suggestion" type="button"></button></div>
 <p id="terminal-action-status" role="status"></p>
 <div class="form-actions"><button id="terminal-action-cancel" type="button" autofocus>取消</button><button id="terminal-action-confirm" type="submit"></button></div>
 </form></dialog>
+<dialog id="advice-dialog" aria-labelledby="advice-heading">
+<div class="dialog-heading"><div><h2 id="advice-heading">窗口目标优化建议</h2><p id="advice-target" class="hint"></p></div><button id="advice-close" type="button">关闭</button></div>
+<div class="advice-toolbar"><label for="advice-provider">模型<select id="advice-provider"><option value="auto">自动（DeepSeek 优先）</option><option value="deepseek">DeepSeek</option><option value="qwen">千问</option><option value="gpt">GPT</option><option value="glm">GLM</option></select></label><button id="advice-refresh" type="button">重新生成</button></div>
+<div id="advice-status-box" class="advice-status-box" role="status" aria-live="polite" data-state="idle"><div id="advice-status" class="advice-status-log"></div></div>
+<section id="advice-title-box" class="advice-card" aria-label="窗口名称建议">
+<label for="advice-suggested-title">建议窗口名称</label>
+<div class="advice-title-row"><input id="advice-suggested-title" maxlength="40" autocomplete="off" placeholder="根据对话自动生成的窗口名"><button id="advice-apply-title" type="button">应用改名</button></div>
+</section>
+<section id="advice-summary-box" class="advice-card" aria-label="结构化目标分析" hidden>
+<div class="advice-kv"><strong>当前目标</strong><p id="advice-goal"></p></div>
+<div class="advice-kv"><strong>当前进展</strong><p id="advice-progress"></p></div>
+<div class="advice-kv"><strong>优化方向</strong><p id="advice-direction"></p></div>
+<div id="advice-discussion-row" class="advice-kv" hidden><strong>三智能体讨论收敛</strong><p id="advice-discussion"></p></div>
+</section>
+<details id="advice-research-box" class="advice-card advice-research" hidden>
+<summary id="advice-research-summary">新 Idea 与论文参考</summary>
+<ul id="advice-ideas-list" class="advice-list"></ul>
+<ul id="advice-papers-list" class="advice-list advice-papers"></ul>
+</details>
+<label class="advice-prompt-label" for="advice-prompt">建议内容（可编辑确认后填入或直接发送）</label>
+<textarea id="advice-prompt" rows="6" placeholder="正在由中继协调器分析最近对话并生成建议…" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+<div class="form-actions advice-actions"><button id="advice-fill" type="button">填入输入区</button><button id="advice-send" type="button">直接发送</button></div>
+</dialog>
 <dialog id="session-dialog" aria-labelledby="workspace-heading">
 <div class="dialog-heading"><div><h2 id="workspace-heading">工作空间</h2><p id="host-identity" class="hint">选择电脑和终端</p></div><button id="sessions-close" aria-label="关闭工作空间">关闭</button></div>
 <section class="current-terminal-actions" aria-label="管理当前终端">

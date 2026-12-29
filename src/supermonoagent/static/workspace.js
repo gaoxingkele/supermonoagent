@@ -3646,10 +3646,62 @@
       if(sessions.length)send(owner(host),16,{sessions,refresh:true},false);
     }
   }
+  function collectLiveWindowDialogue(sid,maxTurns=10){
+    const info=sessionInfo(sid);if(!info)return Promise.resolve([]);
+    const host=info.win.host,session=info.session;
+    if(!host.connected||!host.supported||![1,true].includes(host.capabilities.conversation_journal))return Promise.resolve([]);
+    const rpc=(action,params)=>new Promise((resolve,reject)=>{
+      const id='desktop-advice-'+(++journalSequence),timer=setTimeout(()=>{journalPending.delete(id);reject(Error('timeout'));},8000);
+      const target={host};
+      journalPending.set(id,{target,isCurrent:()=>host.connected,resolve,reject,timer});
+      if(!send(owner(host),24,{request_id:id,action,params})){clearTimeout(timer);journalPending.delete(id);reject(Error('disconnected'));}
+    });
+    return (async()=>{
+      try{
+        const manifest=await rpc('status',{session_id:session.id});
+        const jid=manifest?.journal_id||session.journal_id||'';
+        if(!jid)return [];
+        let cursor=null,collected=[],guard=0;
+        while(guard<8){
+          guard++;
+          const page=await rpc('read_page',{journal_id:jid,cursor,limit:50,projection:'conversation'});
+          for(const ev of (Array.isArray(page?.items)?page.items:[])){
+            if(ev?.kind==='user_input'||ev?.kind==='assistant_final')collected.push(ev);
+          }
+          if(!page?.next_cursor)break;
+          cursor=page.next_cursor;
+        }
+        const recent=collected.slice(-maxTurns),turns=[];
+        for(const ev of recent){
+          const role=ev.kind==='user_input'?'user':'assistant';
+          let text=String(ev.preview||'');
+          if(ev.content_id&&Number(ev.content_bytes||0)>text.length){
+            try{
+              const res=await rpc('read_content',{journal_id:jid,content_id:ev.content_id,offset:0,limit:12288});
+              if(res?.data_b64){
+                const raw=atob(res.data_b64),bytes=new Uint8Array(raw.length);
+                for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+                text=new TextDecoder('utf-8',{fatal:false}).decode(bytes).slice(-3000);
+              }
+            }catch{}
+          }
+          if(text.trim())turns.push({role,content:text,source_key:String(ev.event_id||ev.seq||''),created_at:String(ev.observed_at||'')});
+        }
+        return turns;
+      }catch{return [];}
+    })();
+  }
+  function renameLiveWindow(sid,newTitle){
+    const info=sessionInfo(sid);
+    const title=String(newTitle||'').trim().slice(0,40);
+    if(!info||!title||!info.win.host.connected)return false;
+    return send(owner(info.win.host),15,{action:'title',window:info.win.id,title});
+  }
   window.smaWorkspace={get activeSession(){return active;},get terminal(){return panes.get(active)?.term;},get panes(){return panes;},metrics,
     cockpitFeed:{target:feedTarget,waitForTarget:waitForFeedTarget,openTarget:openFeedTarget,
       openArchive:openFeedArchive,bindTarget:bindFeedTarget,openLocalAgy,
       liveWindows:getLiveWindowsSnapshot,openLiveWindow:openLiveFeedWindow,
+      collectLiveDialogue:collectLiveWindowDialogue,renameLiveWindow,
       setLiveMonitoring:setCockpitLiveMonitoring,refreshLiveWindows,
       initiallyOpen:params.get('cockpit')==='1',fit:scheduleVisibleFit,copy:copyWorkspaceText},
     cockpitFeedbackRequest:(capture,action,fields)=>{

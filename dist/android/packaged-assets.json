@@ -1,7 +1,7 @@
 ﻿[
     {
         "path":  "CHANGELOG.txt",
-        "sha256":  "b0fcbe56689f4953a5063fb9b91ac3b97b921dbd8aadd9e1188183ba259d3bc0"
+        "sha256":  "2627c404c6fa65084b3ac308fef03c78d0e79c769609da8bce6d98c9860c1fe5"
     },
     {
         "path":  "connection-defaults.json",
@@ -33,15 +33,15 @@
     },
     {
         "path":  "mobile/app.css",
-        "sha256":  "a68fc378b33af5b612ba1b86b5e8cea3e60a02f612a658c4e0f57f722281d443"
+        "sha256":  "b3978f59cb0ee0492149e8a2d6e730f846d2f4c6af9f6ed9eefc4d263681a677"
     },
     {
         "path":  "mobile/app.js",
-        "sha256":  "78b380a788c8422f52dada4ec02e8da07f96fe1cec6711ecf57172ef8e9f8175"
+        "sha256":  "9870c33b9dbdda32855302152fc879b525a47b47a44e55fa1026fb6b4b8492e8"
     },
     {
         "path":  "mobile/index.html",
-        "sha256":  "94df2135bba87c59fc2cc53bb12ff779c67e1525d507eaafa783e95decf60aa9"
+        "sha256":  "10069453d3db42c56eb095cb23b19604f32e71d5460e4967bf4c65e0c20c4510"
     },
     {
         "path":  "mobile/mobile-core.js",
@@ -57,7 +57,7 @@
     },
     {
         "path":  "mobile/vendor/terminal-client.js",
-        "sha256":  "00de33bfc83e2921518cc0df90283f1130f79faafeb3076099b92d8d739579cf"
+        "sha256":  "26c619184133692318f6f7bccc5ece0128023c4d07376d7c67a2e81780f5a127"
     },
     {
         "path":  "mobile/vendor/xterm.css",
