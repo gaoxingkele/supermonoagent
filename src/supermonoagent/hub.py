@@ -113,12 +113,14 @@ class Client:
     authorize: Callable[[], bool] | None = field(default=None, repr=False)
     task_subscribed: bool = False
     pending_replays: set[str] = field(default_factory=set)
+    pending_replay_order: deque[str] = field(default_factory=deque)
     history_after: dict[str, dict[str, int | str]] = field(default_factory=dict)
     replay_handle: asyncio.TimerHandle | None = field(default=None, repr=False)
     resync_pending: set[str] = field(default_factory=set)
     resync_handle: asyncio.TimerHandle | None = field(default=None, repr=False)
     remote_paused: bool = False
     chunk_queues: dict[str, deque[bytes]] = field(default_factory=dict)
+    chunk_tails: dict[str, tuple[str, int, int]] = field(default_factory=dict)
     chunk_order: deque[str] = field(default_factory=deque)
     chunk_handle: asyncio.TimerHandle | None = field(default=None, repr=False)
     backpressure: Callable[[], int] | None = field(default=None, repr=False)
@@ -197,6 +199,9 @@ class Hub:
         self.machine = ""
         self.project = "默认"
         self.terminal_memory: TerminalMemoryStore | None = None
+        self._memory_lock = threading.Lock()
+        self._pending_memory_entries: list[dict] | None = None
+        self._memory_saving = False
         self._ensure_default()
 
     def set_identity(self, machine: str, project: str) -> None:
@@ -224,6 +229,28 @@ class Hub:
         except Exception:
             pass
 
+    def _write_terminal_memory(self, entries: list[dict], *, force: bool = False) -> None:
+        try:
+            with self._memory_lock:
+                if self.terminal_memory is None:
+                    self.terminal_memory = TerminalMemoryStore(machine=self.machine)
+                elif self.machine:
+                    self.terminal_memory.machine = self.machine
+                store = self.terminal_memory
+            store.save(entries, force=force)
+        except Exception:
+            pass
+
+    def _drain_terminal_memory(self) -> None:
+        while True:
+            with self._memory_lock:
+                entries = self._pending_memory_entries
+                if entries is None:
+                    self._memory_saving = False
+                    return
+                self._pending_memory_entries = None
+            self._write_terminal_memory(entries, force=False)
+
     def save_terminal_memory(self, *, force: bool = False) -> None:
         if not self.persist and not force:
             return
@@ -242,11 +269,21 @@ class Hub:
                     })
             if not entries:
                 return
-            if self.terminal_memory is None:
-                self.terminal_memory = TerminalMemoryStore(machine=self.machine)
-            elif self.machine:
-                self.terminal_memory.machine = self.machine
-            self.terminal_memory.save(entries, force=force)
+            if force or self.loop is None:
+                self._write_terminal_memory(entries, force=force)
+                return
+            start_worker = False
+            with self._memory_lock:
+                self._pending_memory_entries = entries
+                if not self._memory_saving:
+                    self._memory_saving = True
+                    start_worker = True
+            if start_worker:
+                threading.Thread(
+                    target=self._drain_terminal_memory,
+                    name="sma-terminal-memory",
+                    daemon=True,
+                ).start()
         except Exception:
             pass
 
@@ -270,6 +307,7 @@ class Hub:
             client = self.clients.pop(key, None)
             if client is not None:
                 client.pending_replays.clear()
+                client.pending_replay_order.clear()
                 client.history_after.clear()
                 if client.replay_handle is not None:
                     client.replay_handle.cancel()
@@ -629,14 +667,16 @@ class Hub:
                           history_after: dict | None = None) -> None:
         if not client.multiplex or client.failure:
             return
-        selected = {
-            sid for sid in session_ids
+        ordered = [
+            sid for sid in dict.fromkeys(session_ids)
             if isinstance(sid, str) and sid in self.sessions and self._channel_ok(client, self.sessions[sid])
-        }
+        ]
+        selected = set(ordered)
         added = selected - client.subscriptions
         removed = client.subscriptions - selected
         client.subscriptions = selected
         client.pending_replays.intersection_update(selected)
+        client.pending_replay_order = deque(sid for sid in client.pending_replay_order if sid in client.pending_replays)
         client.history_after = {sid: cursor for sid, cursor in client.history_after.items() if sid in selected}
         if not client.pending_replays and client.replay_handle is not None:
             client.replay_handle.cancel()
@@ -653,7 +693,7 @@ class Hub:
             if session is not None and session.resize_owner == client.key:
                 session.resize_owner = None
                 released = True
-        for sid in sorted(added):
+        for sid in (s for s in ordered if s in added):
             session = self.sessions[sid]
             # Keep interactive output batches short without one wakeup per read.
             session.pump.coalesce_s = min(session.pump.coalesce_s, 0.004)
@@ -668,8 +708,11 @@ class Hub:
 
     def refresh_subscriptions(self, client: Client, session_ids) -> None:
         """Replay snapshots for still-authorized open views without releasing their leases."""
-        selected = {sid for sid in session_ids if isinstance(sid, str)} & client.subscriptions
-        for sid in sorted(selected):
+        ordered = [
+            sid for sid in dict.fromkeys(session_ids)
+            if isinstance(sid, str) and sid in client.subscriptions
+        ]
+        for sid in ordered:
             session = self.subscribed_session(client, sid)
             if session is not None:
                 client.history_after.pop(sid, None)
@@ -684,7 +727,9 @@ class Hub:
                 and (not client.queue.maxsize or client.queue.qsize() < limit)):
             self._send_snapshot(client, session)
             return
-        client.pending_replays.add(session.id)
+        if session.id not in client.pending_replays:
+            client.pending_replays.add(session.id)
+            client.pending_replay_order.append(session.id)
         if not client.remote_paused and client.replay_handle is None and self.loop is not None:
             client.replay_handle = self.loop.call_later(.004, self._drain_replays, client)
 
@@ -693,12 +738,20 @@ class Hub:
         if (client.failure or self.clients.get(client.key) is not client
                 or (client.authorize is not None and not client.authorize())):
             client.pending_replays.clear()
+            client.pending_replay_order.clear()
             client.history_after.clear()
             return
         limit = max(1, client.queue.maxsize // 2)
         while (not client.remote_paused and client.pending_replays
                and (not client.queue.maxsize or client.queue.qsize() < limit)):
-            sid = min(client.pending_replays)
+            sid = None
+            while client.pending_replay_order:
+                candidate = client.pending_replay_order.popleft()
+                if candidate in client.pending_replays:
+                    sid = candidate
+                    break
+            if sid is None:
+                sid = min(client.pending_replays)
             client.pending_replays.remove(sid)
             session = self.subscribed_session(client, sid)
             if session is not None:
@@ -908,6 +961,7 @@ class Hub:
                     client.managed_after.pop(session_id, None)
                     client.pending_replays.discard(session_id)
                     client.resync_pending.discard(session_id)
+                    self._cancel_session_chunks(client, session_id)
                     client.feed_offsets.pop(session_id, None)
                     client.history_after.pop(session_id, None)
                     if client.session_id == session_id:
@@ -1096,12 +1150,14 @@ class Hub:
 
     def _clear_chunks(self, client: Client) -> None:
         client.chunk_queues.clear()
+        client.chunk_tails.clear()
         client.chunk_order.clear()
         if client.chunk_handle is not None:
             client.chunk_handle.cancel()
             client.chunk_handle = None
 
     def _cancel_session_chunks(self, client: Client, session_id: str) -> None:
+        client.chunk_tails.pop(session_id, None)
         if client.chunk_queues.pop(session_id, None) is not None:
             client.chunk_order = deque(sid for sid in client.chunk_order if sid != session_id)
             if not client.chunk_order and client.chunk_handle is not None:
@@ -1123,6 +1179,7 @@ class Hub:
             queue = client.chunk_queues.get(sid)
             if not queue or (client.multiplex and self.subscribed_session(client, sid) is None):
                 client.chunk_queues.pop(sid, None)
+                client.chunk_tails.pop(sid, None)
                 continue
             frame = queue.popleft()
             if queue:
@@ -1137,10 +1194,10 @@ class Hub:
             client.chunk_handle = self.loop.call_later(.004, self._drain_chunks, client)
 
     def _send_snapshot(self, client: Client, session: Session) -> None:
+        self._cancel_session_chunks(client, session.id)
         frames = self._session_snapshot_frames(client, session)
         if not frames:
             return
-        self._cancel_session_chunks(client, session.id)
         if len(frames) == 1 or self.loop is None:
             for frame in frames:
                 self._send(client, frame)
@@ -1151,6 +1208,7 @@ class Hub:
 
     def _session_snapshot_frames(self, client: Client, session: Session) -> list[bytes]:
         if not (client.multiplex and client.history_context and client.history_resume and client.history_chunks):
+            client.chunk_tails.pop(session.id, None)
             return [self._session_snapshot(client, session)]
         session.pump.mark_grid(session.cols, session.rows)
         cursor = client.history_after.pop(session.id, None)
@@ -1161,9 +1219,11 @@ class Hub:
         client.feed_offsets[session.id] = position
         context.update(v=2, stream_id=session.pump.stream_id)
         start = position - len(data)
-        if len(data) <= HISTORY_CHUNK_BYTES:
+        if len(data) < HISTORY_CHUNK_BYTES:
+            client.chunk_tails.pop(session.id, None)
             context.update(end_position=position)
             return [pack_history_context(session.id, context, data)]
+        client.chunk_tails[session.id] = (session.pump.stream_id, context['epoch'], position)
         frames = []
         for offset in range(0, len(data), HISTORY_CHUNK_BYTES):
             chunk = data[offset:offset + HISTORY_CHUNK_BYTES]

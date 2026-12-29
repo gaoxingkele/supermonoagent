@@ -22,6 +22,13 @@ def test_input_tracker_and_secret_redaction():
     lines = tracker.feed(b"cd D:\\aicoding\\supermonoagent\rclaude --dangerously-skip-permm\x08issions\r")
     assert lines == [r"cd D:\aicoding\supermonoagent", "claude --dangerously-skip-permissions"]
 
+    # Bracketed paste markers, SGR mouse events, and focus sequences must not leak into command text.
+    pasted = tracker.feed(
+        b"\x1b[<35;29;27M\x1bOI\x1b[200~\xe6\x89\xab\xe6\x8f\x8f\xe4\xb8\x93\xe5\x88\xa9\xe8\xaf\x84\xe4\xbc\xb0\x1b[201~\r"
+    )
+    assert pasted == ["扫描专利评估"]
+    assert tracker.feed(b"\x1b[<35;29;27M\x1b[<35;26;25M\x1bOO\r") == []
+
     cwd, cmd = classify_submitted_command(r"C:\Users\apple", lines[0])
     assert cwd.lower().endswith(r"aicoding\supermonoagent") and cmd is None
 

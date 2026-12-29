@@ -387,6 +387,8 @@ class Daemon:
         self._sidecar_workers = {}
         self._sidecar_calls = set()
         self._sidecar_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='sma-files')
+        self._input_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='sma-input')
+        self._footer_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='sma-footer')
         self.accounts = Accounts(STATE / "accounts.json")
         self.hub = Hub()
         self.hub.decorate_catalog = self._add_cockpit_identity
@@ -800,6 +802,8 @@ class Daemon:
             else:
                 await self._sidecar_io(manager.close)
         self._sidecar_executor.shutdown(wait=False, cancel_futures=True)
+        self._input_executor.shutdown(wait=False, cancel_futures=True)
+        self._footer_executor.shutdown(wait=False, cancel_futures=True)
 
     def _stop_sidecar_worker(self, client):
         worker = self._sidecar_workers.pop(id(client), None)
@@ -1220,9 +1224,17 @@ class Daemon:
             opcode, payload = unpack(frame)
             context = None
             if opcode == OP_HISTORY_CONTEXT:
-                sid, context, _ = unpack_history_context(payload)
+                from .hub import HISTORY_CHUNK_BYTES
+                sid, context, raw_bytes = unpack_history_context(payload)
                 if (context['kind'] not in ('snapshot', 'resume') or not client.history_context
                         or not client.multiplex or (context['v'] == 2 and not client.history_resume)):
+                    return None
+                tail = client.chunk_tails.get(sid)
+                if tail is not None:
+                    if len(raw_bytes) != 0 or (context.get('stream_id'), context['epoch'], context['end_position']) != tail:
+                        return None
+                    client.chunk_tails.pop(sid, None)
+                elif client.history_chunks and len(raw_bytes) >= HISTORY_CHUNK_BYTES:
                     return None
                 session = self.hub.sessions.get(sid)
             elif opcode != OP_SNAPSHOT:
@@ -1256,7 +1268,7 @@ class Daemon:
             reader = getattr(pty, 'footer_patch', None)
             if not callable(reader) or not current():
                 return None
-            supplement = await asyncio.to_thread(reader, *dimensions)
+            supplement = await asyncio.get_running_loop().run_in_executor(self._footer_executor, reader, *dimensions)
             if not current() or not isinstance(supplement, bytes) or not supplement or len(supplement) > 65536:
                 return None
             return self.hub._feed_frame(client, OP_OUTPUT, sid, supplement)
@@ -1416,12 +1428,23 @@ class Daemon:
                                           for key in ('position', 'epoch'))
                                    for sid, cursor in history_after.items())):
                         raise ProtocolError('Invalid history cursor')
-                existing = set(client.subscriptions) if body.get("refresh") is True else None
+                refresh_sessions = body.get("refresh_sessions")
+                if refresh_sessions is not None and (
+                        not isinstance(refresh_sessions, list) or len(refresh_sessions) > 256
+                        or any(not isinstance(sid, str) for sid in refresh_sessions)):
+                    raise ProtocolError('Invalid refresh sessions')
+                prior = set(client.subscriptions)
+                if body.get("refresh") is True:
+                    existing = [sid for sid in dict.fromkeys(sessions) if isinstance(sid, str) and sid in prior]
+                elif refresh_sessions is not None:
+                    existing = [sid for sid in dict.fromkeys(refresh_sessions) if sid in prior]
+                else:
+                    existing = None
                 if body.get('replay') is False and existing is None:
                     self.hub.set_subscriptions(client, sessions, replay=False)
                 else:
                     self.hub.set_subscriptions(client, sessions, history_after=history_after)
-                if existing is not None:
+                if existing:
                     # Newly added sessions already received their initial snapshot above.
                     self.hub.refresh_subscriptions(client, existing)
                 events = getattr(getattr(self, 'managed', None), 'events', None)
@@ -1435,7 +1458,9 @@ class Daemon:
                     session_id = sid.decode("ascii")
                 except UnicodeDecodeError:
                     return [], None
-                await asyncio.to_thread(self.hub.write_session, client, session_id, data)
+                await asyncio.get_running_loop().run_in_executor(
+                    self._input_executor, self.hub.write_session, client, session_id, data
+                )
             return [], None
         if op == OP_WINDOW:
             body = unpack_json(payload) if payload else {}
@@ -1469,7 +1494,9 @@ class Daemon:
             return [self._state(client)], None
         if op == OP_INPUT:
             if not client.multiplex:
-                await asyncio.to_thread(self.hub.write, client, payload)
+                await asyncio.get_running_loop().run_in_executor(
+                    self._input_executor, self.hub.write, client, payload
+                )
             return [], None
         if op == OP_RESIZE:
             body = unpack_json(payload)

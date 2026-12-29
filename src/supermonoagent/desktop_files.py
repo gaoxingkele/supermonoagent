@@ -16,14 +16,21 @@ class DesktopFiles:
         self._file_config_provider = file_config_provider
         self._closed = threading.Event()
         self._page_loaded = threading.Event()
+        self._beacon_allowed = False
         self._thread = None
         self._page_generation = 0
         self._retire_thread = None
         self._script = (Path(__file__).parent / 'static' / 'clipboard-files.js').read_text(encoding='utf-8')
         window.expose(self.clipboard_files, self.clipboard_chunk, self.clipboard_release, self.clipboard_has_files,
                       self.file_exchange_config, self.clipboard_read_text, self.clipboard_write_text)
+        before_load = getattr(window.events, 'before_load', None)
+        if before_load is not None:
+            before_load += self._before_load
         window.events.loaded += self._loaded
         window.events.closed += self._close
+
+    def _before_load(self, *_):
+        self._beacon_allowed = False
 
     def _allowed(self):
         current = urlsplit(self._window.get_current_url() or '')
@@ -113,8 +120,10 @@ class DesktopFiles:
 
     def _loaded(self, *_):
         if self._closed.is_set() or not self._allowed():
+            self._beacon_allowed = False
             return
         self._page_generation += 1
+        self._beacon_allowed = True
         self._page_loaded.set()
         self._retire_sources()
         self._window.run_js(self._script)
@@ -126,20 +135,24 @@ class DesktopFiles:
         previous = None
         while not self._closed.is_set():
             try:
-                if self._allowed():
+                if self._beacon_allowed:
                     value = 'true' if has_clipboard_sources() else 'false'
                     current = (self._page_generation, value)
                     if current != previous:
-                        self._window.run_js('window.supermonoClipboardHasFiles=' + value)
-                        previous = current
+                        if self._allowed():
+                            self._window.run_js('window.supermonoClipboardHasFiles=' + value)
+                            previous = current
+                        else:
+                            self._beacon_allowed = False
             except Exception:
                 # Optional format awareness must not interrupt the terminal.
                 pass
-            self._closed.wait(.2)
+            self._closed.wait(.25)
 
     def _close(self, *_):
         if self._closed.is_set():
             return
+        self._beacon_allowed = False
         self._closed.set()
         self._page_loaded.set()
         self._page_generation += 1

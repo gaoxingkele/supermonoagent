@@ -119,8 +119,9 @@ class WinPty:
                 return b''
             now = time.monotonic()
             if self._footer_cache is None or now - self._footer_cache[0] >= 1:
+                started = time.perf_counter()
                 data = read_console(self._footer_pid, expected_created=identity[1], expected_parent=identity[0])
-                self._footer_cache = (now, data)
+                self._footer_cache = (now + max(0.0, time.perf_counter() - started), data)
             return footer_patch(self._footer_cache[1], cols, rows)
 
     def read(self, size: int = 4096) -> bytes:
