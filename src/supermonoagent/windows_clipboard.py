@@ -92,9 +92,15 @@ def dib_to_png(data: bytes) -> bytes:
     return _PNG + _png_chunk(b'IHDR', ihdr) + _png_chunk(b'IDAT', bytes(encoded)) + _png_chunk(b'IEND', b'')
 
 
+_NATIVE_APIS_CACHE = None
+
+
 def _native_apis():
+    global _NATIVE_APIS_CACHE
     if os.name != 'nt':
         raise OSError('Native clipboard is only available on Windows')
+    if _NATIVE_APIS_CACHE is not None:
+        return _NATIVE_APIS_CACHE
     import ctypes
     from ctypes import wintypes
     user = ctypes.WinDLL('user32', use_last_error=True)
@@ -121,7 +127,8 @@ def _native_apis():
     ]
     for function, arguments, result in declarations:
         function.argtypes, function.restype = arguments, result
-    return ctypes, user, kernel, shell
+    _NATIVE_APIS_CACHE = (ctypes, user, kernel, shell)
+    return _NATIVE_APIS_CACHE
 
 
 def read_clipboard_text() -> str:

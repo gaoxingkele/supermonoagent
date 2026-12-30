@@ -98,7 +98,7 @@ class InputCommandTracker:
 
     def __init__(self) -> None:
         self._buf: list[str] = []
-        self._in_escape = False
+        self._escape_mode = ""
 
     def feed(self, data: bytes) -> list[str]:
         if not data:
@@ -106,12 +106,32 @@ class InputCommandTracker:
         text = data.decode('utf-8', errors='ignore')
         submitted: list[str] = []
         for ch in text:
-            if self._in_escape:
-                if '@' <= ch <= '~':
-                    self._in_escape = False
+            if self._escape_mode:
+                mode = self._escape_mode
+                if mode == "esc":
+                    if ch == "[":
+                        self._escape_mode = "csi"
+                    elif ch == "]":
+                        self._escape_mode = "osc"
+                    elif ch == "O":
+                        self._escape_mode = "ss3"
+                    else:
+                        self._escape_mode = ""
+                elif mode == "csi":
+                    if "@" <= ch <= "~":
+                        self._escape_mode = ""
+                elif mode == "osc":
+                    if ch == "\x07":
+                        self._escape_mode = ""
+                    elif ch == "\x1b":
+                        self._escape_mode = "osc_esc"
+                elif mode == "osc_esc":
+                    self._escape_mode = ""
+                else:
+                    self._escape_mode = ""
                 continue
             if ch == '\x1b':
-                self._in_escape = True
+                self._escape_mode = "esc"
                 continue
             if ch in ('\r', '\n'):
                 line = ''.join(self._buf).strip()

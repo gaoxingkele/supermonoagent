@@ -1322,7 +1322,7 @@
     if(host.id==='local'){runtimeDefaultToken='';if(prefilledTokenTarget){$('relay-profile-token').value='';prefilledTokenTarget='';}}
     host.pendingNewSession=null;host.generation++;clearTimeout(host.retryTimer);clearInterval(host.pingTimer);clearTimeout(host.pingRetryTimer);host.pingRetryTimer=0;
     if(host.ws){host.ws.onclose=null;host.ws.close();host.ws=null;}host.connected=false;host.supported=false;host.activity.clear();updateSessionDots();
-    for(const pane of panes.values())if(pane.host===host){pane.ready=false;pane.term.options.disableStdin=true;clearTimeout(pane.redrawTimer);clearTimeout(pane.resizeRequest?.timer);pane.resizeRequest=null;cancelAnimationFrame(pane.followFrame);pane.followFrame=0;cancelAnimationFrame(pane.scrollIntentFrame);pane.scrollIntentFrame=0;}
+    for(const pane of panes.values())if(pane.host===host){pane.ready=false;pane.term.options.disableStdin=true;clearRecoveryPending(pane);clearTimeout(pane.redrawTimer);clearTimeout(pane.resizeRequest?.timer);pane.resizeRequest=null;cancelAnimationFrame(pane.followFrame);pane.followFrame=0;cancelAnimationFrame(pane.scrollIntentFrame);pane.scrollIntentFrame=0;}
   }
   const SYNC_BEGIN_BYTES=encoder.encode('\x1b[?2026h'),SYNC_END_BYTES=encoder.encode('\x1b[?2026l');
   const CLEAR_SCR_BYTES=encoder.encode('\x1b[2J'),CLEAR_SB_BYTES=encoder.encode('\x1b[3J');
@@ -1353,19 +1353,46 @@
     if(pane.lastFullRepaintSig===sig&&now-(pane.lastFullRepaintAt||0)<=10000){pane.lastFullRepaintAt=now;return true;}
     pane.lastFullRepaintSig=sig;pane.lastFullRepaintAt=now;return false;
   }
-  const HIDDEN_FRAME_MAX_COUNT=64,HIDDEN_FRAME_MAX_BYTES=262144;
+  const HIDDEN_FRAME_MAX_COUNT=64,HIDDEN_FRAME_MAX_BYTES=262144,HISTORY_CHUNK_BYTES=32768;
+  function isChunkedSnapshotStart(host,session,op,data){
+    if(op===8||host.capabilities.history_chunks!==1||data.context?.kind!=='snapshot')return false;
+    const len=data.bytes?.length||0,end=host.controls[session]?.history_end;
+    if(len>HISTORY_CHUNK_BYTES)return true;
+    if(len===HISTORY_CHUNK_BYTES)return !Number.isSafeInteger(end)||data.context.end_position!==end;
+    return Number.isSafeInteger(end)&&data.context.end_position<end;
+  }
+  function isChunkedReplayDone(host,session,replay,context,rawLength){
+    if(!replay)return true;
+    if(context?.kind!=='resume')return false;
+    if(!rawLength)return true;
+    const end=host.controls[session]?.history_end;
+    return Number.isSafeInteger(end)&&context.end_position>=end&&rawLength<HISTORY_CHUNK_BYTES;
+  }
   function isPaneRendered(pane){
     return Boolean(pane&&livePane(pane)&&!pane.el.hidden&&!document.hidden);
+  }
+  function clearRecoveryPending(pane){
+    pane.recoveryPending=false;
+    if(pane.recoveryTimer){clearTimeout(pane.recoveryTimer);pane.recoveryTimer=0;}
+  }
+  function updatePaneReady(pane){
+    pane.ready=Boolean(pane.host.connected&&!pane.writing&&!pane.frames.length&&!pane.replayPending&&!pane.chunkedReplay&&!pane.recoveryPending);
+    setPaneInput(pane);
   }
   function wakeRenderedPane(pane){
     if(!isPaneRendered(pane))return;
     if(pane.deferredSnapshot){
       pane.deferredSnapshot=false;
       pane.frames=[];pane.hiddenBufferedBytes=0;pane.replayPending=0;
+      pane.chunkedReplay=false;pane.skippingChunkedReplay=false;clearRecoveryPending(pane);
       recoverPane(pane);
+      updatePaneReady(pane);
       return;
     }
     drainPane(pane);
+    if(!pane.writing&&!pane.frames.length&&!pane.replayPending&&!pane.chunkedReplay&&!pane.recoveryPending&&!pane.ready&&pane.host.connected){
+      updatePaneReady(pane);
+    }
   }
   let updateHint='',updateCheckPending=false;
   function receiveUpdateHint(message){
@@ -1382,7 +1409,7 @@
     host.helloSent=false;host.subscriptionSignature='';host.phase='connecting';host.error='';host.meter.reset(performance.now(),host.retry);host.rates={tx:0,rx:0};host.pingSentAt=null;
     for(const pane of panes.values())if(pane.host===host){
       pane.resumeControl=pane.resumeControl||host.controls[pane.raw]?.owner===true;
-      pane.generation=host.generation;pane.bindHeader();pane.bindInput();pane.bindObserver();pane.writing=false;pane.lastSize='';pane.lastAttempt='';pane.limitedSize=null;pane.resizePaused=false;pane.frames=[];pane.replayPending=0;pane.recoveryPending=false;pane.chunkedReplay=false;
+      pane.generation=host.generation;pane.bindHeader();pane.bindInput();pane.bindObserver();pane.writing=false;pane.lastSize='';pane.lastAttempt='';pane.limitedSize=null;pane.resizePaused=false;pane.frames=[];pane.replayPending=0;clearRecoveryPending(pane);pane.chunkedReplay=false;pane.skippingChunkedReplay=false;pane.deferredSnapshot=false;pane.hiddenBufferedBytes=0;
     }
     let url;try{url=C.socketURL(host.config.relay,location.origin);const safe=new URL(url);safe.searchParams.delete('token');url=safe.toString();}
     catch(error){host.error=error.message;host.phase='invalid';updateConnection();renderHosts();return;}
@@ -1431,22 +1458,25 @@
             if(replay)pane.lastFullRepaintSig='';
             else if(isDuplicateFullRepaint(pane,data.bytes))return;
             const size=data.context||host.controls[data.session];
+            const snapshotReset=op===8||(op===23&&data.context?.kind==='snapshot');
             const rendered=isPaneRendered(pane);
             if(!rendered){
-              if(replay){
-                pane.frames=[];pane.hiddenBufferedBytes=0;pane.deferredSnapshot=false;pane.replayPending=0;
+              if(snapshotReset){
+                pane.frames=[];pane.hiddenBufferedBytes=0;pane.deferredSnapshot=false;
+                pane.replayPending=0;pane.chunkedReplay=false;pane.skippingChunkedReplay=false;clearRecoveryPending(pane);
               }
               if(!pane.deferredSnapshot){
                 const nextBytes=(pane.hiddenBufferedBytes||0)+(data.bytes?.length||0);
                 if(pane.frames.length>=HIDDEN_FRAME_MAX_COUNT||nextBytes>HIDDEN_FRAME_MAX_BYTES){
-                  pane.frames=[];pane.hiddenBufferedBytes=0;pane.replayPending=0;pane.deferredSnapshot=true;
+                  pane.frames=[];pane.hiddenBufferedBytes=0;pane.replayPending=0;
+                  pane.chunkedReplay=false;pane.skippingChunkedReplay=false;clearRecoveryPending(pane);
+                  pane.deferredSnapshot=true;
                 }else{
                   pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
                   pane.hiddenBufferedBytes=nextBytes;
                   if(replay){
                     pane.replayPending++;
-                    if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
-                      pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
+                    if(snapshotReset)pane.chunkedReplay=isChunkedSnapshotStart(host,data.session,op,data);
                     pane.ready=false;pane.term.options.disableStdin=true;
                     if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
                   }
@@ -1455,19 +1485,17 @@
               metrics.outputFrames++;
             }else{
               pane.hiddenBufferedBytes=0;
-              if(op===8&&pane.frames.length){
+              if(snapshotReset&&pane.frames.length){
                 let droppedReplays=0;
                 for(const queued of pane.frames)if(queued.op===8||['snapshot','resume'].includes(queued.context?.kind))droppedReplays++;
                 pane.frames.length=0;
                 if(droppedReplays)pane.replayPending=Math.max(0,pane.replayPending-droppedReplays);
-                pane.chunkedReplay=false;
+                pane.chunkedReplay=false;pane.skippingChunkedReplay=false;
               }
               pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
               if(replay){
                 pane.replayPending++;
-                if(op===8)pane.chunkedReplay=false;
-                else if(host.capabilities.history_chunks===1&&data.context?.kind==='snapshot'&&Number.isSafeInteger(host.controls[data.session]?.history_end))
-                  pane.chunkedReplay=data.context.end_position<host.controls[data.session].history_end;
+                if(snapshotReset)pane.chunkedReplay=isChunkedSnapshotStart(host,data.session,op,data);
                 pane.ready=false;pane.term.options.disableStdin=true;
                 if(data.context?.kind==='resume')metrics.historyResumes++;else metrics.snapshots++;
               }metrics.outputFrames++;drainPane(pane);
@@ -1562,7 +1590,7 @@
       const created=host.catalog.flatMap(win=>win.sessions||[]).find(session=>!pendingNew.sessions.has(session.id));
       if(created){host.pendingNewSession=null;if(pendingNew.selection===workspaceSelection&&validOwner(pendingNew.context))openView(key(host,created.id));}
     }
-    for(const pane of panes.values())if(pane.host===host){pane.ready=host.connected&&!pane.writing&&!pane.frames.length&&!pane.replayPending&&!pane.chunkedReplay;setPaneInput(pane);const data=sessionInfo(pane.sid);if(data){pane.title.textContent=data.win.title+'（'+agentType(data.session,data.win.title)+'）';TabThemes.apply(pane.title.parentElement,data.win.tab_theme);updateAgentMode(pane);}drainPane(pane);void ensureManaged(pane);}
+    for(const pane of panes.values())if(pane.host===host){updatePaneReady(pane);const data=sessionInfo(pane.sid);if(data){pane.title.textContent=data.win.title+'（'+agentType(data.session,data.win.title)+'）';TabThemes.apply(pane.title.parentElement,data.win.tab_theme);updateAgentMode(pane);}drainPane(pane);void ensureManaged(pane);}
     renderTree();renderTabs();renderHosts();renderDaemonMonitor();if(layoutChanged)renderLayout();subscribe();updateConnection();updateFooter();if(greeting||host.id==='local')refreshDirectories();
     const currentPane=panes.get(active);
     if(connectedNow&&currentPane?.host===host)calibrateManagedJournal(currentPane);
@@ -1574,9 +1602,23 @@
     pane.historyCursor=null;pane.historyInitialized=false;
     if(pane.replayPending||pane.recoveryPending)return;
     pane.recoveryPending=true;pane.recoveryGeneration=pane.host.generation;
-    const sessions=openTabs.map(id=>panes.get(id)).filter(item=>item?.host===pane.host&&sessionInfo(item.sid)).map(item=>item.raw);
-    if(send(pane,16,{sessions,refresh:true},false))metrics.historyRecoveries++;
-    else pane.recoveryPending=false;
+    const sessions=[...new Set([pane.raw,...openTabs.map(id=>panes.get(id)).filter(item=>item?.host===pane.host&&sessionInfo(item.sid)).map(item=>item.raw),...(pane.host.backgroundSubscribed||[])])];
+    const request=pane.host.capabilities.targeted_refresh===1?{sessions,refresh_sessions:[pane.raw]}:{sessions,refresh:true};
+    if(send(pane,16,request,false)){
+      metrics.historyRecoveries++;
+      clearTimeout(pane.recoveryTimer);
+      const context=owner(pane.host);
+      pane.recoveryTimer=setTimeout(()=>{
+        pane.recoveryTimer=0;
+        if(!validOwner(context)||!livePane(pane)||!pane.recoveryPending)return;
+        pane.recoveryPending=false;
+        if(!pane.replayPending)updatePaneReady(pane);
+      },5000);
+      updatePaneReady(pane);
+    }else{
+      clearRecoveryPending(pane);
+      updatePaneReady(pane);
+    }
   }
   function drainPane(pane){
     if(!isPaneRendered(pane)||pane.writing||pane.resizeRequest||!pane.host.controls[pane.raw]||!pane.frames.length)return;
@@ -1604,17 +1646,39 @@
         if(frame.context?.v===2)frame.context={...frame.context,end_position:endPos};
       }
     }
+    const rawFrameLength=frame.bytes.length;
     const readingDistance=!pane.followOutput&&buffer.type==='normal'&&Number.isFinite(buffer.viewportY)?Math.max(0,buffer.baseY-buffer.viewportY):null;
     const tracked=frame.context?C.historyFrameBytes(frame.context,frame.bytes,pane.historyCursor):{bytes:frame.bytes,position:null,reset:replay};
     if(!tracked){
       if(replay)pane.replayPending=Math.max(0,pane.replayPending-1);
-      recoverPane(pane);drainPane(pane);return;
+      pane.chunkedReplay=false;pane.skippingChunkedReplay=false;
+      recoverPane(pane);
+      updatePaneReady(pane);
+      drainPane(pane);return;
+    }
+    if(pane.skippingChunkedReplay){
+      if(!replay||tracked.reset){
+        pane.skippingChunkedReplay=false;
+        if(!replay)pane.chunkedReplay=false;
+      }else{
+        pane.replayPending=Math.max(0,pane.replayPending-1);
+        if(!pane.replayPending)clearRecoveryPending(pane);
+        if(frame.context?.v===2&&tracked.position!==null)pane.historyCursor={position:tracked.position,epoch:frame.context.epoch,stream_id:frame.context.stream_id};
+        if(isChunkedReplayDone(pane.host,pane.raw,replay,frame.context,rawFrameLength)){
+          pane.chunkedReplay=false;pane.skippingChunkedReplay=false;
+        }
+        updatePaneReady(pane);
+        drainPane(pane);return;
+      }
     }
     if(tracked.reset&&readingDistance!==null&&buffer.baseY>0){
       if(replay)pane.replayPending=Math.max(0,pane.replayPending-1);
-      pane.recoveryPending=false;pane.historyInitialized=true;
+      pane.skippingChunkedReplay=Boolean(pane.chunkedReplay);
+      if(!pane.chunkedReplay)clearRecoveryPending(pane);
+      pane.historyInitialized=true;
       if(frame.context?.v===2&&tracked.position!==null)pane.historyCursor={position:tracked.position,epoch:frame.context.epoch,stream_id:frame.context.stream_id};
       pane.pendingRefreshOnFollow=true;pane.history.textContent='正在阅读历史，返回底部后同步当前画面';pane.history.hidden=false;
+      updatePaneReady(pane);
       drainPane(pane);return;
     }
     const solicitedReplay=tracked.reset&&performance.now()-(pane.replayRequestedAt??-1e9)<15000;
@@ -1642,10 +1706,9 @@
     const writeGeneration=pane.generation;
     pane.term.write(frame.bytes,()=>{
       if(!livePane(pane)||pane.generation!==writeGeneration)return;
-      pane.writing=false;if(replay){pane.replayPending=Math.max(0,pane.replayPending-1);pane.historyInitialized=true;if(!pane.replayPending)pane.recoveryPending=false;}
-      if(pane.chunkedReplay&&(!replay||(frame.context?.kind==='resume'&&(!tracked.bytes.length||frame.context.end_position>=(pane.host.controls[pane.raw]?.history_end??0)))))pane.chunkedReplay=false;
-      pane.ready=pane.host.connected&&!pane.writing&&!pane.frames.length&&!pane.replayPending&&!pane.chunkedReplay;
-      setPaneInput(pane);
+      pane.writing=false;if(replay){pane.replayPending=Math.max(0,pane.replayPending-1);pane.historyInitialized=true;if(!pane.replayPending)clearRecoveryPending(pane);}
+      if(pane.chunkedReplay&&isChunkedReplayDone(pane.host,pane.raw,replay,frame.context,rawFrameLength))pane.chunkedReplay=false;
+      updatePaneReady(pane);
       focusFeedTarget(pane);
       window.SuperMonoTerminalComposer?.output(pane,{replaying:replay});
       pane.followOutput=C.localHistoryPolicy('output',{following:pane.followOutput}).follow;
@@ -2250,7 +2313,8 @@
     if(wasActive){workspaceSelection++;active=firstLeaf(layout)||openTabs[openTabs.length-1]||'';}
     if(!layout&&active)layout=active;
     // Closed views unsubscribe and release GPU/parser resources. Reopen requests bounded history.
-    cancelAnimationFrame(panes.get(sid)?.followFrame);cancelAnimationFrame(panes.get(sid)?.scrollIntentFrame);C.disposePane(panes,sid);
+    const closingPane=panes.get(sid);if(closingPane)clearRecoveryPending(closingPane);
+    cancelAnimationFrame(closingPane?.followFrame);cancelAnimationFrame(closingPane?.scrollIntentFrame);C.disposePane(panes,sid);
     if(active&&panes.has(active)){selectedHost=panes.get(active).host.id;updateConnection();renderHosts();}
     if(wasActive)calibrateManagedJournal(panes.get(active));
     if(redraw){renderTree();renderTabs();renderLayout();subscribe();}

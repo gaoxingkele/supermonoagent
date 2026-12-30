@@ -236,6 +236,7 @@ class Frontend:
         self.update_clients = set()
         self.update_windows = {}
         self.update_watchdog = None
+        self.update_wake = asyncio.Event()
 
     @staticmethod
     def _response(connection, status, body, content_type, *, immutable=False):
@@ -291,11 +292,20 @@ class Frontend:
                 "available": {"revision": candidate["revision"], "sequence": candidate["sequence"]} if candidate else None}
 
     def _start_update_watchdog(self):
+        self.update_wake.set()
         if self.update_watchdog is None or self.update_watchdog.done():
             self.update_watchdog = asyncio.create_task(self._watch_update_boot())
 
     async def _watch_update_boot(self):
         while True:
+            before = await asyncio.to_thread(self.update_store.status)
+            if not before.get("pending"):
+                self.update_wake.clear()
+                try:
+                    await asyncio.wait_for(self.update_wake.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
             await asyncio.sleep(.25)
             before = await asyncio.to_thread(self.update_store.status)
             if not before.get("pending"):
@@ -666,7 +676,8 @@ class Frontend:
                         return
                     selected = set(sessions)
                     added = list(dict.fromkeys(sid for sid in sessions if sid not in subscribed))
-                    if body.get('refresh') is True or not added:
+                    modern_chunks = ((self.views.get(client) or {}).get('capabilities') or {}).get('history_chunks') == 1
+                    if body.get('refresh') is True or body.get('refresh_sessions') is not None or not added or modern_chunks:
                         await upstream.send(message)
                         subscribed = selected
                         return
