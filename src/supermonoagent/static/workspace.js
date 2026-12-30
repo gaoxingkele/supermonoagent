@@ -1322,7 +1322,7 @@
     if(host.id==='local'){runtimeDefaultToken='';if(prefilledTokenTarget){$('relay-profile-token').value='';prefilledTokenTarget='';}}
     host.pendingNewSession=null;host.generation++;clearTimeout(host.retryTimer);clearInterval(host.pingTimer);clearTimeout(host.pingRetryTimer);host.pingRetryTimer=0;
     if(host.ws){host.ws.onclose=null;host.ws.close();host.ws=null;}host.connected=false;host.supported=false;host.activity.clear();updateSessionDots();
-    for(const pane of panes.values())if(pane.host===host){pane.ready=false;pane.term.options.disableStdin=true;clearRecoveryPending(pane);clearTimeout(pane.redrawTimer);clearTimeout(pane.resizeRequest?.timer);pane.resizeRequest=null;cancelAnimationFrame(pane.followFrame);pane.followFrame=0;cancelAnimationFrame(pane.scrollIntentFrame);pane.scrollIntentFrame=0;}
+    for(const pane of panes.values())if(pane.host===host){pane.ready=false;pane.term.options.disableStdin=true;clearRecoveryPending(pane);clearTimeout(pane.redrawTimer);pane.redrawTimer=0;pane.redrawRestore=null;clearTimeout(pane.resizeRequest?.timer);pane.resizeRequest=null;cancelAnimationFrame(pane.followFrame);pane.followFrame=0;cancelAnimationFrame(pane.scrollIntentFrame);pane.scrollIntentFrame=0;}
   }
   const SYNC_BEGIN_BYTES=encoder.encode('\x1b[?2026h'),SYNC_END_BYTES=encoder.encode('\x1b[?2026l');
   const CLEAR_SCR_BYTES=encoder.encode('\x1b[2J'),CLEAR_SB_BYTES=encoder.encode('\x1b[3J');
@@ -2023,9 +2023,20 @@
     pane.lastSize=size.cols+'x'+size.rows;
     if(request.stage==='fit')pane.limitedSize=size.owner&&(size.cols!==request.cols||size.rows!==request.rows)?{wanted:{cols:request.cols,rows:request.rows},actual:{cols:size.cols,rows:size.rows}}:null;
     if(request.stage==='redraw-out'){
-      const restore=pane.redrawRestore;pane.redrawRestore=null;
-      if(restore&&size.owner)requestResize(pane,restore,false,'redraw-back');
-    }else if(request.stage==='redraw-back')pane.history.textContent='终端画面已同步';
+      const restore=pane.redrawRestore;
+      if(restore&&size.owner){
+        clearTimeout(pane.redrawTimer);
+        const context=owner(pane.host);
+        // Wait past full-screen TUI / ConPTY resize debounce (~500ms) so the app observes
+        // the intermediate size and repaints instead of coalescing out->back into a no-op.
+        pane.redrawTimer=setTimeout(()=>{
+          pane.redrawTimer=0;
+          const target=pane.redrawRestore;pane.redrawRestore=null;
+          if(!validOwner(context)||!livePane(pane)||!target||!pane.host.controls[pane.raw]?.owner)return;
+          if(!requestResize(pane,target,false,'redraw-back')){pane.wantControl=true;fitPane(pane,true);}
+        },650);
+      }else pane.redrawRestore=null;
+    }else if(request.stage==='redraw-back'){pane.history.textContent='终端画面已同步';scheduleFit(pane);}
   }
   function fitPane(pane, takeover=false) {
     if(!pane||!livePane(pane)||pane.writing||pane.replayPending||!pane.host.controls[pane.raw]||!visibleIDs().includes(pane.sid)||pane.screen.clientWidth<20||pane.screen.clientHeight<20)return;
@@ -2034,7 +2045,7 @@
       if(pane.preserveGrid.geometry===viewportGeometry(pane)&&!takeover&&!pane.wantControl){applyGrid(pane);updateFooter();return;}
       pane.preserveGrid=null;
     }
-    applyGrid(pane);if(pane.resizeRequest||pane.resizePaused)return;
+    applyGrid(pane);if(pane.resizeRequest||pane.resizePaused||pane.redrawRestore)return;
     let proposed;try{proposed=pane.fit.proposeDimensions();}catch{return;}if(!proposed)return;
     const desired=C.terminalSize(proposed.cols,proposed.rows),lease=pane.host.controls[pane.raw];
     takeover=takeover||pane.wantControl;

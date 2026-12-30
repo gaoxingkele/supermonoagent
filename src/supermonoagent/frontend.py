@@ -41,7 +41,7 @@ UI_FILES = ("workspace.html", "workspace.js", "workspace.css", "terminal-client.
             "agent-modes/codex.json", "agent-modes/claude-code.json", "agent-modes/grok.json",
             "agent-modes/kimi.json", "agent-modes/pi-dev.json", "agent-modes/cursor-cli.json")
 STATIC_ROOT = Path(__file__).parent / "static"
-WORKSPACE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'"
+WORKSPACE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: ws: wss:; img-src 'self' data:; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'"
 _LOCAL_WORKSPACES = "/__local-workspaces"
 _LOCAL_WORKSPACE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
 _LOCAL_WORKSPACE_FIELDS = {'id', 'name', 'port', 'owner_token_file'}
