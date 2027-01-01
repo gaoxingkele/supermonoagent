@@ -5,7 +5,8 @@
 #screen[data-viewport-mode=readable]::-webkit-scrollbar{display:none}
 /* FitAddon subtracts xterm padding, but cannot subtract parent border-box padding. */
 #screen>.xterm{padding:5px 6px 0}
-#screen-history{flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:none;background:var(--bg);touch-action:pan-x pan-y}
+#screen-history{flex:1;min-height:0;min-width:0;overflow:auto;scrollbar-width:none;overscroll-behavior:none;background:var(--bg);touch-action:none}
+#screen-history::-webkit-scrollbar{display:none}
 #history-terminal>.xterm{padding:5px 6px 0;pointer-events:none}
 #resume{max-width:calc(100% - 16px)}
 /* Status text must not resize a phone-owned remote terminal. */
@@ -75,7 +76,8 @@ dialog input,dialog select{min-width:0;max-width:100%}
 @media(max-height:430px){#terminal-actions{padding-top:3px;padding-bottom:3px}#terminal-actions button{min-height:32px}}
 
 /* A history hint must not resize the shared PTY when this phone owns it. */
-#resume{position:absolute;z-index:3;top:58px;right:8px;border:1px solid var(--line);border-radius:7px;box-shadow:0 3px 12px #0005}
+#resume{position:absolute;z-index:6;top:58px;right:8px;border:1px solid #49679c;border-radius:7px;background:#233552;color:#edf4ff;box-shadow:0 3px 12px #0008}
+#resume button{background:#304b78;border-color:#5b7db8;color:#fff;font-weight:600}
 @media(max-height:430px){#resume{top:45px}}
 
 #terminal-status{flex:none;max-height:5.6em;overflow:auto;white-space:normal;overflow-wrap:anywhere;padding:5px 8px;background:#202630;color:#edf2ff;border-top:1px solid #465166;font:12px/1.4 system-ui,sans-serif;}

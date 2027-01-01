@@ -122,11 +122,31 @@ async def check_buttons(playwright):
                     touch=await page.context.new_cdp_session(page)
                     x=bounds['x']+bounds['width']/2;y=bounds['y']+bounds['height']/2-40
                     before=bytes(session.pty.written)
+                    await page.wait_for_timeout(800)
+                    session.pty.inbox.put(b'\x1b[H\x1b[2Japp.py 42 "text"\r\n\x1b[31mError 7\x1b[0m\r\n')
+                    await page.wait_for_function("MobileTerminal.terminal.buffer.active.getLine(0)?.translateToString(true).includes('app.py')")
+                    await page.wait_for_timeout(800)
+                    session.pty.inbox.put(b'\x1b[H\x1b[2Jsecond-frame-live\r\n')
+                    await page.wait_for_function("MobileTerminal.terminal.buffer.active.getLine(0)?.translateToString(true).includes('second-frame-live')")
                     await touch.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':x,'y':y}]})
                     await touch.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':x,'y':y+80}]})
                     await touch.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]})
                     await page.wait_for_function('!document.getElementById("screen-history").hidden')
                     assert bytes(session.pty.written)==before, 'Touch history stays local; native paging is an explicit Codex button action'
+                    # History view must preserve native ANSI colors AND apply text highlighting.
+                    await page.wait_for_function("""() => {
+                        const spans = [...document.querySelectorAll('#history-terminal .xterm-rows span')];
+                        const highlightedText = spans.filter(s => getComputedStyle(s).color === 'rgb(229, 192, 123)').map(s => s.textContent).join('');
+                        const hasNativeRed = spans.some(s => s.textContent.includes('Error') && s.classList.contains('xterm-fg-1'));
+                        return highlightedText.includes('app.py') && highlightedText.includes('"text"') && hasNativeRed;
+                    }""")
+                    # Swiping back up on #screen-history (even in small multi-step increments) must smoothly return to live #screen.
+                    await touch.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':x,'y':y+120}]})
+                    for step_y in (y+112, y+104, y+92, y+70, y+40, y+10):
+                        await touch.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':x,'y':step_y}]})
+                    await touch.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]})
+                    await page.wait_for_function('document.getElementById("screen-history").hidden && !document.getElementById("screen").hidden')
+                    assert bytes(session.pty.written)==before, 'Swiping back out of local history must not write remote input'
                     session.pty.inbox.put(b'\x1b[?1049l')
                     await page.wait_for_function("MobileTerminal.terminal.buffer.active.type==='normal'")
                     # Even a size owner must not resize the PTY just by showing a history hint.

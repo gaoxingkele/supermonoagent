@@ -33,11 +33,11 @@
     },
     {
         "path":  "mobile/app.css",
-        "sha256":  "1ef92ed06c558705e7c638f1e63f21ff278b68007570961d7e4a18e19c001028"
+        "sha256":  "77b76d1c1c2df690d034e43c9a2db3bb8472c7d9936cdd181c3fe27e656155a9"
     },
     {
         "path":  "mobile/app.js",
-        "sha256":  "80f93737eab92cc2546241176200139d2147276265f6c4ae9fb32c2203bbcf8f"
+        "sha256":  "15a51f877ca6736d91be7aa5529b31613a196e77cc37f3b407eb6404aaaf02d3"
     },
     {
         "path":  "mobile/index.html",
