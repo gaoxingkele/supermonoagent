@@ -1353,13 +1353,15 @@
     if(pane.lastFullRepaintSig===sig&&now-(pane.lastFullRepaintAt||0)<=10000){pane.lastFullRepaintAt=now;return true;}
     pane.lastFullRepaintSig=sig;pane.lastFullRepaintAt=now;return false;
   }
-  const HIDDEN_FRAME_MAX_COUNT=64,HIDDEN_FRAME_MAX_BYTES=262144,HISTORY_CHUNK_BYTES=32768;
+  const HIDDEN_FRAME_MAX_COUNT=256,HIDDEN_FRAME_MAX_BYTES=262144,HISTORY_CHUNK_BYTES=32768;
   function isChunkedSnapshotStart(host,session,op,data){
     if(op===8||host.capabilities.history_chunks!==1||data.context?.kind!=='snapshot')return false;
     const len=data.bytes?.length||0,end=host.controls[session]?.history_end;
-    if(len>HISTORY_CHUNK_BYTES)return true;
-    if(len===HISTORY_CHUNK_BYTES)return !Number.isSafeInteger(end)||data.context.end_position!==end;
-    return Number.isSafeInteger(end)&&data.context.end_position<end;
+    // A frame larger than HISTORY_CHUNK_BYTES (32 KiB) is an unchunked full snapshot
+    // (for example a local host sending <=256 KiB in a single frame), never chunk 0 of N.
+    if(len>HISTORY_CHUNK_BYTES)return false;
+    if(Number.isSafeInteger(end))return data.context.end_position<end;
+    return len===HISTORY_CHUNK_BYTES;
   }
   function isChunkedReplayDone(host,session,replay,context,rawLength){
     if(!replay)return true;
@@ -1467,10 +1469,28 @@
               }
               if(!pane.deferredSnapshot){
                 const nextBytes=(pane.hiddenBufferedBytes||0)+(data.bytes?.length||0);
-                if(pane.frames.length>=HIDDEN_FRAME_MAX_COUNT||nextBytes>HIDDEN_FRAME_MAX_BYTES){
+                const prev=!replay&&pane.frames.length?pane.frames[pane.frames.length-1]:null;
+                const canMerge=Boolean(
+                  prev&&prev.op===op&&prev.op!==8&&!['snapshot','resume'].includes(prev.context?.kind)
+                  &&(prev.grid?.cols||0)===(size?.cols||0)&&(prev.grid?.rows||0)===(size?.rows||0)
+                  &&((prev.bytes?.length||0)+(data.bytes?.length||0)<=65536)
+                  &&((!prev.context&&!data.context)||(
+                    prev.context&&data.context&&prev.context.v===data.context.v
+                    &&prev.context.kind===data.context.kind&&prev.context.epoch===data.context.epoch
+                    &&(prev.context.v!==2||(prev.context.stream_id===data.context.stream_id
+                      &&data.context.end_position-(data.bytes?.length||0)===prev.context.end_position))
+                  ))
+                );
+                if(nextBytes>HIDDEN_FRAME_MAX_BYTES||(!canMerge&&pane.frames.length>=HIDDEN_FRAME_MAX_COUNT)){
                   pane.frames=[];pane.hiddenBufferedBytes=0;pane.replayPending=0;
                   pane.chunkedReplay=false;pane.skippingChunkedReplay=false;clearRecoveryPending(pane);
                   pane.deferredSnapshot=true;
+                }else if(canMerge){
+                  const merged=new Uint8Array(prev.bytes.length+data.bytes.length);
+                  merged.set(prev.bytes,0);merged.set(data.bytes,prev.bytes.length);
+                  prev.bytes=merged;
+                  if(prev.context?.v===2)prev.context={...prev.context,end_position:data.context.end_position};
+                  pane.hiddenBufferedBytes=nextBytes;
                 }else{
                   pane.frames.push({op,bytes:data.bytes,context:data.context||null,grid:size?{cols:size.cols,rows:size.rows}:null});
                   pane.hiddenBufferedBytes=nextBytes;
@@ -1597,9 +1617,9 @@
     wakeFeedTargets();
     scheduleVisibleFit();
   }
-  function recoverPane(pane){
+  function recoverPane(pane,{resetCursor=false}={}){
     if(!livePane(pane))return;
-    pane.historyCursor=null;pane.historyInitialized=false;
+    if(resetCursor){pane.historyCursor=null;pane.historyInitialized=false;}
     if(pane.replayPending||pane.recoveryPending)return;
     pane.recoveryPending=true;pane.recoveryGeneration=pane.host.generation;
     const sessions=[...new Set([pane.raw,...openTabs.map(id=>panes.get(id)).filter(item=>item?.host===pane.host&&sessionInfo(item.sid)).map(item=>item.raw),...(pane.host.backgroundSubscribed||[])])];
@@ -1663,7 +1683,7 @@
     if(!tracked){
       if(replay)pane.replayPending=Math.max(0,pane.replayPending-1);
       pane.chunkedReplay=false;pane.skippingChunkedReplay=false;
-      recoverPane(pane);
+      recoverPane(pane,{resetCursor:true});
       updatePaneReady(pane);
       drainPane(pane);return;
     }
@@ -1727,6 +1747,11 @@
         if(!pane.followOutput){pane.unreadOutput=true;pane.history.textContent='有新输出 · 到末尾后恢复跟随';pane.history.hidden=false;}
         window.dispatchEvent(new CustomEvent('sma:window-output',{detail:{sid:pane.sid,bytes:frame.bytes.length}}));
       }
+      if(replay&&!pane.replayPending&&!pane.chunkedReplay){
+        if(pane.followOutput!==false){pane.followingProgrammatically=true;pane.term.scrollToBottom();pane.followingProgrammatically=false;keepFollowing(pane);}
+        pane.highlighter?.request();
+      }
+      updateJumpBottom(pane);
       if(frame.context?.v===2&&tracked.position!==null)pane.historyCursor={position:tracked.position,epoch:frame.context.epoch,stream_id:frame.context.stream_id};
       // xterm preserves a paused viewport (including its own scrollback trim).
       // Reanchoring by distance from the growing bottom would move the reader.
@@ -1786,8 +1811,22 @@
       session.learnedAgent=next;aggregateCatalog();const info=sessionInfo(pane.sid);if(info)pane.title.textContent=info.win.title+'（'+agentType(info.session,info.win.title)+'）';renderTree();return false;
     });
     pane.localDraftRaw=data.session.interaction_mode!=='managed';
-    pane.highlighter=C.createHighlighter(term,{enabled:highlightEnabled,presentationStyle:'codex',isVisible:()=>isPaneRendered(pane),minIntervalMs:120});
+    pane.highlighter=C.createHighlighter(term,{enabled:highlightEnabled,presentationStyle:'codex',isVisible:()=>isPaneRendered(pane)&&!pane.replayPending,minIntervalMs:120});
     pane.questions=window.TerminalQuestions?.create(pane,{enabled:highlightEnabled,isCurrent:livePane});
+    pane.jumpBottom=button('回到底部 ↓','立即跳转到最新屏幕内容',event=>{
+      event?.stopPropagation?.();
+      if(!livePane(pane))return;
+      if(pane.historyMode)exitPaneHistory(pane);
+      pane.unreadOutput=false;pane.history.hidden=true;pane.followOutput=true;
+      if(pane.term.buffer.active.type==='alternate')pageHistory(pane,'end','button');
+      else{pane.followingProgrammatically=true;pane.term.scrollToBottom();pane.followingProgrammatically=false;keepFollowing(pane);}
+      updateJumpBottom(pane);
+      focusPaneInput(pane,true);
+    });
+    pane.jumpBottom.className='pane-jump-bottom';
+    pane.jumpBottom.style.cssText='position:absolute;right:16px;bottom:14px;z-index:6;padding:4px 11px;border-radius:999px;border:1px solid #49679c;background:rgba(30,46,74,0.94);color:#edf4ff;font-size:12px;font-weight:600;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.45);';
+    pane.jumpBottom.hidden=true;
+    screen.append(pane.jumpBottom);
     panes.set(sid,pane);setRenderer(pane,false);updateAgentMode(pane);watchAgentContent(pane);
     pane.journalLayer=node('div','pane-journal-layer');pane.journalLayer.hidden=true;screen.append(pane.journalLayer);
     pane.journalToggle=button('代码：显示','显示或折叠此终端的代码记录',()=>showPaneJournal(pane));pane.journalToggle.setAttribute('aria-pressed','true');
@@ -1845,6 +1884,7 @@
       if(normal&&(explicit||(!pane.writing&&!pane.followFrame&&pane.followGeometry===viewportGeometry(pane))))
         pane.followOutput=C.localHistoryPolicy('observe',{following:pane.followOutput,atBottom:term.buffer.active.viewportY===term.buffer.active.baseY,userInitiated:true}).follow;
       if(normal&&pane.followOutput&&pane.unreadOutput){pane.unreadOutput=false;pane.history.hidden=true;}
+      updateJumpBottom(pane);
     });
     el.append(history);
     pane.bindHeader=()=>{
@@ -1927,13 +1967,20 @@
     if(!lines.some(line=>line.trim()))return false;
     return pane.screenArchive.record({cols:pane.term.cols,rows:pane.term.rows,lines});
   }
+  function updateJumpBottom(pane){
+    if(!pane?.jumpBottom)return;
+    const buf=pane.term?.buffer?.active;
+    const away=Boolean(pane.historyMode||pane.followOutput===false||(buf&&buf.type==='normal'&&buf.viewportY<buf.baseY));
+    pane.jumpBottom.hidden=!away;
+    if(away)pane.jumpBottom.textContent=pane.unreadOutput?'有新输出 · 回到底部 ↓':'回到底部 ↓';
+  }
   function renderPaneHistory(pane){
     const frame=pane.screenArchive.current;if(!frame){exitPaneHistory(pane);return;}
     pane.historyMode=true;pane.followOutput=false;pane.screen.classList.add('screen-history-active');pane.historyView.hidden=false;pane.historyView.replaceChildren(document.createTextNode(frame.lines.join('\n')));
-    const message='只读历史 · 画面 #'+frame.id+' · 已保留 '+pane.screenArchive.length+' 帧';pane.history.textContent=message;pane.history.title=message;pane.history.hidden=false;
+    const message='只读历史 · 画面 #'+frame.id+' · 已保留 '+pane.screenArchive.length+' 帧';pane.history.textContent=message;pane.history.title=message;pane.history.hidden=false;updateJumpBottom(pane);
   }
   function exitPaneHistory(pane){
-    pane.screenArchive.bottom();pane.historyMode=false;pane.screen.classList.remove('screen-history-active');pane.historyView.hidden=true;pane.historyView.textContent='';pane.history.textContent='已退出本地历史画面';pane.history.title=pane.history.textContent;pane.history.hidden=false;
+    pane.screenArchive.bottom();pane.historyMode=false;pane.screen.classList.remove('screen-history-active');pane.historyView.hidden=true;pane.historyView.textContent='';pane.history.textContent='已退出本地历史画面';pane.history.title=pane.history.textContent;pane.history.hidden=false;updateJumpBottom(pane);
   }
   function pageHistory(pane,direction,source='button'){
     if(direction==='end'&&pane.unreadOutput){pane.unreadOutput=false;pane.history.hidden=true;}
@@ -1980,6 +2027,7 @@
   function keepFollowing(pane){
     if(!livePane(pane)||!pane.followOutput)return;
     if(pane.pendingRefreshOnFollow){pane.pendingRefreshOnFollow=false;recoverPane(pane);}
+    updateJumpBottom(pane);
     if(pane.followFrame)return;
     const context=owner(pane.host);let settled=0;
     const follow=()=>{
@@ -3509,8 +3557,9 @@
     socket.onerror=()=>finish('无法连接电脑目录。');socket.onclose=()=>finish('无法验证此电脑的在线身份。');
   };
   for(const [id,projection] of [['journal-history','history'],['journal-conversation','conversation']])if($(id))$(id).onclick=()=>openPaneJournal(panes.get(active),projection);
-  const journalHealthTimer=setInterval(()=>{if(document.hidden)return;for(const pane of panes.values()){
-    if(!usesManagedJournalEvents(pane))void refreshPaneJournal(pane);
+  let journalHealthTick=0;
+  const journalHealthTimer=setInterval(()=>{if(document.hidden)return;journalHealthTick++;for(const pane of panes.values()){
+    if(!usesManagedJournalEvents(pane)){if(pane.sid===active&&journalHealthTick%5===0)void refreshPaneJournal(pane);}
     if(isManagedPane(pane)){void ensureManaged(pane);if(!supportsManagedEvents(pane.host))void reconcileManaged(pane);}
   }},3000);
   addEventListener('beforeunload',()=>clearInterval(journalHealthTimer),{once:true});
