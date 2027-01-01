@@ -30,7 +30,20 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from .protocol import OP_GROUP, OP_HELLO, OP_HELLO_OK, OP_INPUT_SESSION, OP_SESSIONS, pack, pack_json, unpack, unpack_json
+from .protocol import (
+    OP_GROUP,
+    OP_HELLO,
+    OP_HELLO_OK,
+    OP_INPUT_SESSION,
+    OP_PING,
+    OP_PONG,
+    OP_SESSIONS,
+    OP_SUBSCRIBE,
+    pack,
+    pack_json,
+    unpack,
+    unpack_json,
+)
 
 FEISHU_API_BASE = 'https://open.feishu.cn'
 PBBP2_METHOD_CONTROL = 0
@@ -550,44 +563,79 @@ class RelayTerminalDispatcher:
             if isinstance(ready, str) and 'error' in ready and 'ready' not in ready:
                 return False, f'中继拒绝连接：{ready[:120]}'
             await ws.send(pack_json(OP_HELLO, {'token': self.relay_token, 'multiplex': True, 'reliable': True}))
-            resolved_sid = session_id
-            resolved_wid = window_id
-            for _ in range(8):
+            resolved_sid = ''
+            resolved_wid = ''
+            catalog_seen = False
+            for _ in range(12):
                 raw = await asyncio.wait_for(ws.recv(), timeout=8)
                 if isinstance(raw, str):
                     continue
                 op, payload = unpack(raw)
                 if op in (OP_HELLO_OK, OP_SESSIONS):
                     catalog = unpack_json(payload)
-                    for win in catalog.get('windows') or []:
+                    windows = catalog.get('windows') or []
+                    if windows or op == OP_HELLO_OK:
+                        catalog_seen = True
+                    for win in windows:
                         wid = str(win.get('id') or '')
                         slist = win.get('sessions') or []
                         if wid == window_id and slist:
                             resolved_wid = wid
-                            if not resolved_sid:
+                            if session_id and any(str(s.get('id') or '') == session_id for s in slist):
+                                resolved_sid = session_id
+                            else:
                                 resolved_sid = str(slist[0].get('id') or '')
                             break
                         for s in slist:
-                            if str(s.get('id') or '') in (session_id, window_id):
+                            sid = str(s.get('id') or '')
+                            if sid and sid in (session_id, window_id):
                                 resolved_wid = wid
-                                resolved_sid = str(s.get('id') or '')
+                                resolved_sid = sid
                                 break
-                    break
+                        if resolved_sid:
+                            break
+                    if catalog_seen:
+                        break
+
+            async def _barrier(tag: str) -> None:
+                marker = f'feishu:{tag}'.encode('utf-8')
+                await ws.send(pack(OP_PING, marker))
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    try:
+                        frame = await asyncio.wait_for(ws.recv(), timeout=max(0.2, deadline - time.monotonic()))
+                    except asyncio.TimeoutError:
+                        break
+                    if isinstance(frame, str):
+                        continue
+                    fop, fpayload = unpack(frame)
+                    if fop == OP_PONG and fpayload == marker:
+                        break
 
             if rename_to is not None:
                 if not resolved_wid:
-                    return False, '未找到对应窗口 ID'
+                    return False, f'房间 {room} 中未找到窗口 {window_id}'
                 await ws.send(pack_json(OP_GROUP, {'action': 'title', 'window': resolved_wid, 'title': rename_to[:40]}))
-                await asyncio.sleep(0.25)
+                await _barrier('rename')
                 return True, f'已改名为：{rename_to[:40]}'
 
             if text is not None:
                 if not resolved_sid:
-                    return False, '目标窗口当前没有活动终端会话'
-                payload_bytes = resolved_sid.encode('utf-8') + b'\0' + (text + '\r').encode('utf-8')
-                await ws.send(pack(OP_INPUT_SESSION, payload_bytes))
-                await asyncio.sleep(0.25)
-                return True, '已发送到终端窗口执行'
+                    return False, f'房间 {room} 中未找到活动窗口会话（window={window_id}）'
+                # Daemon hub.write_session() requires this viewer to be subscribed to resolved_sid!
+                await ws.send(pack_json(OP_SUBSCRIBE, {'sessions': [resolved_sid], 'replay': False}))
+                await _barrier('sub')
+                # Normalize multiline text cleanly so TUI/ConPTY doesn't drop Enter inside a burst write.
+                clean_text = ' '.join(ln.strip() for ln in text.replace('\r\n', '\n').replace('\r', '\n').splitlines() if ln.strip())
+                if not clean_text:
+                    return False, '指令内容为空'
+                sid_prefix = resolved_sid.encode('utf-8') + b'\0'
+                await ws.send(pack(OP_INPUT_SESSION, sid_prefix + clean_text.encode('utf-8')))
+                await _barrier('text')
+                await asyncio.sleep(0.45)
+                await ws.send(pack(OP_INPUT_SESSION, sid_prefix + b'\r'))
+                await _barrier('enter')
+                return True, '已发送到终端窗口并回车执行'
         return False, '未执行操作'
 
     def send_input(self, room: str, window_id: str, session_id: str, text: str) -> tuple[bool, str]:
@@ -611,6 +659,7 @@ class FeishuGateway:
         dispatcher: RelayTerminalDispatcher | None = None,
         advice_api_base: str = 'http://127.0.0.1:18826/advice',
         advice_token: str = '',
+        env_file: Path | None = None,
     ):
         self.store = store
         self.feishu = feishu
@@ -618,10 +667,34 @@ class FeishuGateway:
         self.dispatcher = dispatcher
         self.advice_api_base = advice_api_base.rstrip('/')
         self.advice_token = advice_token.strip()
+        self.env_file = env_file
         self._seen_lock = threading.Lock()
         self._seen_events: dict[str, float] = {}
         self.ws_connected = False
         self.last_error = ''
+
+    def _persist_owner_open_id(self, open_id: str) -> None:
+        if not self.env_file or not open_id:
+            return
+        try:
+            lines = self.env_file.read_text(encoding='utf-8').splitlines() if self.env_file.exists() else []
+            out: list[str] = []
+            replaced = False
+            for ln in lines:
+                if ln.strip().startswith('FEISHU_OWNER_OPEN_ID='):
+                    out.append(f'FEISHU_OWNER_OPEN_ID={open_id}')
+                    replaced = True
+                else:
+                    out.append(ln)
+            if not replaced:
+                out.append(f'FEISHU_OWNER_OPEN_ID={open_id}')
+            self.env_file.write_text('\n'.join(out) + '\n', encoding='utf-8')
+            try:
+                os.chmod(self.env_file, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
 
     @property
     def configured(self) -> bool:
@@ -721,11 +794,10 @@ class FeishuGateway:
                 return {'code': 200}
             msg = event.get('message') or {}
             chat_id = str(msg.get('chat_id') or '').strip()
+            chat_type = str(msg.get('chat_type') or '').strip()
             msg_type = str(msg.get('message_type') or '')
+            sender_open_id = str((sender.get('sender_id') or {}).get('open_id') or '').strip()
             if not chat_id or msg_type != 'text':
-                return {'code': 200}
-            mapping = self.store.get_by_chat(chat_id)
-            if not mapping:
                 return {'code': 200}
             try:
                 content = json.loads(msg.get('content') or '{}')
@@ -733,6 +805,21 @@ class FeishuGateway:
             except ValueError:
                 text = ''
             if not text:
+                return {'code': 200}
+            mapping = self.store.get_by_chat(chat_id)
+            if not mapping:
+                if chat_type == 'p2p' and sender_open_id and (not self.owner_open_id or text.lower() == '/bind'):
+                    self.owner_open_id = sender_open_id
+                    self._persist_owner_open_id(sender_open_id)
+                    def _ack_bind() -> None:
+                        try:
+                            self.feishu.send_text(
+                                chat_id,
+                                f'✅ 已绑定为 SuperMonoAgent 接收人（{sender_open_id}）。\n后续每个终端窗口生成建议后，都会自动为你创建独立的「[房间] 窗口名」对话框；你在对应对话框里发消息或点按钮都会直达该终端窗口。',
+                            )
+                        except Exception:
+                            pass
+                    threading.Thread(target=_ack_bind, daemon=True).start()
                 return {'code': 200}
             threading.Thread(
                 target=self._dispatch_user_reply,
@@ -838,7 +925,7 @@ class FeishuGateway:
         import websockets
 
         while True:
-            if not self.configured:
+            if not self.feishu.configured:
                 self.ws_connected = False
                 await asyncio.sleep(15)
                 continue
@@ -922,6 +1009,8 @@ def make_gateway_handler(gateway: FeishuGateway, internal_secret: str = ''):
                     'ok': True,
                     'role': 'feishu_gateway',
                     'configured': gateway.configured,
+                    'app_configured': gateway.feishu.configured,
+                    'owner_bound': bool(gateway.owner_open_id),
                     'ws_connected': gateway.ws_connected,
                     'mapped_windows': gateway.store.count_mappings(),
                     'last_error': gateway.last_error,
@@ -1002,6 +1091,7 @@ def main(argv: list[str] | None = None) -> None:
         dispatcher=dispatcher,
         advice_api_base=cfg.get('ADVICE_API_BASE', 'http://127.0.0.1:18826/advice'),
         advice_token=cfg.get('ADVICE_TOKEN') or cfg.get('RELAY_TOKEN', ''),
+        env_file=args.env_file,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_gateway_handler(gateway, cfg.get('INTERNAL_SECRET', '')))
     server.daemon_threads = True
