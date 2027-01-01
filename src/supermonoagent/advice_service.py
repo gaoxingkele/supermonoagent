@@ -62,6 +62,20 @@ _UNCLOSED_THINK_RE = re.compile(
 )
 _CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 _SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_.:@/-]{1,128}$')
+_FENCED_CODE_RE = re.compile(r'(?:^|\n)[ \t]*(?:```|~~~)[^\n]*\n.*?\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)', re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r'(?:^|\n)[ \t]*(?:```|~~~)[^\n]*\n.*$', re.DOTALL)
+_DIFF_HUNK_RE = re.compile(r'^(?:diff --git |index [0-9a-f]+\.\.[0-9a-f]+|@@ -\d|--- [ab]/|\+\+\+ [ab]/)')
+_CODE_LINE_PREFIX_RE = re.compile(
+    r'^(?:def |class |async def |import |from \S+ import |function |const |let |var |export |return |'
+    r'if\s*\(|for\s*\(|while\s*\(|switch\s*\(|try\s*\{|catch\s*\(|public |private |protected |'
+    r'package |#include\b|using |struct |enum |impl |fn |pub fn |SELECT |INSERT |UPDATE |DELETE |CREATE TABLE )'
+)
+_SUGGESTION_HEADER_RE = re.compile(
+    r'(?:下一步建议|后续建议|建议下一步|推荐下一步|可选方案|接下来可以|你可以|如果你想|如需继续|需要的话|是否需要|'
+    r'next steps?|suggestions?|recommended next|follow[- ]?up|would you like|if you\'?d like|optional next)',
+    re.IGNORECASE,
+)
+_CJK_RE = re.compile(r'[\u4e00-\u9fff]')
 
 FAST_ADVICE_JSON_SCHEMA = {
     'type': 'object',
@@ -142,6 +156,7 @@ MODERATOR_JSON_SCHEMA = {
         'goal',
         'progress',
         'direction',
+        'agent_suggestion_review',
         'ideas',
         'papers',
         'discussion',
@@ -152,6 +167,7 @@ MODERATOR_JSON_SCHEMA = {
         'goal': {'type': 'string'},
         'progress': {'type': 'string'},
         'direction': {'type': 'string'},
+        'agent_suggestion_review': {'type': 'string'},
         'ideas': {
             'type': 'array',
             'items': {
@@ -201,12 +217,13 @@ SYSTEM_PROMPT = (
 
 ANALYST_SYSTEM_PROMPT = (
     '你是多智能体协作中的【1号智能体：对话梳理智能体】。\n'
-    '你的职责是精准梳理窗口最近 5~10 条“用户输入”与“机器最终回复”（以及停下时的最新输出）：\n'
-    '1. 完全忽略内部思考/推理过程，严禁使用 metaRSI 套话。\n'
-    '2. 忠实提炼：用户真正的最终目标（goal）、已经完成的关键进展与当前停下状态（progress）、'
+    '你的职责是精准梳理窗口最近 5~10 条人机纯文本历史（用户提问、机器回复与过程记录，已剥离代码与内部思考）：\n'
+    '1. 只关注文本语义、问题、结论、过程记录与目标偏差，严禁使用 metaRSI 套话。\n'
+    '2. 如果 Codex / Claude Code / Antigravity 等编程智能体自身给出了后续建议，要一并识别其意图与局限。\n'
+    '3. 忠实提炼：用户真正的最终目标（goal）、已经完成的关键进展与当前停下状态（progress）、'
     '距离最优目标的主要卡点/缺口/方向偏差（gaps，1~4条）、已明确的限制条件（constraints，0~4条）、'
     '以及一个简洁准确的候选窗口名称（candidate_title，4~16个中文字符，最多40字符，禁止“窗口1”等泛泛名称）。\n'
-    '3. 只输出严格 JSON：candidate_title, goal, progress, gaps, constraints。'
+    '4. 只输出严格 JSON：candidate_title, goal, progress, gaps, constraints。'
 )
 
 SCOUT_QUERY_SYSTEM_PROMPT = (
@@ -230,17 +247,20 @@ SCOUT_SYNTHESIS_SYSTEM_PROMPT = (
 MODERATOR_SYSTEM_PROMPT = (
     '你是多智能体协作中的【3号智能体：讨论组织与最优决策智能体】。\n'
     '你会同时看到：\n'
-    '- 原始人机对话记录（不含推理过程）\n'
+    '- 原始窗口纯文本对话与过程记录（已去除代码与推理过程）\n'
+    '- 原编程智能体（Codex / Claude Code / Antigravity 等）自身给出的建议摘录（如有）\n'
     '- 1号【对话梳理智能体】整理的目标、进展、卡点与约束\n'
     '- 2号【Idea 与论文检索智能体】提出的新 Idea 与相关论文\n\n'
     '你的职责是组织一次务实、面向目标优化的内部讨论并收敛出最优结果：\n'
     '1. 严禁使用 metaRSI 套话或脱离实际的空谈；只保留真正能把当前任务推向更优解的 Idea 与论文参考（不合适的果断舍弃）。\n'
-    '2. 在 discussion 中用简洁中文（2~4 句）呈现三方讨论与决策收敛过程：'
-    '梳理智能体发现了什么关键点 -> Idea/论文智能体引入了什么更优思路 -> 综合权衡后为什么当前方向最优。\n'
-    '3. 在 next_prompt 中输出一段可直接发给该窗口 AI/CLI 执行的结构化中文指令（目标明确、融合被采纳的最优思路、'
+    '2. 若原编程智能体（Codex / Claude Code / Antigravity 等）自身已给出建议，必须在 agent_suggestion_review 中明确综合判断：'
+    '哪些原建议合理值得采纳、哪些遗漏了更优方向或存在风险、以及你如何将其与多智能体讨论融合（若无原建议则填“当前窗口原智能体未给出显式后续建议”）。\n'
+    '3. 在 discussion 中用简洁中文（2~4 句）呈现三方讨论与决策收敛过程：'
+    '梳理智能体发现了什么关键点 -> 原智能体建议与 Idea/论文智能体引入的更优思路如何权衡 -> 为什么当前方向最优。\n'
+    '4. 在 next_prompt 中输出一段可直接发给该窗口 AI/CLI 执行的结构化中文指令（目标明确、融合被采纳的最优思路、'
     '步骤清晰、40~360字、无寒暄）。\n'
-    '4. 给出最终最优窗口名称 suggested_title（4~16字为主，<=40字符，一眼看清任务）。\n'
-    '5. 只输出严格 JSON：suggested_title, goal, progress, direction, ideas, papers, discussion, next_prompt。'
+    '5. 给出最终最优窗口名称 suggested_title（4~16字为主，<=40字符，一眼看清任务）。\n'
+    '6. 只输出严格 JSON：suggested_title, goal, progress, direction, agent_suggestion_review, ideas, papers, discussion, next_prompt。'
 )
 
 
@@ -294,6 +314,122 @@ def normalize_role(raw_role: str | None) -> str | None:
     return None
 
 
+def _is_probable_code_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    # Always preserve CJK natural-language text, user prompts, and agent process markers
+    if _CJK_RE.search(stripped):
+        # Unless it is a raw unified diff header or single-line code with heavy syntax braces/semicolons
+        if _DIFF_HUNK_RE.match(stripped):
+            return True
+        if (stripped.startswith(('+', '-')) and len(stripped) > 2 and stripped[1] != ' '
+                and stripped.count('{') + stripped.count('}') + stripped.count(';') >= 3):
+            return True
+        return False
+    if _DIFF_HUNK_RE.match(stripped):
+        return True
+    if _CODE_LINE_PREFIX_RE.match(stripped):
+        return True
+    if re.match(r'^(?:Traceback \(most recent call last\):|File "[^"]+", line \d+|at \S+\s*\([^)]+:\d+:\d+\))', stripped):
+        return True
+    if stripped.startswith(('+', '-')) and len(stripped) > 1 and not stripped.startswith(('- ', '+ ', '-- ')):
+        if any(ch in stripped for ch in ('(', ')', '{', '}', ';', '=>', '==', '!=', '::', '->')):
+            return True
+    # Pure punctuation / brace / JSON-object code lines without natural-language prose
+    if len(stripped) >= 12:
+        code_syms = sum(stripped.count(ch) for ch in '{}[]();=<>\\|/*&^%$~`')
+        if code_syms >= 4 and code_syms / max(1, len(stripped)) >= 0.22:
+            return True
+    if re.fullmatch(r'[\{\}\[\]\(\),;]+', stripped):
+        return True
+    return False
+
+
+def strip_code_and_reasoning_text(value: str | None, *, max_chars: int = MAX_TURN_CHARS) -> str:
+    """Keep natural-language dialogue & process records; strip ANSI, thinking traces, code blocks, and diffs."""
+    base = strip_reasoning_text(value, max_chars=max(max_chars * 3, 12000))
+    if not base:
+        return ''
+    text = _FENCED_CODE_RE.sub('\n', base)
+    text = _UNCLOSED_FENCE_RE.sub('\n', text)
+    in_diff = False
+    kept: list[str] = []
+    blank_run = 0
+    for raw_line in text.split('\n'):
+        stripped = raw_line.strip()
+        if not stripped:
+            in_diff = False
+            blank_run += 1
+            if blank_run <= 1 and kept:
+                kept.append('')
+            continue
+        if _DIFF_HUNK_RE.match(stripped):
+            in_diff = True
+            continue
+        if in_diff and (stripped.startswith(('+', '-', ' ')) or _is_probable_code_line(raw_line)):
+            continue
+        in_diff = False
+        if _is_probable_code_line(raw_line):
+            continue
+        blank_run = 0
+        kept.append(raw_line.rstrip())
+    cleaned = '\n'.join(kept).strip()
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[-max_chars:].lstrip()
+    return cleaned
+
+
+def extract_native_agent_suggestions(turns: list[dict], last_output: str = '') -> list[str]:
+    """Extract self-generated next-step suggestions from Codex / Claude Code / Antigravity outputs."""
+    sources: list[str] = []
+    for turn in reversed(turns or []):
+        if turn.get('role') == 'assistant' and turn.get('content'):
+            sources.append(str(turn['content']))
+            if len(sources) >= 2:
+                break
+    if last_output:
+        sources.insert(0, str(last_output))
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in sources:
+        text = strip_code_and_reasoning_text(raw, max_chars=3600)
+        if not text:
+            continue
+        lines = [ln.strip() for ln in text.split('\n') if ln.strip()]
+        capturing = 0
+        for line in lines:
+            if _SUGGESTION_HEADER_RE.search(line):
+                capturing = 5
+                # If the cue line itself carries substantive suggestion content (>12 chars), capture it
+                clean_line = re.sub(r'^[#>*•▸\-]+\s*', '', line).strip()
+                if len(clean_line) >= 12:
+                    key = clean_line.lower()[:80]
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(clean_line[:220])
+                continue
+            if capturing > 0:
+                if re.match(r'^(?:[-*•▸▪]|\d+[.)、]|[（(]\d+[）)])\s*', line):
+                    clean_item = re.sub(r'^(?:[-*•▸▪]|\d+[.)、]|[（(]\d+[）)])\s*', '', line).strip()
+                    if len(clean_item) >= 6:
+                        key = clean_item.lower()[:80]
+                        if key not in seen:
+                            seen.add(key)
+                            found.append(clean_item[:220])
+                    capturing -= 1
+                elif line.startswith(('#', '›', '用户', 'User')):
+                    capturing = 0
+                else:
+                    capturing -= 1
+            if len(found) >= 5:
+                break
+        if len(found) >= 5:
+            break
+    return found[:5]
+
+
 def sanitize_turns(raw_turns) -> list[dict]:
     if not isinstance(raw_turns, list):
         return []
@@ -304,7 +440,10 @@ def sanitize_turns(raw_turns) -> list[dict]:
         role = normalize_role(item.get('role') or item.get('kind') or item.get('actor'))
         if not role:
             continue
-        content = strip_reasoning_text(item.get('content') or item.get('text') or item.get('preview'), max_chars=MAX_TURN_CHARS)
+        content = strip_code_and_reasoning_text(
+            item.get('content') or item.get('text') or item.get('preview'),
+            max_chars=MAX_TURN_CHARS,
+        )
         if not content:
             continue
         source_key = str(item.get('source_key') or item.get('event_id') or '').strip()[:128]
@@ -475,11 +614,18 @@ def sanitize_papers(raw_papers, *, allowed_urls: set[str] | None = None) -> list
     return out
 
 
-def validate_advice_payload(data: dict, fallback_title: str = '', *, allowed_paper_urls: set[str] | None = None) -> dict:
+def validate_advice_payload(
+    data: dict,
+    fallback_title: str = '',
+    *,
+    allowed_paper_urls: set[str] | None = None,
+    native_agent_suggestions: list[str] | None = None,
+) -> dict:
     suggested_title = clean_title(data.get('suggested_title')) or clean_title(fallback_title) or '当前任务窗口'
     goal = strip_reasoning_text(data.get('goal'), max_chars=400)
     progress = strip_reasoning_text(data.get('progress'), max_chars=500)
     direction = strip_reasoning_text(data.get('direction'), max_chars=500)
+    agent_suggestion_review = strip_reasoning_text(data.get('agent_suggestion_review'), max_chars=500)
     discussion = strip_reasoning_text(data.get('discussion'), max_chars=700)
     next_prompt = strip_reasoning_text(data.get('next_prompt'), max_chars=2000)
     if not next_prompt:
@@ -489,6 +635,8 @@ def validate_advice_payload(data: dict, fallback_title: str = '', *, allowed_pap
         'goal': goal or '明确并推进当前窗口的核心任务目标',
         'progress': progress or '已完成上一轮交互，等待下一步具体指示',
         'direction': direction or '聚焦当前目标缺口，按可执行步骤收敛',
+        'agent_suggestion_review': agent_suggestion_review,
+        'native_agent_suggestions': list(native_agent_suggestions or []),
         'ideas': sanitize_ideas(data.get('ideas')),
         'papers': sanitize_papers(data.get('papers'), allowed_urls=allowed_paper_urls),
         'discussion': discussion,
@@ -727,6 +875,7 @@ def build_coordinator_input(
     agent: str,
     turns: list[dict],
     last_output: str,
+    native_agent_suggestions: list[str] | None = None,
 ) -> str:
     lines: list[str] = [
         f'当前窗口名称：{window_title or "未命名窗口"}',
@@ -734,14 +883,19 @@ def build_coordinator_input(
         '',
     ]
     if turns:
-        lines.append(f'以下为该窗口最近 {len(turns)} 条人机对话记录（已去除思考/推理过程，按时间从旧到新排列）：')
+        lines.append(f'以下为该窗口最近 {len(turns)} 条人机对话记录（纯文本与过程记录，已去除代码块、diff 与内部思考，按时间从旧到新排列）：')
         for idx, turn in enumerate(turns, 1):
-            speaker = '用户输入' if turn['role'] == 'user' else '机器回复'
+            speaker = '用户输入' if turn['role'] == 'user' else '机器回复与过程记录'
             lines.append(f'[{idx}] {speaker}：\n{turn["content"]}')
             lines.append('')
     if last_output:
-        lines.append('以下为该窗口当前停下时的最后输出摘录（已去除终端控制符与推理过程）：')
+        lines.append('以下为该窗口当前停下时的最后纯文本结果与过程记录（已去除终端控制符、代码块与推理过程）：')
         lines.append(last_output)
+        lines.append('')
+    if native_agent_suggestions:
+        lines.append('以下为原编程智能体（Codex / Claude Code / Antigravity 等）自身给出的建议摘录（请纳入综合判断，合理则吸收优化，有偏差则修正）：')
+        for idx, item in enumerate(native_agent_suggestions, 1):
+            lines.append(f'({idx}) {item}')
         lines.append('')
     if not turns and not last_output:
         lines.append('当前窗口暂无足够对话内容，请基于窗口名称给出简洁明确的目标确认指令和合适窗口名。')
@@ -812,7 +966,7 @@ class AdviceStore:
         last_output: str = '',
     ) -> int:
         clean_turns = sanitize_turns(turns)
-        clean_out = strip_reasoning_text(last_output, max_chars=MAX_LAST_OUTPUT_CHARS)
+        clean_out = strip_code_and_reasoning_text(last_output, max_chars=MAX_LAST_OUTPUT_CHARS)
         now = utc_now_iso()
         inserted = 0
         with self._lock, self._connect() as conn:
@@ -946,6 +1100,54 @@ class AdviceCoordinator:
         self._json_invoker = json_invoker
         self._paper_searcher = paper_searcher
         self._timeout = timeout
+        self._feishu_hook_url = os.environ.get('FEISHU_GATEWAY_URL', 'http://127.0.0.1:18827/internal/advice-ready').strip()
+        self._bg_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='advice-auto')
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[tuple[str, str], str] = {}
+
+    def _notify_feishu_async(self, record: dict, fingerprint: str) -> None:
+        url = self._feishu_hook_url
+        if not url:
+            return
+        payload = {**record, 'fingerprint': fingerprint}
+
+        def _send():
+            try:
+                opener = build_opener(ProxyHandler({}))
+                body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                req = Request(url, data=body, method='POST', headers={'Content-Type': 'application/json'})
+                with opener.open(req, timeout=4.0):
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_send, name='feishu-hook', daemon=True).start()
+
+    def is_pending(self, room: str, window_id: str) -> bool:
+        with self._inflight_lock:
+            return (room, window_id) in self._inflight
+
+    def pending_windows_for_room(self, room: str) -> list[str]:
+        with self._inflight_lock:
+            return sorted(wid for (r, wid) in self._inflight if r == room)
+
+    def get_latest(self, room: str, window_id: str) -> dict:
+        meta = self.store.get_window_meta(room, window_id)
+        advice = None
+        if meta and meta.get('last_advice_json'):
+            try:
+                parsed = json.loads(meta['last_advice_json'])
+                if isinstance(parsed, dict) and parsed.get('next_prompt'):
+                    advice = parsed
+            except ValueError:
+                advice = None
+        return {
+            'ok': True,
+            'room': room,
+            'window_id': window_id,
+            'pending': self.is_pending(room, window_id),
+            'advice': advice,
+        }
 
     def list_providers(self) -> list[dict]:
         return [
@@ -1077,6 +1279,7 @@ class AdviceCoordinator:
         *,
         dialogue_context: str,
         fallback_title: str,
+        native_agent_suggestions: list[str] | None = None,
     ) -> tuple[dict, dict, list[dict]]:
         # Stage 1: Run Agent 1 (对话梳理) and Agent 2 (Idea & 论文检索) in parallel
         analyst_result: dict | None = None
@@ -1113,7 +1316,7 @@ class AdviceCoordinator:
                 indent=2,
             ),
             '',
-            '请组织多方讨论并输出最终收敛的最优严格 JSON（suggested_title, goal, progress, direction, ideas, papers, discussion, next_prompt）。',
+            '请组织多方讨论并输出最终收敛的最优严格 JSON（suggested_title, goal, progress, direction, agent_suggestion_review, ideas, papers, discussion, next_prompt）。',
         ]
         mod_parsed, mod_spec = self._call_role_with_fallback(
             candidates,
@@ -1121,12 +1324,13 @@ class AdviceCoordinator:
             user_content='\n'.join(mod_sections),
             schema_name='discussion_moderator_output',
             json_schema=MODERATOR_JSON_SCHEMA,
-            max_tokens=1500,
+            max_tokens=1600,
         )
         advice = validate_advice_payload(
             mod_parsed,
             fallback_title=(analyst_result or {}).get('candidate_title') or fallback_title,
             allowed_paper_urls=allowed_urls,
+            native_agent_suggestions=native_agent_suggestions,
         )
         if not advice['ideas'] and scout_result.get('ideas'):
             advice['ideas'] = scout_result['ideas'][:2]
@@ -1173,13 +1377,14 @@ class AdviceCoordinator:
         window_title = strip_reasoning_text(payload.get('window_title') or payload.get('title') or '', max_chars=80)
         agent = strip_reasoning_text(payload.get('agent') or '', max_chars=40)
         cwd = strip_reasoning_text(payload.get('cwd') or '', max_chars=260)
-        last_output = strip_reasoning_text(payload.get('last_output') or '', max_chars=MAX_LAST_OUTPUT_CHARS)
+        last_output = strip_code_and_reasoning_text(payload.get('last_output') or '', max_chars=MAX_LAST_OUTPUT_CHARS)
         raw_turns = payload.get('turns') or []
         requested_provider = str(payload.get('provider') or 'auto').strip().lower()
         mode = str(payload.get('mode') or 'multi_agent').strip().lower()
         if mode not in ('multi_agent', 'fast'):
             mode = 'multi_agent'
         force = bool(payload.get('force'))
+        auto_generated = bool(payload.get('auto_generated'))
         try:
             max_turns = int(payload.get('max_turns') or DEFAULT_MAX_TURNS)
         except (TypeError, ValueError):
@@ -1201,6 +1406,7 @@ class AdviceCoordinator:
         effective_agent = agent or meta.get('agent') or ''
         effective_output = last_output or meta.get('last_output') or ''
         turns = self.store.recent_turns(room, window_id, limit=max_turns)
+        native_suggestions = extract_native_agent_suggestions(turns, effective_output)
 
         fp_payload = json.dumps(
             {
@@ -1208,6 +1414,7 @@ class AdviceCoordinator:
                 'provider': requested_provider,
                 'turns': [(t['role'], t['content']) for t in turns],
                 'last_output': effective_output,
+                'native_suggestions': native_suggestions,
             },
             ensure_ascii=False,
             separators=(',', ':'),
@@ -1231,6 +1438,7 @@ class AdviceCoordinator:
             agent=effective_agent,
             turns=turns,
             last_output=effective_output,
+            native_agent_suggestions=native_suggestions,
         )
 
         # Support legacy single-invoker injection for tests or fast mode
@@ -1247,6 +1455,8 @@ class AdviceCoordinator:
                         'provider_label': spec['label'],
                         'model': spec['model'],
                         'turns_used': len(turns),
+                        'auto_generated': auto_generated,
+                        'native_agent_suggestions': native_suggestions,
                         'agents': [],
                         'updated_at': utc_now_iso(),
                         **advice,
@@ -1266,7 +1476,11 @@ class AdviceCoordinator:
                 json_schema=FAST_ADVICE_JSON_SCHEMA,
                 max_tokens=900,
             )
-            advice = validate_advice_payload(parsed, fallback_title=effective_title)
+            advice = validate_advice_payload(
+                parsed,
+                fallback_title=effective_title,
+                native_agent_suggestions=native_suggestions,
+            )
             agents_meta = [{
                 'role': 'fast_title_preview',
                 'name': '快速命名与建议',
@@ -1279,22 +1493,123 @@ class AdviceCoordinator:
                 candidates,
                 dialogue_context=dialogue_context,
                 fallback_title=effective_title,
+                native_agent_suggestions=native_suggestions,
             )
 
         record = {
             'room': room,
             'window_id': window_id,
+            'session_id': session_id,
+            'window_title': effective_title,
             'mode': mode,
             'provider': used_spec['id'],
             'provider_label': used_spec['label'],
             'model': used_spec['model'],
             'turns_used': len(turns),
+            'auto_generated': auto_generated,
             'agents': agents_meta,
             'updated_at': utc_now_iso(),
             **advice,
         }
         self.store.save_advice(room, window_id, record, fingerprint)
+        self._notify_feishu_async(record, fingerprint)
         return {'ok': True, 'cached': False, **record}
+
+    def auto_trigger(self, payload: dict) -> tuple[int, dict]:
+        """Non-blocking auto-generation on stage completion / window idle."""
+        room = str(payload.get('room') or '').strip()
+        window_id = str(payload.get('window_id') or payload.get('session_id') or '').strip()
+        if not room or not _SAFE_ID_RE.fullmatch(room):
+            raise ValueError('Invalid or missing room')
+        if not window_id or not _SAFE_ID_RE.fullmatch(window_id):
+            raise ValueError('Invalid or missing window_id')
+
+        session_id = str(payload.get('session_id') or '').strip()[:128]
+        window_title = strip_reasoning_text(payload.get('window_title') or payload.get('title') or '', max_chars=80)
+        agent = strip_reasoning_text(payload.get('agent') or '', max_chars=40)
+        cwd = strip_reasoning_text(payload.get('cwd') or '', max_chars=260)
+        last_output = strip_code_and_reasoning_text(payload.get('last_output') or '', max_chars=MAX_LAST_OUTPUT_CHARS)
+        raw_turns = payload.get('turns') or []
+        requested_provider = str(payload.get('provider') or 'auto').strip().lower()
+        mode = str(payload.get('mode') or 'multi_agent').strip().lower()
+        if mode not in ('multi_agent', 'fast'):
+            mode = 'multi_agent'
+        force = bool(payload.get('force'))
+        try:
+            max_turns = int(payload.get('max_turns') or DEFAULT_MAX_TURNS)
+        except (TypeError, ValueError):
+            max_turns = DEFAULT_MAX_TURNS
+        max_turns = max(MIN_MAX_TURNS, min(MAX_MAX_TURNS, max_turns))
+
+        self.store.ingest_turns(
+            room=room,
+            window_id=window_id,
+            turns=raw_turns,
+            session_id=session_id,
+            title=window_title,
+            agent=agent,
+            cwd=cwd,
+            last_output=last_output,
+        )
+        meta = self.store.get_window_meta(room, window_id) or {}
+        effective_output = last_output or meta.get('last_output') or ''
+        turns = self.store.recent_turns(room, window_id, limit=max_turns)
+        if not turns and len(effective_output.strip()) < 16:
+            return 200, {'ok': True, 'status': 'skipped_empty', 'room': room, 'window_id': window_id}
+
+        native_suggestions = extract_native_agent_suggestions(turns, effective_output)
+        fp_payload = json.dumps(
+            {
+                'mode': mode,
+                'provider': requested_provider,
+                'turns': [(t['role'], t['content']) for t in turns],
+                'last_output': effective_output,
+                'native_suggestions': native_suggestions,
+            },
+            ensure_ascii=False,
+            separators=(',', ':'),
+        )
+        fingerprint = hashlib.sha256(fp_payload.encode('utf-8')).hexdigest()[:24]
+
+        if not force and meta.get('last_fingerprint') == fingerprint and meta.get('last_advice_json'):
+            try:
+                cached = json.loads(meta['last_advice_json'])
+                if isinstance(cached, dict) and cached.get('next_prompt'):
+                    return 200, {'ok': True, 'status': 'cached', 'cached': True, **cached}
+            except ValueError:
+                pass
+
+        key = (room, window_id)
+        with self._inflight_lock:
+            if key in self._inflight and (not force or self._inflight[key] == fingerprint):
+                return 202, {'ok': True, 'status': 'pending', 'room': room, 'window_id': window_id}
+            self._inflight[key] = fingerprint
+
+        job_payload = {
+            **payload,
+            'room': room,
+            'window_id': window_id,
+            'mode': mode,
+            'provider': requested_provider,
+            'max_turns': max_turns,
+            'turns': [],  # already ingested
+            'last_output': effective_output,
+            'force': force,
+            'auto_generated': True,
+        }
+
+        def _worker():
+            try:
+                self.suggest(job_payload)
+            except Exception:
+                pass
+            finally:
+                with self._inflight_lock:
+                    if self._inflight.get(key) == fingerprint:
+                        self._inflight.pop(key, None)
+
+        self._bg_pool.submit(_worker)
+        return 202, {'ok': True, 'status': 'queued', 'room': room, 'window_id': window_id}
 
 
 def load_tokens(token_file: Path | None, extra_tokens: list[str] | None = None) -> set[str]:
@@ -1403,10 +1718,22 @@ def make_handler(coordinator: AdviceCoordinator, tokens: set[str]):
             if path == '/api/v1/latest':
                 qs = parse_qs(urlsplit(self.path).query)
                 room = (qs.get('room') or [''])[0].strip()
+                window_id = (qs.get('window_id') or [''])[0].strip()
                 if not room or not _SAFE_ID_RE.fullmatch(room):
                     self._send_json(400, {'ok': False, 'error': 'invalid_room'})
                     return
-                self._send_json(200, {'ok': True, 'room': room, 'windows': coordinator.store.latest_for_room(room)})
+                if window_id:
+                    if not _SAFE_ID_RE.fullmatch(window_id):
+                        self._send_json(400, {'ok': False, 'error': 'invalid_window_id'})
+                        return
+                    self._send_json(200, coordinator.get_latest(room, window_id))
+                    return
+                self._send_json(200, {
+                    'ok': True,
+                    'room': room,
+                    'windows': coordinator.store.latest_for_room(room),
+                    'pending_windows': coordinator.pending_windows_for_room(room),
+                })
                 return
             self._send_json(404, {'ok': False, 'error': 'not_found'})
 
@@ -1442,6 +1769,15 @@ def make_handler(coordinator: AdviceCoordinator, tokens: set[str]):
                     last_output=strip_reasoning_text(payload.get('last_output') or '', max_chars=MAX_LAST_OUTPUT_CHARS),
                 )
                 self._send_json(200, {'ok': True, 'inserted': inserted})
+                return
+
+            if path == '/api/v1/auto-trigger':
+                try:
+                    status_code, result = coordinator.auto_trigger(payload)
+                except ValueError as exc:
+                    self._send_json(400, {'ok': False, 'error': str(exc)})
+                    return
+                self._send_json(status_code, result)
                 return
 
             if path == '/api/v1/suggest':

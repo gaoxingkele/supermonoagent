@@ -588,9 +588,12 @@ public final class MainActivity extends Activity {
     private void initializeUpdates(){
         try{updateTrust=RemoteUpdates.read(getAssets().open("update-trust.json"),RemoteUpdates.MANIFEST_LIMIT);updateBridge=new String(RemoteUpdates.read(getAssets().open("update-bridge.js"),128*1024),"UTF-8");
             updateStore=new RemoteUpdates.Store(getFilesDir().toPath().resolve("remote-ui"),updateTrust,updateFeed);restoreRecoveredUI=updateStore.recoveredOnStart();
-            long currentApkCode=getPackageManager().getPackageInfo(getPackageName(),0).getLongVersionCode();
+            android.content.pm.PackageInfo pkg=getPackageManager().getPackageInfo(getPackageName(),0);
+            long currentApkCode=pkg.getLongVersionCode();
+            String bundledVer=pkg.versionName==null?"":pkg.versionName;
             long seenApkCode=preferences.getLong("bundled-apk-version-code",0L);
-            if(currentApkCode>seenApkCode){
+            String activeRev=updateStore.active();
+            if(currentApkCode>seenApkCode||(activeRev!=null&&RemoteUpdates.isOlderOrEqualRevision(activeRev,bundledVer))){
                 updateStore.useBundled();
                 preferences.edit().putLong("bundled-apk-version-code",currentApkCode).putBoolean("ui-bundled-only",false).apply();
             }
@@ -672,11 +675,22 @@ public final class MainActivity extends Activity {
         if(updatesBusy)return;long now=System.currentTimeMillis();if(!manual&&now-preferences.getLong("ui-update-check",0)<6*60*60*1000L)return;
         preferences.edit().putLong("ui-update-check",now).apply();updatesBusy=true;
         new Thread(()->{try{byte[] envelope=RemoteUpdates.download(updateFeed,RemoteUpdates.MANIFEST_LIMIT);RemoteUpdates.Candidate candidate=updateStore.observe(envelope,System.currentTimeMillis()/1000);
-            runOnUiThread(()->{updatesBusy=false;updateCandidate=candidate;if(!foreground)return;try{if(updateStore.available(candidate)){if(manual)confirmUpdate();else android.widget.Toast.makeText(this,"UI update available. Open Update to review it.",android.widget.Toast.LENGTH_LONG).show();}else if(manual)updateMessage("UI is current. Highest signed release is "+candidate.sequence+".");}catch(Exception error){if(manual)updateMessage("Release cannot be offered.");}});
+            String bundledVer="";try{bundledVer=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
+            final String appVer=bundledVer==null?"":bundledVer;
+            runOnUiThread(()->{updatesBusy=false;updateCandidate=candidate;if(!foreground)return;try{
+                if(RemoteUpdates.isOlderOrEqualRevision(candidate.revision,appVer)){
+                    if(manual)updateMessage("当前内置版本（"+appVer+"）已是最新，已忽略旧版远程 UI（"+candidate.revision+"）。");
+                    return;
+                }
+                if(updateStore.available(candidate)){if(manual)confirmUpdate();else android.widget.Toast.makeText(this,"UI update available. Open Update to review it.",android.widget.Toast.LENGTH_LONG).show();}else if(manual)updateMessage("UI is current. Highest signed release is "+candidate.sequence+".");}catch(Exception error){if(manual)updateMessage("Release cannot be offered.");}});
         }catch(Exception error){runOnUiThread(()->{updatesBusy=false;if(manual&&foreground)updateMessage("Unable to check UI updates. HTTPS and signature verification remain enabled.");});}},"ui-update-check").start();
     }
     private void confirmUpdate(){
         final RemoteUpdates.Candidate candidate=updateCandidate;if(candidate==null)return;
+        String appVer="";try{appVer=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
+        if(RemoteUpdates.isOlderOrEqualRevision(candidate.revision,appVer==null?"":appVer)){
+            updateMessage("已阻止降级：当前版本（"+appVer+"）高于远程 UI（"+candidate.revision+"）。");return;
+        }
         if(candidate.nativeApi!=RemoteUpdates.NATIVE_API){updateMessage("This UI requires a newer native app. Install a compatible APK first.");return;}
         new AlertDialog.Builder(this).setTitle("UI update available").setMessage("Release "+candidate.revision+". Your terminal processes keep running. Apply when your input is ready.")
             .setPositiveButton("Download and update",(dialog,which)->downloadUpdate(candidate)).setNegativeButton("Later",null).show();

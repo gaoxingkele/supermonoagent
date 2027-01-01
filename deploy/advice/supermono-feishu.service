@@ -1,0 +1,20 @@
+[Unit]
+Description=SuperMonoAgent Feishu Single-Bot Multi-Window IM Gateway
+After=network-online.target supermono-advice.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/supermono-advice
+Environment=PYTHONPATH=/opt/supermono-advice
+Environment=FEISHU_GATEWAY_HOST=127.0.0.1
+Environment=FEISHU_GATEWAY_PORT=18827
+Environment=FEISHU_GATEWAY_DB=/var/lib/supermono-advice/feishu_gateway.sqlite3
+Environment=FEISHU_ENV_FILE=/etc/supermono-advice/feishu.env
+ExecStart=/home/others/sma-relay/.venv/bin/python -m supermonoagent.feishu_gateway
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

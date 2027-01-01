@@ -265,3 +265,140 @@ def test_three_agent_collaboration_pipeline_and_url_guard(tmp_path: Path):
     assert res['papers'][1]['url'] == ''
     assert '讨论' in res['discussion']
 
+
+def test_strip_code_keeps_text_and_extracts_native_agent_suggestions():
+    sample = """
+› 帮我把事件预测头的概率校准跑完
+▸ Worked for 2m 11s
+• 已完成 H10_pending 概率校准，校准后 Log Loss 从 0.48 降到 0.41。
+```python
+def calibrate_probs(logits):
+    return torch.sigmoid(logits / temp)
+```
+diff --git a/src/model.py b/src/model.py
+@@ -10,2 +10,3 @@
+-    return x
++    return x / temp
+def helper_func(a, b):
+    return a + b
+
+下一步建议：
+1. 在测试集上做时间切分回测，验证是否存在未来信息泄露。
+2. 对比 Platt Scaling 与 Temperature Scaling 的 Brier Score。
+"""
+    cleaned = svc.strip_code_and_reasoning_text(sample)
+    assert '校准后 Log Loss 从 0.48 降到 0.41' in cleaned
+    assert 'Worked for 2m 11s' in cleaned
+    assert 'def calibrate_probs' not in cleaned
+    assert 'diff --git' not in cleaned
+    assert 'def helper_func' not in cleaned
+
+    suggestions = svc.extract_native_agent_suggestions(
+        [{'role': 'assistant', 'content': sample}],
+        last_output='',
+    )
+    assert any('时间切分回测' in s for s in suggestions)
+    assert any('Brier Score' in s for s in suggestions)
+
+
+def test_auto_trigger_background_and_single_window_latest(tmp_path: Path):
+    import time
+    from http.server import ThreadingHTTPServer
+    import threading
+    from urllib.request import Request, urlopen
+
+    store = svc.AdviceStore(tmp_path / 'auto.sqlite3')
+    providers, order = svc.build_providers({'DEEPSEEK_API_KEY': 'sk-test'})
+    calls = []
+
+    def fake_json_invoker(spec, *, system_prompt, user_content, schema_name, json_schema, max_tokens, timeout):
+        calls.append((schema_name, user_content))
+        if schema_name == 'dialogue_analyst_output':
+            return {
+                'candidate_title': '事件预测校准实验',
+                'goal': '验证事件预测概率校准效果',
+                'progress': '已完成开发集校准',
+                'gaps': ['尚未做样本外验证'],
+                'constraints': [],
+            }
+        if schema_name == 'research_scout_queries':
+            return {'queries': [], 'focus': '概率校准'}
+        if schema_name == 'research_scout_output':
+            return {'ideas': [], 'papers': []}
+        if schema_name == 'discussion_moderator_output':
+            assert '原编程智能体' in user_content
+            assert '时间切分回测' in user_content
+            return {
+                'suggested_title': '事件预测校准与样本外验证',
+                'goal': '完成严格的样本外概率校准验证',
+                'progress': '开发集 Log Loss 降至 0.41',
+                'direction': '采纳 Codex 建议的时间切分回测，并补充 ECE 指标',
+                'agent_suggestion_review': '原 Codex 建议的时间切分回测非常关键，已采纳并补充 ECE 校准误差检验。',
+                'ideas': [],
+                'papers': [],
+                'discussion': '综合对话梳理与 Codex 原建议，决定先做严格时间切分样本外验证。',
+                'next_prompt': '按严格时间切分在样本外测试集评估校准后模型的 Log Loss、Brier Score 与 ECE，并输出对比表。',
+            }
+        raise AssertionError(schema_name)
+
+    coord = svc.AdviceCoordinator(store, providers, order, json_invoker=fake_json_invoker, paper_searcher=lambda *a, **k: [])
+    server = ThreadingHTTPServer(('127.0.0.1', 0), svc.make_handler(coord, {'tok-1'}))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        body = json.dumps({
+            'room': 'JINLONG',
+            'window_id': 'w-cal',
+            'window_title': '事件模型',
+            'agent': 'codex',
+            'turns': [
+                {'role': 'user', 'content': '跑完概率校准'},
+                {'role': 'assistant', 'content': '已完成开发集校准。\n下一步建议：\n1. 做时间切分回测验证样本外表现。'},
+            ],
+        }).encode('utf-8')
+        req = Request(
+            f'http://127.0.0.1:{port}/advice/api/v1/auto-trigger',
+            data=body,
+            method='POST',
+            headers={'Authorization': 'Bearer tok-1', 'Content-Type': 'application/json'},
+        )
+        with urlopen(req, timeout=5) as r:
+            assert r.status in (200, 202)
+            resp = json.loads(r.read().decode('utf-8'))
+            assert resp['ok'] is True
+
+        # Wait for background 3-agent job to finish
+        advice = None
+        for _ in range(30):
+            req2 = Request(
+                f'http://127.0.0.1:{port}/advice/api/v1/latest?room=JINLONG&window_id=w-cal',
+                headers={'Authorization': 'Bearer tok-1'},
+            )
+            with urlopen(req2, timeout=5) as r2:
+                d2 = json.loads(r2.read().decode('utf-8'))
+            if d2.get('advice'):
+                advice = d2['advice']
+                break
+            time.sleep(0.1)
+        assert advice is not None
+        assert advice['auto_generated'] is True
+        assert advice['suggested_title'] == '事件预测校准与样本外验证'
+        assert 'Codex' in advice['agent_suggestion_review']
+        assert any('时间切分回测' in s for s in advice['native_agent_suggestions'])
+
+        # Repeat auto-trigger with identical content -> returns cached immediately (200)
+        req3 = Request(
+            f'http://127.0.0.1:{port}/advice/api/v1/auto-trigger',
+            data=body,
+            method='POST',
+            headers={'Authorization': 'Bearer tok-1', 'Content-Type': 'application/json'},
+        )
+        with urlopen(req3, timeout=5) as r3:
+            assert r3.status == 200
+            d3 = json.loads(r3.read().decode('utf-8'))
+            assert d3['status'] == 'cached'
+    finally:
+        server.shutdown()
+        server.server_close()
+

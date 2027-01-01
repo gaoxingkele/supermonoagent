@@ -50,6 +50,34 @@ public final class RemoteUpdates {
     public static String revision(Object value) throws IOException {
         String text=string(value);require(text.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}")&&!text.contains("..")&&!text.equals("bundled"),"Invalid revision");return text;
     }
+    /** Compare numeric semver-like revisions (e.g. "0.2.87" vs "0.3.31"); returns null if either is non-numeric. */
+    public static Integer compareNumericRevisions(String a,String b){
+        int[] pa=parseNumericRevision(a),pb=parseNumericRevision(b);
+        if(pa==null||pb==null)return null;
+        int len=Math.max(pa.length,pb.length);
+        for(int i=0;i<len;i++){
+            int va=i<pa.length?pa[i]:0,vb=i<pb.length?pb[i]:0;
+            if(va!=vb)return Integer.compare(va,vb);
+        }
+        return 0;
+    }
+    public static boolean isOlderOrEqualRevision(String candidateRevision,String bundledVersion){
+        Integer cmp=compareNumericRevisions(candidateRevision,bundledVersion);
+        return cmp!=null&&cmp<=0;
+    }
+    private static int[] parseNumericRevision(String value){
+        if(value==null)return null;
+        String clean=value.trim();
+        if(clean.startsWith("v")||clean.startsWith("V"))clean=clean.substring(1);
+        int dash=clean.indexOf('-');if(dash>0)clean=clean.substring(0,dash);
+        if(!clean.matches("[0-9]+(\\.[0-9]+){1,3}"))return null;
+        String[] parts=clean.split("\\.");
+        int[] out=new int[parts.length];
+        for(int i=0;i<parts.length;i++){
+            try{out[i]=Integer.parseInt(parts[i]);}catch(NumberFormatException e){return null;}
+        }
+        return out;
+    }
     public static byte[] read(InputStream stream,int limit) throws IOException {
         try(InputStream input=stream;ByteArrayOutputStream output=new ByteArrayOutputStream()){
             byte[] buffer=new byte[8192];int count;while((count=input.read(buffer))!=-1){require(output.size()+count<=limit,"Size limit exceeded");output.write(buffer,0,count);}return output.toByteArray();

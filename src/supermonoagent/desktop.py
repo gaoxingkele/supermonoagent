@@ -361,8 +361,7 @@ def main(argv: list[str] | None = None, *, browser: bool = False) -> None:
         if args.cockpit_profile is not None:
             query["cockpit"] = "1"
         url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
-    title = ("SuperMonoAgent Workspace · 驾驶舱" if not args.url and os.environ.get("SUPERMONO_COCKPIT_LOCAL_STATE")
-             else "SuperMonoAgent Workspace")
+    title = "SuperMonoAgent Workspace"
     window = webview.create_window(title, url, width=1440, height=900,
                                    min_size=(800, 560), background_color="#12161f", **options)
     clipboard = None

@@ -1545,6 +1545,7 @@
     mobileFeedbackQa?.invalidate();
     if(active)drafts.set(sessionKey(),$('draft').value);disposeTerminal();active=sid;selected().subscription='';
     const s=inventory.find(x=>x.id===sid);if(!s)return;updateHistoryQuality();$('title').textContent=s.title+'（'+M.agentType(s,s.title)+'）';
+    void onMobileActiveWindowChanged(selected(),s);
     if(s.interaction_mode==='managed')notice('');
     syncDraftFields(drafts.get(sessionKey(sid))||'');for(const [key,value] of drafts)if(!value&&key!==sessionKey(sid))drafts.delete(key);
     const font=Number(localStorage.getItem('sma.mobile.font'))||14;$('font').value=String(Math.max(11,Math.min(22,font)));
@@ -2687,7 +2688,34 @@
       for(const item of candidates.slice(0,3)){
         if(!$('session-dialog')?.open)break;
         adviceAutoAttempted.set(item.key,Date.now());
-        try{await requestRelayWindowAdvice(item.c,item.s,{provider:'auto',force:false,mode:'fast'});}catch{}
+        try{
+          const base=adviceApiBase(item.c),token=hostTokens.get(item.c.host.id),room=item.c.host.code||'';
+          if(!base||!token||!room)continue;
+          const {turns,lastOutput}=await collectWindowDialogue(item.c,item.s,10);
+          const resp=await fetch(base+'/api/v1/auto-trigger',{
+            method:'POST',
+            headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json'},
+            body:JSON.stringify({
+              room,
+              window_id:item.s.window||item.s.id,
+              session_id:item.s.id,
+              window_title:item.s.title||'',
+              agent:M.agentType(item.s),
+              cwd:item.s.cwd||'',
+              provider:'auto',
+              mode:'multi_agent',
+              max_turns:10,
+              turns,
+              last_output:lastOutput,
+              force:false,
+            }),
+          });
+          const res=await resp.json().catch(()=>({}));
+          if(resp.status===200&&res?.ok&&res.next_prompt){
+            adviceCache.set(item.key,res);
+            lastListSignature='';renderList();
+          }
+        }catch{}
       }
     }finally{
       adviceAutoQueueRunning=false;
@@ -2742,7 +2770,12 @@
     $('advice-progress').textContent=data.progress||'';
     $('advice-direction').textContent=data.direction||'';
     if($('advice-discussion-row')&&$('advice-discussion')){
-      const disc=String(data.discussion||'').trim();
+      const parts=[];
+      const nativeSugs=Array.isArray(data.native_agent_suggestions)?data.native_agent_suggestions:[];
+      if(nativeSugs.length)parts.push('原智能体建议：'+nativeSugs.join('；'));
+      if(data.agent_suggestion_review)parts.push('综合评估：'+String(data.agent_suggestion_review).trim());
+      if(data.discussion)parts.push(String(data.discussion).trim());
+      const disc=parts.join('\n');
       $('advice-discussion').textContent=disc;
       $('advice-discussion-row').hidden=!disc;
     }
@@ -2784,15 +2817,162 @@
     }
     $('advice-prompt').value=data.next_prompt||'';
   }
+  const mobileAdviceDismissed=new Map();
+  const mobileAdviceIdleTimers=new Map();
+  const mobileAdvicePollTimers=new Map();
+  const mobileAdvicePending=new Set();
+
+  function renderMobileAutoAdviceBar(){
+    const bar=$('mobile-auto-advice-bar');
+    if(!bar)return;
+    const c=selected(),s=c?.inventory?.find(x=>x.id===active);
+    if(!c||!s){bar.hidden=true;return;}
+    const key=adviceWindowKey(c,s);
+    const cached=adviceCache.get(key);
+    const pending=mobileAdvicePending.has(key);
+    const sig=cached?(cached.updated_at||String(cached.next_prompt||'').slice(0,48)):(pending?'pending':'');
+    if(!sig||mobileAdviceDismissed.get(key)===sig){bar.hidden=true;return;}
+    if(cached?.next_prompt){
+      $('mobile-advice-badge').textContent='✦ 建议';
+      const head=cached.suggested_title?('['+cached.suggested_title+'] '):'';
+      $('mobile-advice-summary').textContent=head+String(cached.next_prompt).replace(/\s+/g,' ').trim();
+      $('mobile-advice-fill').hidden=false;
+      $('mobile-advice-open').textContent='详情';
+    }else if(pending){
+      $('mobile-advice-badge').textContent='✦ 分析中';
+      $('mobile-advice-summary').textContent='中继正在后台生成 3 智能体建议…';
+      $('mobile-advice-fill').hidden=true;
+      $('mobile-advice-open').textContent='进度';
+    }
+    bar.hidden=false;
+  }
+
+  async function fetchSingleWindowAdvice(c,s){
+    const base=adviceApiBase(c),token=hostTokens.get(c.host.id),room=c.host.code||'';
+    if(!base||!token||!room)return {advice:null,pending:false};
+    const key=adviceWindowKey(c,s),wid=s.window||s.id;
+    try{
+      const resp=await fetch(base+'/api/v1/latest?room='+encodeURIComponent(room)+'&window_id='+encodeURIComponent(wid),{
+        method:'GET',
+        headers:{'Authorization':'Bearer '+token,'Accept':'application/json'},
+      });
+      if(!resp.ok)return {advice:null,pending:false};
+      const data=await resp.json().catch(()=>({}));
+      const pending=Boolean(data?.pending);
+      if(pending)mobileAdvicePending.add(key);else mobileAdvicePending.delete(key);
+      if(data?.advice?.next_prompt){
+        adviceCache.set(key,data.advice);
+        renderMobileAutoAdviceBar();
+        if($('advice-dialog')?.open&&adviceModalTarget?.c===c&&adviceModalTarget?.s?.id===s.id){
+          renderAdviceModal(data.advice,false,'');
+        }
+        return {advice:data.advice,pending};
+      }
+      renderMobileAutoAdviceBar();
+      return {advice:null,pending};
+    }catch{return {advice:null,pending:false};}
+  }
+
+  function startMobileAdvicePoll(c,s){
+    const key=adviceWindowKey(c,s);
+    if(mobileAdvicePollTimers.has(key))return;
+    let tries=0;
+    const t=setInterval(async()=>{
+      tries++;
+      if(tries>24){clearInterval(t);mobileAdvicePollTimers.delete(key);mobileAdvicePending.delete(key);renderMobileAutoAdviceBar();return;}
+      const {advice,pending}=await fetchSingleWindowAdvice(c,s);
+      if(advice||!pending){
+        clearInterval(t);mobileAdvicePollTimers.delete(key);
+      }
+    },3500);
+    mobileAdvicePollTimers.set(key,t);
+  }
+
+  async function triggerMobileAutoAdvice(c,s){
+    const base=adviceApiBase(c),token=hostTokens.get(c.host.id),room=c.host.code||'';
+    if(!base||!token||!room)return;
+    const key=adviceWindowKey(c,s);
+    if(mobileAdvicePending.has(key)||adviceBusy.has(key))return;
+    try{
+      const {turns,lastOutput}=await collectWindowDialogue(c,s,10);
+      if(!turns.length&&String(lastOutput||'').trim().length<20)return;
+      const resp=await fetch(base+'/api/v1/auto-trigger',{
+        method:'POST',
+        headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json'},
+        body:JSON.stringify({
+          room,window_id:s.window||s.id,session_id:s.id,window_title:s.title||'',
+          agent:M.agentType(s),cwd:s.cwd||'',provider:$('advice-provider')?.value||'auto',
+          mode:'multi_agent',max_turns:10,turns,last_output:lastOutput,force:false,
+        }),
+      });
+      const res=await resp.json().catch(()=>({}));
+      if(resp.status===200&&res?.ok&&res.next_prompt){
+        adviceCache.set(key,res);
+        mobileAdvicePending.delete(key);
+        renderMobileAutoAdviceBar();
+      }else if((resp.status===202||res?.status==='queued'||res?.status==='pending')&&res?.ok){
+        mobileAdvicePending.add(key);
+        renderMobileAutoAdviceBar();
+        startMobileAdvicePoll(c,s);
+      }
+    }catch{}
+  }
+
+  async function onMobileActiveWindowChanged(c,s){
+    renderMobileAutoAdviceBar();
+    if(!c||!s||!c.connected)return;
+    const key=adviceWindowKey(c,s);
+    const {advice,pending}=await fetchSingleWindowAdvice(c,s);
+    if(pending){startMobileAdvicePoll(c,s);return;}
+    if(!advice){
+      const prev=mobileAdviceIdleTimers.get(key);if(prev)clearTimeout(prev);
+      mobileAdviceIdleTimers.set(key,setTimeout(()=>{
+        mobileAdviceIdleTimers.delete(key);
+        void triggerMobileAutoAdvice(c,s);
+      },2500));
+    }
+  }
+
+  $('mobile-advice-open')?.addEventListener('click',()=>{
+    const c=selected(),s=c?.inventory?.find(x=>x.id===active);
+    if(c&&s)void openAdviceDialog(c,s,{force:false});
+  });
+  $('mobile-advice-fill')?.addEventListener('click',()=>{
+    const c=selected(),s=c?.inventory?.find(x=>x.id===active);
+    if(!c||!s)return;
+    const cached=adviceCache.get(adviceWindowKey(c,s));
+    if(cached?.next_prompt){syncDraftFields(sanitizeMobilePromptText(cached.next_prompt));$('quick-draft')?.focus();}
+  });
+  $('mobile-advice-dismiss')?.addEventListener('click',()=>{
+    const c=selected(),s=c?.inventory?.find(x=>x.id===active);
+    if(c&&s){
+      const key=adviceWindowKey(c,s),cached=adviceCache.get(key);
+      mobileAdviceDismissed.set(key,cached?(cached.updated_at||String(cached.next_prompt||'').slice(0,48)):'pending');
+    }
+    if($('mobile-auto-advice-bar'))$('mobile-auto-advice-bar').hidden=true;
+  });
+
   async function openAdviceDialog(c,s,{force=false}={}){
     adviceModalTarget={c,s};
     const dlg=$('advice-dialog');
     if(!dlg)return;
-    const cached=!force?getCachedAdvice(c,s):null;
+    let cached=!force?getCachedAdvice(c,s):null;
     if(!dlg.open)dlg.showModal();
-    if(cached&&cached.mode==='multi_agent'){
+    if(cached&&cached.next_prompt){
       renderAdviceModal(cached,false,'');
       return;
+    }
+    if(!force){
+      const latest=await fetchSingleWindowAdvice(c,s);
+      if(latest.advice){
+        renderAdviceModal(latest.advice,false,'');
+        return;
+      }
+      if(latest.pending){
+        renderAdviceModal(null,true,'');
+        startMobileAdvicePoll(c,s);
+        return;
+      }
     }
     $('advice-suggested-title').value=cached?.suggested_title||'';
     $('advice-prompt').value='';
@@ -2804,6 +2984,7 @@
       if(adviceModalTarget?.c===c&&adviceModalTarget?.s?.id===s.id){
         renderAdviceModal(data,false,'');
       }
+      renderMobileAutoAdviceBar();
     }catch(err){
       if(adviceModalTarget?.c===c&&adviceModalTarget?.s?.id===s.id){
         renderAdviceModal(null,false,err?.message||'请求失败');

@@ -1563,7 +1563,7 @@
     host.cockpitInstallationId=typeof info.host_installation_id==='string'?info.host_installation_id:'';
     if(info.service&&typeof info.service==='object')updateDaemonInfo(host,info.service);
     for(const field of ['machine','project'])if(typeof info[field]==='string')host.identity[field]=info[field].slice(0,40);
-    if(info.controls){host.controls=info.controls;for(const pane of panes.values())if(pane.host===host){acceptResize(pane,info,greeting);if(pane.resumeControl&&host.controls[pane.raw]){pane.resumeControl=false;pane.redrawAfterReplay=true;pane.wantControl=host.controls[pane.raw].owner===true||host.controls[pane.raw].busy===false;}}}
+    if(info.controls){host.controls=info.controls;for(const pane of panes.values())if(pane.host===host){acceptResize(pane,info,greeting);if(pane.resumeControl&&host.controls[pane.raw]){pane.resumeControl=false;pane.redrawAfterReplay=true;pane.forceRedraw=true;pane.wantControl=host.controls[pane.raw].owner===true||host.controls[pane.raw].busy===false;}}}
     if(info.windows){host.catalog=info.windows;applyManagedCreations(host);const sessions=new Set(host.catalog.flatMap(win=>(win.sessions||[]).map(session=>{session.learnedAgent=host.agents.get(session.id)||'';return session.id;})));for(const cache of [host.activity,host.agents])for(const id of cache.keys())if(!sessions.has(id))cache.delete(id);}if(info.groups)host.groups=info.groups;
     if(host.autoDirectory&&isLocalRelayCopy(host)){
       const directory=directories.get(host.autoDirectory);if(directory){directory.selfRooms??=new Set();directory.selfRooms.add(host.config.code);}
@@ -1620,8 +1620,19 @@
       updatePaneReady(pane);
     }
   }
+  function paneHasVisibleContent(pane){
+    try{
+      const buf=pane?.term?.buffer?.active;
+      if(!buf)return false;
+      for(let r=0;r<pane.term.rows;r++){
+        const line=buf.getLine(buf.baseY+r)?.translateToString(true)||'';
+        if(line.trim())return true;
+      }
+      return false;
+    }catch{return false;}
+  }
   function drainPane(pane){
-    if(!isPaneRendered(pane)||pane.writing||pane.resizeRequest||!pane.host.controls[pane.raw]||!pane.frames.length)return;
+    if(!isPaneRendered(pane)||pane.writing||pane.resizeRequest||(!pane.host.controls[pane.raw]&&!pane.frames[0]?.grid)||!pane.frames.length)return;
     // Catalog updates can arrive while an earlier write is parsing. Keep each
     // frame on the grid confirmed when it arrived, including queued erase/cursor sequences.
     const frame=pane.frames.shift(),replay=frame.op===8||['snapshot','resume'].includes(frame.context?.kind),size=frame.grid||pane.host.controls[pane.raw],buffer=pane.term.buffer.active;
@@ -1712,7 +1723,10 @@
       focusFeedTarget(pane);
       window.SuperMonoTerminalComposer?.output(pane,{replaying:replay});
       pane.followOutput=C.localHistoryPolicy('output',{following:pane.followOutput}).follow;
-      if(!replay&&frame.bytes.length&&!pane.followOutput){pane.unreadOutput=true;pane.history.textContent='有新输出 · 到末尾后恢复跟随';pane.history.hidden=false;}
+      if(!replay&&frame.bytes.length){
+        if(!pane.followOutput){pane.unreadOutput=true;pane.history.textContent='有新输出 · 到末尾后恢复跟随';pane.history.hidden=false;}
+        window.dispatchEvent(new CustomEvent('sma:window-output',{detail:{sid:pane.sid,bytes:frame.bytes.length}}));
+      }
       if(frame.context?.v===2&&tracked.position!==null)pane.historyCursor={position:tracked.position,epoch:frame.context.epoch,stream_id:frame.context.stream_id};
       // xterm preserves a paused viewport (including its own scrollback trim).
       // Reanchoring by distance from the growing bottom would move the reader.
@@ -1760,6 +1774,9 @@
     term.parser.registerCsiHandler({prefix:'?',final:'l'},params=>{if(params[0]===1000||params[0]===1002||params[0]===1003)pane.appMouseTracking=false;return false;});
     term.parser.registerOscHandler(7501,data=>{
       if(!livePane(pane))return false;
+      if(/(?:^|[;:])state=(?:idle|completed|waiting_user)(?:[;:]|$)/i.test(data)){
+        window.dispatchEvent(new CustomEvent('sma:window-stage-done',{detail:{sid:pane.sid}}));
+      }
       const session=pane.host.catalog.flatMap(win=>win.sessions||[]).find(item=>item.id===pane.raw);if(!session||session.agent)return false;
       const app=/(?:^|[;:])app=([a-zA-Z0-9_-]{1,40})(?:[;:]|$)/.exec(data)?.[1];
       const clear=/(?:^|[;:])state=clear(?:[;:]|$)/.test(data);
@@ -2066,13 +2083,14 @@
   }
   function redrawPane(pane) {
     if(!livePane(pane)||!pane.ready||!visibleIDs().includes(pane.sid))return;
-    pane.redrawAfterReplay=true;pane.wantControl=true;pane.lastAttempt='';pane.resizePaused=false;fitPane(pane,true);
+    pane.redrawAfterReplay=true;pane.forceRedraw=true;pane.wantControl=true;pane.lastAttempt='';pane.resizePaused=false;fitPane(pane,true);
   }
   function maybeRedrawPane(pane) {
     if(!livePane(pane)||!pane.ready||!pane.redrawAfterReplay||pane.resizeRequest||pane.writing||pane.replayPending||pane.frames.length||pane.sid!==active||!pane.host.controls[pane.raw]?.owner)return;
+    if(!pane.forceRedraw&&paneHasVisibleContent(pane)){pane.redrawAfterReplay=false;return;}
     const now=performance.now(),delay=Math.max(0,700-(now-(pane.lastInputAt||-10000)),2000-(now-(pane.repaintAt||-10000)));
     if(pane.composing||delay>0){clearTimeout(pane.redrawTimer);pane.redrawTimer=setTimeout((context=>()=>{if(!validOwner(context)||!livePane(pane))return;pane.redrawTimer=0;maybeRedrawPane(pane);})(owner(pane.host)),Math.max(100,delay));return;}
-    pane.redrawAfterReplay=false;pane.repaintAt=now;
+    pane.redrawAfterReplay=false;pane.forceRedraw=false;pane.repaintAt=now;
     const size=pane.host.controls[pane.raw],[temporary,restore]=C.redrawSizes(size.cols,size.rows,pane.host.capabilities.resize_ack?2:20);
     pane.redrawRestore=restore;requestResize(pane,temporary,false,'redraw-out');
   }
@@ -2086,7 +2104,7 @@
     if(socketSend(pane.host,frame)){pane.questions?.observeAcceptedInput(text);return true;}return false;
   }
   function focusPaneInput(pane,focus=true){if(!pane||pane.sid!==active)return;const composer=window.SuperMonoTerminalComposer;if(composer)composer.bindActive({focus});else if(focus)pane.term.focus();}
-  function takeControl(sid=active){const pane=panes.get(sid);if(pane){pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;fitPane(pane,true);}}
+  function takeControl(sid=active){const pane=panes.get(sid);if(pane){pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.forceRedraw=true;pane.resizePaused=false;fitPane(pane,true);}}
   function parkWorkspaceView(){
     const pane=panes.get(active);
     if(pane&&layout){lastParkedHost=pane.host;parkedWorkspaceViews.set(pane.host,{active,layout,maximized});}
@@ -2117,7 +2135,7 @@
     if(!layout)layout=sid;
     else if(!visibleIDs().includes(sid)){layout=replaceLeaf(layout,active,sid);}
     active=sid;selectedHost=info.win.host.id;info.win.host.selectedGroup=info.win.group;updateConnection();renderHosts();
-    if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';pane.redrawAfterReplay=true;pane.resizePaused=false;}
+    if(takeover&&(changed||!panes.get(sid).host.controls[panes.get(sid).raw]?.owner)){const pane=panes.get(sid);pane.wantControl=true;pane.lastAttempt='';if(!pane.historyInitialized)pane.redrawAfterReplay=true;pane.resizePaused=false;}
     if(bgEntry?.rawChunks?.length){
       const pane=panes.get(sid);
       const chunks=bgEntry.rawChunks.slice();
@@ -2132,7 +2150,7 @@
     }
     renderTree();renderTabs();renderLayout();subscribe();
     focusPaneInput(panes.get(sid),focus);
-    if(changed)notifyLiveWindowsChanged();
+    if(changed){notifyLiveWindowsChanged();window.dispatchEvent(new CustomEvent('sma:active-window-changed',{detail:{sid}}));}
     if(changed)calibrateManagedJournal(panes.get(sid));
     $('app').classList.remove('mobile-sidebar');
   }
@@ -2327,7 +2345,7 @@
     const closingPane=panes.get(sid);if(closingPane)clearRecoveryPending(closingPane);
     cancelAnimationFrame(closingPane?.followFrame);cancelAnimationFrame(closingPane?.scrollIntentFrame);C.disposePane(panes,sid);
     if(active&&panes.has(active)){selectedHost=panes.get(active).host.id;updateConnection();renderHosts();}
-    if(wasActive)calibrateManagedJournal(panes.get(active));
+    if(wasActive){calibrateManagedJournal(panes.get(active));window.dispatchEvent(new CustomEvent('sma:active-window-changed',{detail:{sid:active}}));}
     if(redraw){renderTree();renderTabs();renderLayout();subscribe();}
   }
   function activate(sid,focus=true,takeover=false){
@@ -2508,6 +2526,7 @@
     $('take-control').disabled=!pane||!pane.host.connected;
     $('ctrl-key').disabled=!pane;
     for(const [id] of railPageButtons)if($(id))$(id).disabled=!pane;
+    if($('rail-advice-modal'))$('rail-advice-modal').disabled=!pane;
     for(const id of ['journal-history','journal-conversation'])if($(id))$(id).disabled=!pane;
     $('agent-mode').value=pane?.agentMode||'auto';$('agent-mode').disabled=!pane;
     for(const id of ['new-session','empty-new'])$(id).disabled=!host?.connected;
@@ -3018,51 +3037,9 @@
   $('app-menu-toggle').onclick=()=>{
     closeTabPicker();closeRoomMenu();const menu=$('app-menu');menu.hidden=!menu.hidden;
     $('app-menu-toggle').setAttribute('aria-expanded',String(!menu.hidden));
-    if(!menu.hidden){void refreshAgyMenu();void window.SmaCockpitFeed?.configure();menu.querySelector('button')?.focus();}
+    if(!menu.hidden){menu.querySelector('button')?.focus();}
   };
-  const botMenu=node('button',null,'本地 Bot 与 Worker');botMenu.id='menu-bots';botMenu.type='button';
-  botMenu.setAttribute('role','menuitem');botMenu.hidden=true;
-  botMenu.onclick=()=>{closeAppMenu();void openBots().catch(()=>notice('暂时无法打开本地 Bot 与 Worker。'));};
-  $('app-menu').append(botMenu);
-  const coordinatorMenu=button('中心分析','汇总当前授权项目',()=>{
-    closeAppMenu();void openCoordinator().catch(()=>notice('暂时无法打开中心分析。'));
-  });
-  coordinatorMenu.id='menu-coordinator';coordinatorMenu.hidden=true;coordinatorMenu.setAttribute('role','menuitem');
-  $('app-menu').append(coordinatorMenu);
-  let agyAvailable=false,agyLaunching=false,agyStatusCheck=0;
-  async function openLocalAgy(){
-    const api=window.pywebview?.api;
-    if(agyLaunching||typeof api?.open_coordinator_agy!=='function')return {ok:false,error:'agy_unavailable'};
-    agyLaunching=true;agyMenu.disabled=true;
-    try{return await api.open_coordinator_agy();}
-    finally{agyLaunching=false;if(!$('app-menu').hidden)void refreshAgyMenu();}
-  }
-  const agyMenu=button('Antigravity CLI（本机）','打开这台电脑的 Antigravity CLI',async()=>{
-    if(!agyAvailable||agyLaunching)return;
-    closeAppMenu();
-    try{
-      const result=await openLocalAgy();
-      if(result?.ok===true)notice('已打开本机 Antigravity CLI。');
-      else if(result?.error==='agy_unavailable')notice('本机 Antigravity CLI 已不可用。');
-      else notice('无法打开本机 Antigravity CLI。');
-    }catch{notice('无法打开本机 Antigravity CLI。');}
-  });
-  agyMenu.id='menu-coordinator-agy';agyMenu.hidden=true;agyMenu.setAttribute('role','menuitem');
-  $('app-menu').append(agyMenu);
-  async function refreshAgyMenu(){
-    const api=window.pywebview?.api,statusCheck=++agyStatusCheck;
-    agyMenu.hidden=typeof api?.coordinator_agy_status!=='function'||typeof api?.open_coordinator_agy!=='function';
-    agyAvailable=false;agyMenu.disabled=true;
-    if(agyMenu.hidden)return;
-    agyMenu.textContent='Antigravity CLI（检查本机安装）';
-    let available=false;
-    try{available=(await api.coordinator_agy_status())?.available===true;}catch{}
-    if(statusCheck!==agyStatusCheck)return;
-    agyAvailable=available;
-    agyMenu.disabled=!available||agyLaunching;
-    agyMenu.textContent=available?'Antigravity CLI（本机）':'Antigravity CLI（本机不可用）';
-  }
-  addEventListener('pywebviewready',()=>{if(!$('app-menu').hidden)void refreshAgyMenu();});
+  async function openLocalAgy(){return {ok:false,error:'agy_unavailable'};}
   const directMenu=button('尝试直连','手动协商直连',()=>{closeAppMenu();void openDirect();});
   directMenu.id='menu-direct';directMenu.hidden=true;directMenu.setAttribute('role','menuitem');$('app-menu').append(directMenu);
   const directSettings=button('直连设置','直连设置',()=>{closeAppMenu();void openDirectSettings();});
@@ -3899,8 +3876,6 @@
       save(localStorage,'sma.workspace.relay-profiles',JSON.stringify(relayProfiles));
     }catch{notice('暂时无法读取本机连接设置，继续使用当前页面的连接。');}
   }
-  const cockpit = C.mountCockpit?.({menu:$('app-menu'),headerBefore:$('connect-button')});
-  if (cockpit) window.SuperMonoCockpit = cockpit;
   function startWorkspace(){bootstrap();window.NativeUpdates?.uiReady();}
   const nativeWindow=params.has('native_window')&&['http:','https:'].includes(location.protocol)&&
     ['127.0.0.1','localhost','[::1]'].includes(location.hostname);
