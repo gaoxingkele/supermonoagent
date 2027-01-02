@@ -650,7 +650,7 @@
       const charterCard=node('div',undefined,'cockpit-advice-card cockpit-advice-charter');
       const charterHead=node('div',undefined,'cockpit-advice-charter-head');
       const charterLbl=node('label','★ 核心目标与验收标准（最高优先级 · 建议智能体专用）');
-      const charterBadge=node('span','未设定 · 自动归纳中','cockpit-advice-charter-badge');
+      const charterBadge=node('span','默认：让成果更优质更好','cockpit-advice-charter-badge');
       charterBadge.dataset.set='false';
       charterHead.append(charterLbl,charterBadge);
       const charterInput=doc.createElement('textarea');
@@ -658,7 +658,7 @@
       charterInput.rows=4;
       charterInput.maxLength=1800;
       charterInput.setAttribute('aria-label','核心目标与验收标准（最高优先级）');
-      charterInput.placeholder='核心目标：写明本窗口必须达成的核心目标\n验收标准：\n1. 写出具体可核验的验收条件\n2. 建议智能体将把此框设定作为最高优先级，绝不偏离';
+      charterInput.placeholder='未填时默认核心目标：让本窗口工作任务的成果变得更优质、更好。\n也可手动写明：\n核心目标：…\n验收标准：\n1. …（保存后除非人为修改，否则永久不变）';
       async function saveCharter(andRegenerate){
         if(!modalSid)return;
         const val=String(charterInput.value||'').trim();
@@ -682,7 +682,7 @@
             const cached=cache.get(modalSid);
             if(cached?.raw)cached.raw.reasoning_graph=data.graph;
           }
-          appendLine(val?'✓ 已保存并锁定本窗口【核心目标与验收标准】为最高优先级。':'✓ 已清空本窗口手动目标设定，恢复自动归纳。','is-ok','ok');
+          appendLine(val?'✓ 已保存本窗口【核心目标与验收标准】（最高优先级，除非人为修改否则保持不变）。':'✓ 已清空手动设定，恢复默认目标（让本窗口工作任务的成果变得更优质、更好）。','is-ok','ok');
           renderCharter(modalSid,true);
           if(andRegenerate){
             void requestAdvice(modalSid,{provider:provSelect.value,force:true});
@@ -695,7 +695,7 @@
         }
       }
       const charterActions=node('div',undefined,'cockpit-advice-charter-actions');
-      const charterHint=node('p','所有建议智能体（梳理 / 检索 / 决策 / RSI 复盘）均以此框为最高优先级依据。','cockpit-advice-charter-hint');
+      const charterHint=node('p','所有建议均服务于此设定；保存后除非人为修改否则不变，未填默认“让任务成果更优质、更好”。','cockpit-advice-charter-hint');
       const charterBtns=node('div',undefined,'cockpit-advice-charter-btns');
       const charterSaveBtn=button('保存最高优先级',()=>void saveCharter(false));
       const charterSaveRegenBtn=button('保存并按此生成',()=>void saveCharter(true),'is-primary');
@@ -806,7 +806,7 @@
       const rg=graphCache.get(sid)||entry?.raw?.reasoning_graph||null;
       const charter=String(rg?.charter||'').trim();
       const hasCharter=Boolean(charter);
-      modal.charterBadge.textContent=hasCharter?'🔒 最高优先级已锁定':'未设定 · 自动归纳中';
+      modal.charterBadge.textContent=hasCharter?'🔒 最高优先级（人工锁定）':'默认：让成果更优质更好';
       modal.charterBadge.dataset.set=hasCharter?'true':'false';
       if(forceValue||doc.activeElement!==modal.charterInput){
         modal.charterInput.value=charter;

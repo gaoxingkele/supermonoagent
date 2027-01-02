@@ -35,8 +35,8 @@
 <div class="advice-toolbar"><label for="advice-provider">模型<select id="advice-provider"><option value="auto">自动（Kimi k3.1-pro 优先）</option><option value="kimi">Kimi 编程模型（k3.1-pro 最强）</option><option value="deepseek">DeepSeek</option><option value="qwen">千问</option><option value="gpt">GPT</option><option value="glm">GLM</option></select></label><button id="advice-refresh" type="button">重新生成</button></div>
 <div id="advice-status-box" class="advice-status-box" role="status" aria-live="polite" data-state="idle"><div id="advice-status" class="advice-status-log"></div></div>
 <section id="advice-charter-box" class="advice-card advice-charter" aria-label="核心目标与验收标准（最高优先级）">
-<div class="advice-charter-head"><label for="advice-charter-input">★ 核心目标与验收标准（最高优先级）</label><span id="advice-charter-badge" class="advice-charter-badge" data-set="false">未设定</span></div>
-<textarea id="advice-charter-input" rows="4" maxlength="1800" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="核心目标：写明本窗口必须达成的核心目标&#10;验收标准：&#10;1. 写出具体可核验的验收条件&#10;2. 建议智能体将把此框设定作为最高优先级，绝不偏离"></textarea>
+<div class="advice-charter-head"><label for="advice-charter-input">★ 核心目标与验收标准（最高优先级）</label><span id="advice-charter-badge" class="advice-charter-badge" data-set="false">默认：成果更优质更好</span></div>
+<textarea id="advice-charter-input" rows="4" maxlength="1800" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="未填时默认核心目标：让本窗口工作任务的成果变得更优质、更好。&#10;手动保存后除非人为修改否则永久不变：&#10;核心目标：…&#10;验收标准：1. …"></textarea>
 <div class="advice-charter-actions"><button id="advice-save-charter" type="button">保存最高优先级</button><button id="advice-save-charter-regen" type="button" class="is-primary">保存并按此生成</button></div>
 </section>
 <section id="advice-title-box" class="advice-card" aria-label="窗口名称建议">

@@ -777,8 +777,23 @@ def normalize_task_type(raw: str | None) -> str:
     return val if val in VALID_TASK_TYPES else 'general'
 
 
+DEFAULT_CORE_CHARTER = (
+    '核心目标：围绕当前窗口原本的工作任务方向，让该工作任务的成果变得更优质、更好、更可靠。\n'
+    '默认验收标准：\n'
+    '1. 严格保持原任务方向不漂移，每一步建议都直接提升最终产出的质量、精度、稳定性或实际效果。\n'
+    '2. 给出具体、可执行、可验证的下一步指令，拒绝空泛套话与无意义偏航。'
+)
+
+
 def clean_charter(value: str | None) -> str:
     return strip_reasoning_text(value, max_chars=MAX_CHARTER_CHARS)
+
+
+def effective_charter_text(charter: str | None) -> tuple[str, bool]:
+    clean = clean_charter(charter)
+    if clean:
+        return clean, False
+    return DEFAULT_CORE_CHARTER, True
 
 
 def derive_north_star_from_charter(charter: str) -> str:
@@ -794,17 +809,20 @@ def derive_north_star_from_charter(charter: str) -> str:
 
 
 def format_highest_priority_charter(charter: str | None) -> str:
-    clean = clean_charter(charter)
-    if not clean:
-        return ''
+    effective, is_default = effective_charter_text(charter)
+    source_tag = (
+        '默认最高优先级（用户未手动填写时生效）'
+        if is_default
+        else '用户手动设定，除非人为修改否则永久不变，绝对不可违背或漂移'
+    )
     return (
         '==================================================\n'
-        '【最高优先级设定 · 窗口核心目标与验收标准（用户手动指定，绝对不可违背或漂移）】\n'
-        f'{clean}\n'
+        f'【最高优先级设定 · 窗口核心目标与验收标准（{source_tag}）】\n'
+        f'{effective}\n'
         '==================================================\n'
-        '强制执行准则（优先级高于一切历史推测、原智能体建议、论文 Idea 与通用策略）：\n'
-        '1. 严禁修改、稀释或偏离上述【核心目标】；所有分析与下一步指令必须直接服务该核心目标。\n'
-        '2. 必须逐项对照上述【验收标准】判断当前缺口；只要仍有未达标的验收项，next_prompt 必须给出可直接推进达标的具体步骤。\n'
+        '强制执行准则（所有建议内容的唯一目的就是服务于上述核心目标与验收标准）：\n'
+        '1. 严禁修改、稀释或偏离上述【核心目标】；所有分析、思路与下一步指令都必须直接服务该核心目标。\n'
+        '2. 必须逐项对照上述【验收标准】判断当前缺口；只要仍有未达标项，next_prompt 必须给出可直接推进达标的具体步骤。\n'
         '3. 任何与上述核心目标和验收标准无关的发散重构或新需求一律驳回。'
     )
 
@@ -1069,8 +1087,11 @@ def compact_graph_for_client(graph: dict | None) -> dict:
     nodes = [n for n in (g.get('nodes') or []) if isinstance(n, dict)]
     edges = [e for e in (g.get('edges') or []) if isinstance(e, dict)]
     charter = clean_charter(g.get('charter'))
+    eff_charter, is_default = effective_charter_text(charter)
     return {
         'charter': charter,
+        'effective_charter': eff_charter,
+        'charter_is_default': is_default,
         'north_star': g.get('north_star') or derive_north_star_from_charter(charter),
         'north_star_locked': bool(g.get('north_star_locked')) or bool(charter),
         'task_type': normalize_task_type(g.get('task_type')),
@@ -1093,9 +1114,7 @@ def compact_graph_for_client(graph: dict | None) -> dict:
 
 def format_graph_for_prompt(graph: dict | None, playbook_rules: list[str] | None = None) -> str:
     cg = compact_graph_for_client(graph)
-    lines: list[str] = []
-    if cg.get('charter'):
-        lines.append(format_highest_priority_charter(cg['charter']))
+    lines: list[str] = [format_highest_priority_charter(cg.get('charter'))]
     if cg['north_star']:
         lock_tag = '【已锁定，严禁偏离或擅自改写】' if cg['north_star_locked'] else '【未锁定】'
         lines.append(f"主目标锚点（NORTH_STAR）{lock_tag}：{cg['north_star']}")
@@ -2247,7 +2266,7 @@ class AdviceCoordinator:
         # 1. Window-level RSI Critic (learn immediately from edits / overrides / rejections)
         if action in ('edited_send', 'ignored_override', 'regenerated') and (suggested_prompt or final_prompt):
             graph = self.store.get_reasoning_graph(room, window_id)
-            charter_head = (format_highest_priority_charter(graph.get('charter')) + '\n\n') if graph.get('charter') else ''
+            charter_head = format_highest_priority_charter(graph.get('charter')) + '\n\n'
             critic_input = (
                 charter_head
                 + f"窗口主目标：{graph.get('north_star') or '未设定'}\n"
@@ -2715,15 +2734,17 @@ class AdviceCoordinator:
         if not candidates:
             raise RuntimeError('No LLM providers configured on relay advice coordinator')
 
-        dialogue_context = build_coordinator_input(
-            window_title=effective_title,
-            agent=effective_agent,
-            turns=turns,
-            last_output=effective_output,
-            native_agent_suggestions=native_suggestions,
+        dialogue_context = (
+            format_highest_priority_charter(charter_text)
+            + '\n\n'
+            + build_coordinator_input(
+                window_title=effective_title,
+                agent=effective_agent,
+                turns=turns,
+                last_output=effective_output,
+                native_agent_suggestions=native_suggestions,
+            )
         )
-        if charter_text:
-            dialogue_context = format_highest_priority_charter(charter_text) + '\n\n' + dialogue_context
 
         # Support legacy single-invoker injection for tests or fast mode
         if self._legacy_invoker is not None:
@@ -2783,6 +2804,7 @@ class AdviceCoordinator:
                 has_user_turn=any(t.get('role') == 'user' for t in turns),
             )
 
+        eff_charter, charter_is_default = effective_charter_text(charter_text)
         advice_id = hashlib.sha256(f'{room}\0{window_id}\0{fingerprint}\0{utc_now_iso()}'.encode('utf-8')).hexdigest()[:16]
         record = {
             'advice_id': advice_id,
@@ -2790,6 +2812,9 @@ class AdviceCoordinator:
             'window_id': window_id,
             'session_id': session_id,
             'window_title': effective_title,
+            'charter': charter_text,
+            'effective_charter': eff_charter,
+            'charter_is_default': charter_is_default,
             'mode': mode,
             'provider': used_spec['id'],
             'provider_label': used_spec['label'],

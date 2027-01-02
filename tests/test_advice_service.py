@@ -660,6 +660,19 @@ def test_highest_priority_charter_overrides_pivot_invalidates_cache_and_injects_
         raise AssertionError(schema_name)
 
     coord = svc.AdviceCoordinator(store, providers, order, json_invoker=fake_json_invoker)
+
+    # 0. When user has NOT filled charter yet -> default core goal applies ("让该工作任务的成果变得更优质、更好")
+    res_default = coord.suggest({
+        'room': 'r-ch',
+        'window_id': 'w-default',
+        'turns': [{'role': 'user', 'content': '帮我优化接口性能'}],
+    })
+    assert res_default['charter'] == ''
+    assert res_default['charter_is_default'] is True
+    assert '更优质、更好' in res_default['effective_charter']
+    assert '更优质、更好' in seen_prompts[0][1]
+    seen_prompts.clear()
+
     charter_v1 = '核心目标：将登录接口 P95 延迟压到 80ms 以下\n验收标准：\n1. 200 并发压测 P95 < 80ms\n2. 零 5xx 报错'
     upd = coord.update_anchor({'room': 'r-ch', 'window_id': 'w-ch', 'charter': charter_v1, 'locked': True})
     assert upd['ok'] is True

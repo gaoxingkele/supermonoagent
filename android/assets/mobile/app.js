@@ -2954,7 +2954,7 @@
     const rg=key?(mobileGraphCache.get(key)||adviceCache.get(key)?.reasoning_graph||null):null;
     const charter=String(rg?.charter||'').trim();
     const has=Boolean(charter);
-    badge.textContent=has?'🔒 已锁定':'未设定';
+    badge.textContent=has?'🔒 人工锁定':'默认：成果更优质更好';
     badge.dataset.set=has?'true':'false';
     if(forceValue||document.activeElement!==input){
       input.value=charter;
@@ -3233,7 +3233,7 @@
         if(cached)cached.reasoning_graph=data.graph;
       }
       renderMobileCharter(key,true);
-      appendAdviceStatusLine(val?'✓ 已保存并锁定【核心目标与验收标准】为最高优先级。':'✓ 已清空手动目标设定，恢复自动归纳。','is-ok','ok');
+      appendAdviceStatusLine(val?'✓ 已保存【核心目标与验收标准】（最高优先级，除非人为修改否则保持不变）。':'✓ 已清空手动设定，恢复默认目标（让成果变得更优质、更好）。','is-ok','ok');
       if(andRegenerate)void openAdviceDialog(c,s,{force:true});
     }catch(err){
       appendAdviceStatusLine('保存失败：'+(err?.message||err),'is-err','err');
