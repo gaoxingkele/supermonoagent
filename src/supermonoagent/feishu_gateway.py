@@ -748,6 +748,9 @@ class FeishuGateway:
         self.ws_connected = False
         self.last_error = ''
         self.watched_rooms: set[str] = set()
+        self._live_lock = threading.Lock()
+        self._live_window_room: dict[str, str] = {}
+        self._live_session_room: dict[str, str] = {}
 
     def _persist_owner_open_id(self, open_id: str) -> None:
         if not self.env_file or not open_id:
@@ -817,14 +820,23 @@ class FeishuGateway:
             chat_name=desired_name,
         )
 
+    def resolve_true_room(self, claimed_room: str, window_id: str, session_id: str = '') -> str:
+        with self._live_lock:
+            if session_id and session_id in self._live_session_room:
+                return self._live_session_room[session_id]
+            if window_id and window_id in self._live_window_room:
+                return self._live_window_room[window_id]
+        return claimed_room
+
     def push_advice(self, record: dict) -> dict:
         if not self.configured:
             return {'ok': False, 'skipped': True, 'reason': 'feishu_not_configured'}
-        room = str(record.get('room') or '').strip()
+        claimed_room = str(record.get('room') or '').strip()
         window_id = str(record.get('window_id') or '').strip()
+        session_id = str(record.get('session_id') or '').strip()
+        room = self.resolve_true_room(claimed_room, window_id, session_id)
         if not room or not window_id:
             raise ValueError('room and window_id required')
-        session_id = str(record.get('session_id') or '').strip()
         window_title = str(record.get('window_title') or record.get('title') or window_id).strip()
         next_prompt = str(record.get('next_prompt') or '').strip()
         suggested_title = str(record.get('suggested_title') or '').strip()
@@ -841,7 +853,7 @@ class FeishuGateway:
         if not record.get('force_push') and mapping.get('last_pushed_fp') == fp:
             return {'ok': True, 'deduplicated': True, 'chat_id': mapping['chat_id']}
 
-        card = build_advice_card({**record, 'window_title': window_title})
+        card = build_advice_card({**record, 'room': room, 'window_title': window_title})
         msg_id = self.feishu.send_card(mapping['chat_id'], card)
         self.store.upsert_mapping(
             room=room,
@@ -998,6 +1010,16 @@ class FeishuGateway:
 
     def sync_catalog_titles(self, room: str, windows: list[dict]) -> int:
         """Immediately rename mapped Feishu chats when a desktop/mobile window is renamed."""
+        if windows:
+            with self._live_lock:
+                for w in windows:
+                    w_id = str(w.get('id') or '').strip()
+                    if w_id:
+                        self._live_window_room[w_id] = room
+                    for s in (w.get('sessions') or []):
+                        s_id = str(s.get('id') or '').strip()
+                        if s_id:
+                            self._live_session_room[s_id] = room
         if not self.configured or not windows:
             return 0
         renamed = 0
