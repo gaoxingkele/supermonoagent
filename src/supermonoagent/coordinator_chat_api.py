@@ -15,6 +15,7 @@ from .coordinator_http import (
 
 _API_URLS = {
     'kimi_api': 'https://api.moonshot.cn/v1/chat/completions',
+    'kimi_coding_api': 'https://api.kimi.com/coding/v1/chat/completions',
     'glm_api': 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
     'doubao_api': 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
     'qwen_api': 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions',
@@ -22,6 +23,7 @@ _API_URLS = {
 }
 DEFAULT_MODELS = {
     'kimi_api': 'kimi-k2.6',
+    'kimi_coding_api': 'k3.1-pro',
     'glm_api': 'glm-5.3',
     'doubao_api': 'doubao-seed-2-1-pro-260915',
     'qwen_api': 'qwen4-max',
@@ -29,6 +31,10 @@ DEFAULT_MODELS = {
 }
 ALLOWED_MODELS = {
     'kimi_api': frozenset({'kimi-k2.6', 'kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'}),
+    'kimi_coding_api': frozenset({
+        'k3.2-flash', 'k3.1-pro', 'k3.1-pro-highspeed',
+        'k3', 'k3-256k', 'kimi-for-coding', 'kimi-for-coding-highspeed',
+    }),
     'glm_api': frozenset({'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3', 'glm-5.4'}),
     'doubao_api': frozenset({'doubao-seed-2-1-pro-260915'}),
     'qwen_api': frozenset({'qwen4-max'}),
@@ -99,7 +105,7 @@ class CoordinatorChatApiProvider:
         ]
         payload = {'model': self._model, 'messages': messages, 'stream': False,
                    'response_format': {'type': 'json_object'}}
-        if self._provider == 'glm_api':
+        if self._provider in ('glm_api', 'kimi_coding_api'):
             payload.update(max_tokens=MAX_OUTPUT_TOKENS, reasoning_effort='low')
         elif self._provider in ('qwen_api', 'minimax_api'):
             payload['max_tokens'] = MAX_OUTPUT_TOKENS
@@ -112,9 +118,10 @@ class CoordinatorChatApiProvider:
         raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         if len(raw) > MAX_REQUEST_BYTES:
             raise AnalysisError('request_too_large')
+        user_agent = 'KimiCLI/1.0' if self._provider == 'kimi_coding_api' else 'SuperMonoAgent/0.3'
         outbound = Request(_API_URLS[self._provider], data=raw, method='POST', headers={
             'Authorization': f'Bearer {key}', 'Content-Type': 'application/json',
-            'Accept': 'application/json', 'User-Agent': 'SuperMonoAgent/0.3',
+            'Accept': 'application/json', 'User-Agent': user_agent,
         })
         cancelled = RequestCancellation(cancel, self._closed)
         result = _parse_reply(read_response(outbound, self._timeout, cancelled), key)

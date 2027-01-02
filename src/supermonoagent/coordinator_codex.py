@@ -24,7 +24,7 @@ _PROMPT_PREFIX = (
     '不要调用工具、不要读写文件、不要执行命令、不要联网，也不要输出 markdown 代码块包裹。\n'
 )
 _STRIP_ENV_KEYS = frozenset({
-    'GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'KIMI_API_KEY',
+    'GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'KIMI_API_KEY', 'KIMI_CODING_API_KEY',
     'DOUBAO_API_KEY', 'GLM_API_KEY', 'QWEN_API_KEY', 'MINIMAX_API_KEY',
 })
 _FORBIDDEN_CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')

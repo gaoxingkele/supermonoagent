@@ -2866,6 +2866,11 @@
     $('advice-goal').textContent=data.goal||'';
     $('advice-progress').textContent=data.progress||'';
     $('advice-direction').textContent=data.direction||'';
+    if($('advice-align-row')&&$('advice-align')){
+      const al=data.alignment_check?String(data.alignment_check).trim()+(data.drift_risk?'（漂移风险：'+data.drift_risk+'）':''):'';
+      $('advice-align').textContent=al;
+      $('advice-align-row').hidden=!al;
+    }
     if($('advice-discussion-row')&&$('advice-discussion')){
       const parts=[];
       const nativeSugs=Array.isArray(data.native_agent_suggestions)?data.native_agent_suggestions:[];
@@ -2876,7 +2881,28 @@
       $('advice-discussion').textContent=disc;
       $('advice-discussion-row').hidden=!disc;
     }
-    $('advice-summary-box').hidden=!(data.goal||data.progress||data.direction||data.discussion);
+    $('advice-summary-box').hidden=!(data.goal||data.progress||data.direction||data.alignment_check||data.discussion);
+    const graphBox=$('advice-graph-box'),graphList=$('advice-graph-list');
+    if(graphBox&&graphList){
+      const rg=data.reasoning_graph&&typeof data.reasoning_graph==='object'?data.reasoning_graph:null;
+      const rsiMeta=data.rsi_meta&&typeof data.rsi_meta==='object'?data.rsi_meta:null;
+      graphList.replaceChildren();
+      if(rg&&(rg.north_star||(rg.nodes_count||0)>0)){
+        if($('advice-anchor-input'))$('advice-anchor-input').value=rg.north_star||'';
+        const lockTxt=rg.north_star_locked?'🔒已锁定':'未锁定';
+        if($('advice-graph-summary'))$('advice-graph-summary').textContent='推理思维图（'+lockTxt+' · v'+Number(rg.version||0)+' · RSI经验 '+Number(rsiMeta?.lessons_count??rg.lessons?.length??0)+'）';
+        if($('advice-graph-meta'))$('advice-graph-meta').textContent='任务：'+(rg.task_type||'general')+' · 策略 v'+Number(rsiMeta?.playbook_version||0)+(rsiMeta?.research_skipped?' · 已跳过无关检索':'');
+        const addItem=(txt,cls)=>{const li=document.createElement('li');if(cls)li.className=cls;li.textContent=txt;graphList.append(li);};
+        for(const c of (rg.conclusions||[]))addItem('✓ '+c,'is-ok');
+        for(const b of (rg.active_blockers||[]))addItem('▶ '+b,'is-blk');
+        for(const r of (rg.rejected_paths||[]))addItem('✗ 已否决：'+r,'is-rej');
+        for(const k of (rg.constraints||[]))addItem('! '+k,'');
+        for(const l of (rg.lessons||[]))addItem('★ RSI：'+l,'is-rsi');
+        graphBox.hidden=false;
+      }else{
+        graphBox.hidden=true;
+      }
+    }
     const researchBox=$('advice-research-box'),ideasList=$('advice-ideas-list'),papersList=$('advice-papers-list');
     if(researchBox&&ideasList&&papersList){
       const ideas=Array.isArray(data.ideas)?data.ideas:[];
@@ -3088,6 +3114,27 @@
       }
     }
   }
+  function reportMobileAdviceFeedback(c,s,action,finalPrompt=''){
+    const base=adviceApiBase(c),token=hostTokens.get(c.host.id),room=c.host.code||'';
+    if(!base||!token||!room)return;
+    const cached=adviceCache.get(adviceWindowKey(c,s))||{};
+    void fetch(base+'/api/v1/feedback',{
+      method:'POST',
+      headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json'},
+      body:JSON.stringify({
+        room,
+        window_id:s.window||s.id,
+        advice_id:cached.advice_id||'',
+        task_type:cached.rsi_meta?.task_type||cached.reasoning_graph?.task_type||'general',
+        provider:cached.provider||'',
+        model:cached.model||'',
+        action,
+        suggested_prompt:cached.next_prompt||'',
+        final_prompt:finalPrompt||'',
+        outcome_note:'android_mobile',
+      }),
+    }).catch(()=>{});
+  }
   function applyAdviceToTargetWindow(autoSend=false){
     const target=adviceModalTarget;
     if(!target)return;
@@ -3097,6 +3144,9 @@
     if(!connections.get(c.host.id)?.inventory.some(item=>item.id===s.id)){
       appendAdviceStatusLine('目标窗口已不存在或已断开连接。','is-err','err');return;
     }
+    const orig=sanitizeMobilePromptText(adviceCache.get(adviceWindowKey(c,s))?.next_prompt||'');
+    const edited=Boolean(orig&&clean!==orig);
+    reportMobileAdviceFeedback(c,s,autoSend?(edited?'edited_send':'accepted_send'):(edited?'edited_send':'filled'),clean);
     $('advice-dialog').close();
     if($('session-dialog').open)$('session-dialog').close();
     if($('debug-dialog').open)$('debug-dialog').close();
@@ -3131,7 +3181,36 @@
     if(adviceModalTarget)void openAdviceDialog(adviceModalTarget.c,adviceModalTarget.s,{force:true});
   };
   if($('advice-refresh'))$('advice-refresh').onclick=()=>{
-    if(adviceModalTarget)void openAdviceDialog(adviceModalTarget.c,adviceModalTarget.s,{force:true});
+    if(adviceModalTarget){
+      const {c,s}=adviceModalTarget;
+      if(adviceCache.get(adviceWindowKey(c,s))?.next_prompt)reportMobileAdviceFeedback(c,s,'regenerated');
+      void openAdviceDialog(c,s,{force:true});
+    }
+  };
+  if($('advice-save-anchor'))$('advice-save-anchor').onclick=async()=>{
+    const target=adviceModalTarget;if(!target)return;
+    const val=($('advice-anchor-input')?.value||'').trim();
+    if(!val){appendAdviceStatusLine('主目标锚点不能为空。','is-err','err');return;}
+    const {c,s}=target;
+    const base=adviceApiBase(c),token=hostTokens.get(c.host.id),room=c.host.code||'';
+    if(!base||!token||!room){appendAdviceStatusLine('未检测到中继凭据，无法锁定主目标。','is-err','err');return;}
+    $('advice-save-anchor').disabled=true;
+    try{
+      const resp=await fetch(base+'/api/v1/anchor',{
+        method:'POST',
+        headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json'},
+        body:JSON.stringify({room,window_id:s.window||s.id,north_star:val,locked:true}),
+      });
+      const data=await resp.json().catch(()=>({}));
+      if(!resp.ok||!data?.ok)throw Error(data?.error||('HTTP '+resp.status));
+      const key=adviceWindowKey(c,s),cached=adviceCache.get(key);
+      if(cached&&data.graph){cached.reasoning_graph=data.graph;renderAdviceModal(cached,false,'');}
+      appendAdviceStatusLine('✓ 已锁定本窗口主目标锚点：'+val,'is-ok','ok');
+    }catch(err){
+      appendAdviceStatusLine('锁定主目标失败：'+(err?.message||err),'is-err','err');
+    }finally{
+      $('advice-save-anchor').disabled=false;
+    }
   };
   if($('advice-apply-title'))$('advice-apply-title').onclick=()=>{
     const target=adviceModalTarget;if(!target)return;

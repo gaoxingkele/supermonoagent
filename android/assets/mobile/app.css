@@ -227,3 +227,8 @@ dialog input,dialog select{min-width:0;max-width:100%}
 .mobile-auto-advice-bar button{flex:none;min-height:24px;padding:1px 8px;border-radius:6px;border:1px solid #3f587c;background:#22324a;color:#e7f0ff;font-size:11px;white-space:nowrap}
 .mobile-auto-advice-bar button.is-primary{background:#d8eadf;color:#11261a;border-color:#b5d6c1;font-weight:600}
 .mobile-auto-advice-bar button.is-close{min-width:24px;padding:0 5px;border-color:transparent;background:transparent;color:#94a7c2}
+.advice-graph summary{cursor:pointer;font-size:12px;font-weight:600;color:#9be7b9}
+#advice-graph-list li.is-ok{color:#a8ecc2}
+#advice-graph-list li.is-rej{color:#fca5a5}
+#advice-graph-list li.is-blk{color:#fcd34d}
+#advice-graph-list li.is-rsi{color:#c4b5fd}

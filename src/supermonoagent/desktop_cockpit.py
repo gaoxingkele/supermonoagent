@@ -25,7 +25,7 @@ from .token_config import read_default_token
 
 _HOST = '127.0.0.1'
 _PORT_RANGE = range(1024, 65536)
-_PROVIDERS = frozenset({'codex', 'agy', 'deepseek', 'kimi', 'doubao', 'glm', 'qwen', 'minimax', 'gemini'})
+_PROVIDERS = frozenset({'codex', 'agy', 'deepseek', 'kimi', 'kimi_coding', 'doubao', 'glm', 'qwen', 'minimax', 'gemini'})
 _CLI_PROVIDER_IDS = {'codex': 'codex_cli', 'agy': 'agy_cli'}
 _PROFILE_FIELDS = {'version', 'workspace_routes_file', 'ui_update_dir', 'collector', 'targets'}
 _COLLECTOR_FIELDS = {'port', 'state_dir', 'sources_file', 'provider_file', 'project_dir', 'providers'}

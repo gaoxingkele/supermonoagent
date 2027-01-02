@@ -402,3 +402,225 @@ def test_auto_trigger_background_and_single_window_latest(tmp_path: Path):
         server.shutdown()
         server.server_close()
 
+
+def test_kimi_coding_and_moonshot_provider_config_and_request(monkeypatch):
+    providers, order = svc.build_providers({
+        'DEEPSEEK_API_KEY': 'sk-ds-test',
+        'KIMI_CODING_API_KEY': 'sk-kimi-coding-fixture',
+    })
+    assert order == ['kimi', 'deepseek']
+    kimi = providers['kimi']
+    assert kimi['label'] == 'Kimi 编程模型'
+    assert kimi['model'] == 'k3.1-pro'
+    assert kimi['base_url'] == 'https://api.kimi.com/coding/v1'
+    assert kimi['user_agent'] == 'KimiCLI/1.0'
+    assert kimi['is_coding'] is True
+
+    # Also auto-detects sk-kimi- prefix via KIMI_API_KEY
+    providers2, _ = svc.build_providers({'KIMI_API_KEY': 'sk-kimi-auto-detect'})
+    assert providers2['kimi']['is_coding'] is True
+    assert providers2['kimi']['base_url'] == 'https://api.kimi.com/coding/v1'
+    assert providers2['kimi']['model'] == 'k3.1-pro'
+
+    # Standard Moonshot key uses api.moonshot.cn and kimi-k2.6
+    providers3, _ = svc.build_providers({'KIMI_API_KEY': 'sk-moonshot-standard'})
+    assert providers3['kimi']['is_coding'] is False
+    assert providers3['kimi']['base_url'] == 'https://api.moonshot.cn/v1'
+    assert providers3['kimi']['model'] == 'kimi-k2.6'
+
+    captured: list[tuple[str, dict, str | None]] = []
+
+    def fake_post(url, payload, api_key, timeout=45.0, *, user_agent=None):
+        captured.append((url, payload, user_agent))
+        return {
+            'choices': [{'message': {'content': json.dumps({
+                'suggested_title': 'Kimi 编程模型接入',
+                'goal': '接入 Kimi 编程模型',
+                'progress': '完成配置',
+                'direction': '执行验证',
+                'next_prompt': '验证 Kimi 编程模型返回结果。',
+            })}}],
+        }
+
+    monkeypatch.setattr(svc, '_http_post_json', fake_post)
+    out = svc.invoke_provider(kimi, '对话内容', '窗口 1')
+    assert out['suggested_title'] == 'Kimi 编程模型接入'
+    assert len(captured) == 1
+    url, payload, ua = captured[0]
+    assert url == 'https://api.kimi.com/coding/v1/chat/completions'
+    assert payload['model'] == 'k3.1-pro'
+    assert payload['max_tokens'] >= 2048
+    assert payload['reasoning_effort'] == 'low'
+    assert ua == 'KimiCLI/1.0'
+
+
+def test_reasoning_graph_anti_drift_lock_tiered_models_and_guarded_scout(tmp_path: Path):
+    store = svc.AdviceStore(tmp_path / 'graph.sqlite3')
+    providers, order = svc.build_providers({'KIMI_CODING_API_KEY': 'sk-kimi-tiered'})
+    models_by_schema: list[tuple[str, str]] = []
+    search_calls: list[list[str]] = []
+    turn_round = {'n': 0}
+
+    def fake_json_invoker(spec, *, system_prompt, user_content, schema_name, json_schema, max_tokens, timeout):
+        models_by_schema.append((schema_name, spec['model']))
+        if schema_name == 'dialogue_analyst_output':
+            turn_round['n'] += 1
+            if turn_round['n'] == 1:
+                return {
+                    'candidate_title': '支付回调幂等修复',
+                    'goal': '修复支付回调重复入账问题并补充幂等测试',
+                    'progress': '定位到缺少唯一约束',
+                    'gaps': ['需要数据库唯一键和重试测试'],
+                    'constraints': ['不得修改历史账单表结构'],
+                    'task_type': 'debugging',
+                    'needs_research': False,
+                    'research_focus': '',
+                    'user_explicit_pivot': False,
+                    'graph_delta': {
+                        'add_nodes': [
+                            {'id': 'h1', 'type': 'hypothesis', 'label': '纯内存锁去重方案', 'status': 'rejected', 'evidence': '多实例部署无效'},
+                            {'id': 'b1', 'type': 'blocker', 'label': '补充回调幂等唯一键与回归测试', 'status': 'active', 'evidence': '待实施'},
+                        ],
+                        'update_nodes': [],
+                        'add_edges': [],
+                    },
+                }
+            # Round 2: simulate Agent 1 attempting to drift the goal without user_explicit_pivot
+            assert '修复支付回调重复入账问题并补充幂等测试' in user_content
+            assert '纯内存锁去重方案' in user_content
+            return {
+                'candidate_title': '重构整个前端框架',
+                'goal': '彻底重写整个前端为 Rust WASM',
+                'progress': '唯一键已加完',
+                'gaps': ['还需要跑回归测试'],
+                'constraints': [],
+                'task_type': 'debugging',
+                'needs_research': False,
+                'research_focus': '',
+                'user_explicit_pivot': False,
+                'graph_delta': {'add_nodes': [], 'update_nodes': [], 'add_edges': []},
+            }
+        if schema_name == 'discussion_moderator_output':
+            assert '纯内存锁去重方案' in user_content
+            assert '修复支付回调重复入账问题并补充幂等测试' in user_content
+            return {
+                'suggested_title': '支付回调幂等修复',
+                'goal': '修复支付回调重复入账问题并补充幂等测试',
+                'progress': '已完成定位',
+                'direction': '补充数据库唯一键并执行并发回归测试',
+                'alignment_check': '推进卡点「补充回调幂等唯一键与回归测试」，严格对齐锁定主目标',
+                'drift_risk': 'low',
+                'agent_suggestion_review': '当前窗口原智能体未给出显式后续建议',
+                'ideas': [],
+                'papers': [],
+                'discussion': '1号已排除多实例无效的内存锁路线；2号按需跳过无关论文检索；3号收敛到唯一键+并发单测。',
+                'next_prompt': '请为回调流水号增加唯一索引，并补充 10 并发重复回调测试验证不重复入账。',
+            }
+        raise AssertionError(f'Unexpected schema: {schema_name}')
+
+    coord = svc.AdviceCoordinator(
+        store,
+        providers,
+        order,
+        json_invoker=fake_json_invoker,
+        paper_searcher=lambda q, **k: search_calls.append(q) or [],
+    )
+    res1 = coord.suggest({
+        'room': '61914c',
+        'window_id': 'pay-1',
+        'turns': [
+            {'role': 'user', 'content': '修复支付回调重复入账问题，不能改历史账单表'},
+            {'role': 'assistant', 'content': '内存锁在多实例下无效，建议用数据库唯一键。'},
+        ],
+    })
+    assert res1['ok'] is True
+    assert res1['rsi_meta']['research_skipped'] is True
+    assert search_calls == []
+    # Tiered routing: Analyst on k3.2-flash, Moderator Decision on flagship k3.1-pro!
+    assert ('dialogue_analyst_output', 'k3.2-flash') in models_by_schema
+    assert ('discussion_moderator_output', 'k3.1-pro') in models_by_schema
+    assert res1['reasoning_graph']['north_star'] == '修复支付回调重复入账问题并补充幂等测试'
+    assert res1['reasoning_graph']['north_star_locked'] is True
+    assert any('纯内存锁去重方案' in r for r in res1['reasoning_graph']['rejected_paths'])
+
+    # Round 2: AI drift attempt MUST be blocked by locked North Star Anchor!
+    res2 = coord.suggest({
+        'room': '61914c',
+        'window_id': 'pay-1',
+        'turns': [
+            {'role': 'user', 'content': '唯一键加上了，下一步怎么验？'},
+        ],
+        'force': True,
+    })
+    assert res2['reasoning_graph']['north_star'] == '修复支付回调重复入账问题并补充幂等测试'
+    assert res2['reasoning_graph']['version'] >= 2
+
+
+def test_grounded_rsi_feedback_critic_playbook_evolution_and_rollback(tmp_path: Path):
+    store = svc.AdviceStore(tmp_path / 'rsi.sqlite3')
+    providers, order = svc.build_providers({'KIMI_CODING_API_KEY': 'sk-kimi-rsi'})
+    evo_calls = {'count': 0}
+
+    def fake_json_invoker(spec, *, system_prompt, user_content, schema_name, json_schema, max_tokens, timeout):
+        if schema_name == 'rsi_outcome_critic':
+            return {
+                'lesson': '优先给出最小可验证步骤，不要一次要求大改多模块',
+                'rejected_hint': '全量重构支付网关',
+                'drift_observed': True,
+            }
+        if schema_name == 'rsi_playbook_evolution':
+            evo_calls['count'] += 1
+            return {
+                'rules': [f'规则v{evo_calls["count"]}：先跑最小复现单测再改代码', '严禁破坏既有入口与运行状态'],
+                'summary': f'第 {evo_calls["count"]} 次策略进化',
+            }
+        raise AssertionError(schema_name)
+
+    coord = svc.AdviceCoordinator(store, providers, order, json_invoker=fake_json_invoker)
+    coord.update_anchor({'room': 'r1', 'window_id': 'w1', 'north_star': '修复登录超时', 'locked': True})
+
+    # 1. Edited feedback triggers Critic -> appends window lesson & rejected path to graph
+    fb = coord.submit_feedback({
+        'room': 'r1',
+        'window_id': 'w1',
+        'action': 'edited_send',
+        'task_type': 'debugging',
+        'suggested_prompt': '请全量重构支付网关并升级全部依赖',
+        'final_prompt': '先只加登录超时日志和单测，不要动其他模块',
+    }, sync=True)
+    assert fb['ok'] is True
+    g = store.get_reasoning_graph('r1', 'w1')
+    assert any('最小可验证步骤' in x for x in g['lessons'])
+    assert any(n.get('status') == 'rejected' and '全量重构支付网关' in n.get('label', '') for n in g['nodes'])
+
+    # 2. Accumulate RSI_EVOLVE_MIN_SAMPLES (6) feedbacks -> evolves Playbook v1
+    for i in range(5):
+        coord.submit_feedback({
+            'room': 'r1',
+            'window_id': 'w1',
+            'action': 'accepted_send',
+            'task_type': 'debugging',
+            'suggested_prompt': f'step {i}',
+            'final_prompt': f'step {i}',
+        }, sync=True)
+    pb1 = store.get_active_playbook('debugging')
+    assert pb1 is not None and pb1['version'] == 1
+    assert pb1['baseline_accept_rate'] >= 0.9
+
+    # 3. Create Playbook v2 with high baseline, then feed 6 negative feedbacks -> auto-rollback to v1!
+    store.save_playbook_version('debugging', ['激进实验规则'], baseline_accept_rate=0.9, sample_count=6, notes='v2')
+    assert store.get_active_playbook('debugging')['version'] == 2
+    for i in range(6):
+        coord.submit_feedback({
+            'room': 'r1',
+            'window_id': 'w1',
+            'action': 'ignored_override',
+            'task_type': 'debugging',
+            'suggested_prompt': f'bad {i}',
+            'final_prompt': f'manual {i}',
+        }, sync=True)
+    rolled = store.get_active_playbook('debugging')
+    assert rolled is not None and rolled['version'] == 1
+
+
+

@@ -105,6 +105,15 @@ class PtyTest(unittest.TestCase):
             finally:
                 pty.close()
 
+    def test_kimi_shell_command_resolves_path_and_home_fallback(self):
+        with patch("supermonoagent.pty.shutil.which", return_value=r"C:\Users\demo\.kimi-code\bin\kimi.exe"):
+            self.assertEqual(shell_command("kimi"), [r"C:\Users\demo\.kimi-code\bin\kimi.exe"])
+            self.assertEqual(shell_command("kimi-code"), [r"C:\Users\demo\.kimi-code\bin\kimi.exe"])
+        with patch("supermonoagent.pty.shutil.which", return_value=None), patch("pathlib.Path.is_file", return_value=True):
+            resolved = shell_command("kimi")
+            self.assertEqual(len(resolved), 1)
+            self.assertTrue(resolved[0].endswith("kimi.exe"))
+
 
 if __name__ == "__main__":
     unittest.main()

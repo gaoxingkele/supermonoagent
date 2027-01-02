@@ -13,6 +13,7 @@ from test_gemini_api import REQUEST, RESULT, _https_server
 KEY = 'synthetic-id.secret'
 ROUTES = [
     ('kimi_api', 'kimi-k2.6', 'api.moonshot.cn', '/v1/chat/completions'),
+    ('kimi_coding_api', 'k3.1-pro', 'api.kimi.com', '/coding/v1/chat/completions'),
     ('glm_api', 'glm-5.3', 'open.bigmodel.cn', '/api/paas/v4/chat/completions'),
     ('doubao_api', 'doubao-seed-2-1-pro-260915', 'ark.cn-beijing.volces.com', '/api/v3/chat/completions'),
 ]
@@ -63,12 +64,14 @@ def test_fixed_vendor_routing_ignores_untrusted_overrides(monkeypatch, provider,
     sent = json.loads(payload['messages'][1]['content'])
     assert set(sent) == {'scope_revision', 'evidence', 'question', 'kind'}
     assert not {'output_reference', 'contents'} & sent['evidence'][0].keys()
-    if provider == 'glm_api':
+    if provider in ('glm_api', 'kimi_coding_api'):
         assert 0 < payload['max_tokens'] <= 2048 and payload['reasoning_effort'] == 'low'
         assert 'thinking' not in payload
     else:
         assert 0 < payload['max_completion_tokens'] <= 2048
         assert payload['thinking'] == {'type': 'disabled'}
+    if provider == 'kimi_coding_api':
+        assert outbound.get_header('User-agent') == 'KimiCLI/1.0'
 
 
 @pytest.mark.parametrize('provider,key,model', [

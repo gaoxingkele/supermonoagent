@@ -461,6 +461,9 @@ def build_advice_card(record: dict) -> dict:
     goal = str(record.get('goal') or '')
     progress = str(record.get('progress') or '')
     direction = str(record.get('direction') or '')
+    alignment_check = str(record.get('alignment_check') or '')
+    rgraph = record.get('reasoning_graph') if isinstance(record.get('reasoning_graph'), dict) else {}
+    rsi_meta = record.get('rsi_meta') if isinstance(record.get('rsi_meta'), dict) else {}
     native_sugs = record.get('native_agent_suggestions') or []
     native_review = str(record.get('agent_suggestion_review') or '')
     discussion = str(record.get('discussion') or '')
@@ -471,12 +474,31 @@ def build_advice_card(record: dict) -> dict:
     model = str(record.get('model') or '')
 
     md_parts: list[str] = []
-    if goal:
+    north_star = str(rgraph.get('north_star') or '').strip()
+    if north_star:
+        lock_icon = '🔒 ' if rgraph.get('north_star_locked') else ''
+        ver = f" (图谱 v{rgraph['version']})" if rgraph.get('version') else ''
+        md_parts.append(f'**主目标锚点{ver}**：{lock_icon}{north_star}')
+    elif goal:
         md_parts.append(f'**当前目标**：{goal}')
     if progress:
         md_parts.append(f'**当前进展**：{progress}')
     if direction:
         md_parts.append(f'**优化方向**：{direction}')
+    if alignment_check:
+        md_parts.append(f'**防漂移校验**：{alignment_check}')
+    graph_lines: list[str] = []
+    for item in (rgraph.get('conclusions') or [])[-3:]:
+        graph_lines.append(f'- ✓ {item}')
+    for item in (rgraph.get('rejected_paths') or [])[-2:]:
+        graph_lines.append(f'- ✗ 已否决：{item}')
+    for item in (rgraph.get('active_blockers') or [])[-2:]:
+        graph_lines.append(f'- ▶ 当前卡点：{item}')
+    if graph_lines:
+        rsi_tag = ''
+        if rsi_meta.get('lessons_count') or rsi_meta.get('playbook_version'):
+            rsi_tag = f"（RSI 经验 {int(rsi_meta.get('lessons_count') or 0)} 条 · 策略 v{int(rsi_meta.get('playbook_version') or 0)}）"
+        md_parts.append(f'**逻辑推理路径思维图{rsi_tag}**：\n' + '\n'.join(graph_lines))
     if native_sugs or native_review:
         block = []
         if native_sugs:
@@ -939,6 +961,26 @@ class FeishuGateway:
 
         return {'code': 200}
 
+    def _report_rsi_feedback(self, mapping: dict, action: str, *, final_prompt: str = '') -> None:
+        if not self.advice_token or not self.advice_api_base:
+            return
+        try:
+            _json_request(
+                f'{self.advice_api_base}/api/v1/feedback',
+                {
+                    'room': mapping['room'],
+                    'window_id': mapping['window_id'],
+                    'action': action,
+                    'suggested_prompt': str(mapping.get('last_prompt') or ''),
+                    'final_prompt': final_prompt,
+                    'outcome_note': 'feishu_gateway',
+                },
+                headers={'Authorization': f'Bearer {self.advice_token}'},
+                timeout=5.0,
+            )
+        except Exception:
+            pass
+
     def _dispatch_user_reply(self, mapping: dict, text: str) -> None:
         chat_id = mapping['chat_id']
         if not self.dispatcher:
@@ -949,6 +991,8 @@ class FeishuGateway:
             return
         try:
             ok, info = self.dispatcher.send_input(mapping['room'], mapping['window_id'], mapping.get('session_id', ''), text)
+            if ok and mapping.get('last_prompt'):
+                self._report_rsi_feedback(mapping, 'ignored_override', final_prompt=text)
             reply = f"✓ 已发送到 [{mapping['room']}] {mapping.get('window_title') or mapping['window_id']}：\n{text[:180]}" if ok else f'发送失败：{info}'
             self.feishu.send_text(chat_id, reply)
         except Exception as exc:
@@ -969,11 +1013,14 @@ class FeishuGateway:
                     self.feishu.send_text(chat_id, '中继终端转发器未配置。')
                     return
                 ok, info = self.dispatcher.send_input(mapping['room'], mapping['window_id'], mapping.get('session_id', ''), prompt)
+                if ok:
+                    self._report_rsi_feedback(mapping, 'accepted_send', final_prompt=prompt)
                 self.feishu.send_text(chat_id, f'✓ 已将建议指令发送到终端窗口执行。' if ok else f'发送失败：{info}')
             elif action == 'regenerate':
                 if not self.advice_token:
                     self.feishu.send_text(chat_id, '未配置本地建议服务 Token。')
                     return
+                self._report_rsi_feedback(mapping, 'regenerated')
                 _json_request(
                     f'{self.advice_api_base}/api/v1/auto-trigger',
                     {

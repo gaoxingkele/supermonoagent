@@ -67,6 +67,17 @@
 .cockpit-advice-list li{overflow-wrap:anywhere;user-select:text}
 .cockpit-advice-list strong{color:#f3f7ff}
 .cockpit-advice-list a{color:#8cc2ff;text-decoration:underline}
+.cockpit-advice-graph summary{cursor:pointer;font-size:12px;font-weight:600;color:#9be7b9}
+.cockpit-advice-anchor-row{display:flex;align-items:center;gap:6px;margin-top:6px}
+.cockpit-advice-anchor-row input{flex:1;min-width:0;padding:5px 8px;border:1px solid #35584a;border-radius:6px;background:#101820;color:#eef8f2;font-size:12px}
+.cockpit-advice-anchor-row button{flex:none;min-height:28px;padding:3px 10px;border:1px solid #3e755c;border-radius:6px;background:#1d3b2e;color:#d8f5e5;font-size:11px;font-weight:600}
+.cockpit-advice-anchor-row button:hover:enabled{background:#254c3b}
+.cockpit-advice-graph-meta{margin:4px 0 0;font-size:11px;color:#9eb8d6}
+.cockpit-advice-graph-list{margin:6px 0 0;padding-left:16px;display:grid;gap:4px;font-size:11.5px;line-height:1.45;color:#d8e6f7}
+.cockpit-advice-graph-list li.is-ok{color:#a8ecc2}
+.cockpit-advice-graph-list li.is-rej{color:#fca5a5}
+.cockpit-advice-graph-list li.is-blk{color:#fcd34d}
+.cockpit-advice-graph-list li.is-rsi{color:#c4b5fd}
 .cockpit-advice-prompt-box{display:grid;gap:5px}
 .cockpit-advice-prompt-box label{font-size:12px;color:#b6c6dc;font-weight:600}
 .cockpit-advice-prompt-box textarea{width:100%;min-height:120px;max-height:30vh;resize:vertical;padding:8px 10px;border:1px solid #3d506b;border-radius:8px;background:#101620;color:#eef4ff;font:13px/1.55 inherit;box-sizing:border-box}
@@ -174,6 +185,8 @@
       url:relayOrigin+'/advice/api/v1/suggest',
       autoUrl:relayOrigin+'/advice/api/v1/auto-trigger',
       latestUrl:relayOrigin+'/advice/api/v1/latest',
+      feedbackUrl:relayOrigin+'/advice/api/v1/feedback',
+      anchorUrl:relayOrigin+'/advice/api/v1/anchor',
       token,
       room:room||'desktop-local',
     };
@@ -232,7 +245,7 @@
       const nextPrompt=data.next_prompt||data.recommended_prompt||'';
       if(!nextPrompt)return null;
       const suggestedTitle=data.suggested_title||(Array.isArray(data.title_suggestions)?data.title_suggestions[0]:'')||'';
-      const label='中继3智能体 · '+(data.provider_label||data.provider||data.provider_used||'DeepSeek')+(data.model||data.model_used?' / '+(data.model||data.model_used):'');
+      const label='中继3智能体 · '+(data.provider_label||data.provider||data.provider_used||'Kimi 编程模型')+(data.model||data.model_used?' / '+(data.model||data.model_used):'');
       return {cKey:cKey||String(data.updated_at||''),text:nextPrompt,suggestedTitle,provider:label,raw:data,updatedAt:Date.now()};
     }
 
@@ -534,11 +547,39 @@
       modalSid='';
     }
 
+    function reportFeedback(sid,action,finalPrompt=''){
+      const item=getTargetItem(sid);
+      const relayCfg=item?resolveRelayAdviceEndpoint(item):null;
+      if(!relayCfg||typeof root.fetch!=='function')return;
+      const cached=cache.get(sid);
+      const raw=cached?.raw||{};
+      void root.fetch(relayCfg.feedbackUrl,{
+        method:'POST',
+        headers:{'Authorization':'Bearer '+relayCfg.token,'Content-Type':'application/json','Accept':'application/json'},
+        body:JSON.stringify({
+          room:relayCfg.room,
+          window_id:item.windowId||item.sessionId||sid,
+          advice_id:raw.advice_id||'',
+          task_type:raw.rsi_meta?.task_type||raw.reasoning_graph?.task_type||'general',
+          provider:raw.provider||'',
+          model:raw.model||'',
+          action,
+          suggested_prompt:cached?.text||raw.next_prompt||'',
+          final_prompt:finalPrompt||'',
+          outcome_note:'desktop_modal',
+        }),
+      }).catch(()=>{});
+    }
+
     function applyAdvice(autoSend){
       if(!modal||!modalSid)return;
       const clean=sanitizeText(modal.promptArea.value,16000);
       if(!clean){appendLine('下一步指令为空，请先编辑或重新生成。','is-err','err');return;}
       const targetSid=modalSid;
+      const orig=sanitizeText(cache.get(targetSid)?.text||'',16000);
+      const edited=Boolean(orig&&clean!==orig);
+      const fbAction=autoSend?(edited?'edited_send':'accepted_send'):(edited?'edited_send':'filled');
+      reportFeedback(targetSid,fbAction,clean);
       closeModal();
       fillPromptIntoComposer(targetSid,clean,autoSend);
     }
@@ -563,7 +604,7 @@
       const headTools=node('div',undefined,'cockpit-advice-head-tools');
       const provSelect=doc.createElement('select');
       provSelect.setAttribute('aria-label','选择协调模型');
-      for(const [val,lbl] of [['auto','自动（DeepSeek 优先）'],['deepseek','DeepSeek'],['qwen','千问'],['gpt','GPT'],['glm','GLM']]){
+      for(const [val,lbl] of [['auto','自动（Kimi k3.1-pro 优先）'],['kimi','Kimi 编程模型（k3.1-pro 最强）'],['deepseek','DeepSeek'],['qwen','千问'],['gpt','GPT'],['glm','GLM']]){
         const opt=doc.createElement('option');opt.value=val;opt.textContent=lbl;provSelect.append(opt);
       }
       try{
@@ -571,7 +612,10 @@
         if(saved&&[...provSelect.options].some(o=>o.value===saved))provSelect.value=saved;
       }catch{}
       const refreshBtn=button('重新生成',()=>{
-        if(modalSid)void requestAdvice(modalSid,{provider:provSelect.value,force:true});
+        if(modalSid){
+          if(cache.get(modalSid)?.text)reportFeedback(modalSid,'regenerated');
+          void requestAdvice(modalSid,{provider:provSelect.value,force:true});
+        }
       });
       const closeBtn=button('×',()=>closeModal(),'cockpit-advice-close');
       closeBtn.setAttribute('aria-label','关闭弹窗');
@@ -623,9 +667,48 @@
       const kvGoal=mkKv('当前目标');
       const kvProgress=mkKv('当前进展');
       const kvDirection=mkKv('优化方向','is-wide');
+      const kvAlign=mkKv('防漂移对齐校验','is-wide is-native');
       const kvNative=mkKv('原编程智能体建议综合评估','is-wide is-native');
       const kvDiscussion=mkKv('三智能体讨论收敛','is-wide is-discussion');
-      grid.append(kvGoal.box,kvProgress.box,kvDirection.box,kvNative.box,kvDiscussion.box);
+      grid.append(kvGoal.box,kvProgress.box,kvDirection.box,kvAlign.box,kvNative.box,kvDiscussion.box);
+
+      const graphBox=doc.createElement('details');
+      graphBox.className='cockpit-advice-card cockpit-advice-graph';
+      graphBox.hidden=true;
+      const graphSummary=node('summary','逻辑推理路径思维图 & 主目标锚点');
+      const anchorRow=node('div',undefined,'cockpit-advice-anchor-row');
+      const anchorInput=doc.createElement('input');
+      anchorInput.type='text';anchorInput.maxLength=240;anchorInput.placeholder='锁定本窗口主目标锚点，防止多轮对话方向漂移…';
+      const anchorSaveBtn=button('锁定主目标',async()=>{
+        if(!modalSid)return;
+        const val=String(anchorInput.value||'').trim();
+        if(!val){appendLine('主目标锚点不能为空。','is-err','err');return;}
+        const item=getTargetItem(modalSid);
+        const relayCfg=item?resolveRelayAdviceEndpoint(item):null;
+        if(!relayCfg||typeof root.fetch!=='function'){appendLine('未检测到中继凭据，无法保存主目标锚点。','is-err','err');return;}
+        anchorSaveBtn.disabled=true;
+        try{
+          const resp=await root.fetch(relayCfg.anchorUrl,{
+            method:'POST',
+            headers:{'Authorization':'Bearer '+relayCfg.token,'Content-Type':'application/json','Accept':'application/json'},
+            body:JSON.stringify({room:relayCfg.room,window_id:item.windowId||item.sessionId||modalSid,north_star:val,locked:true}),
+          });
+          const data=await resp.json().catch(()=>({}));
+          if(!resp.ok||!data?.ok)throw Error(data?.error||('HTTP '+resp.status));
+          const cached=cache.get(modalSid);
+          if(cached?.raw&&data.graph)cached.raw.reasoning_graph=data.graph;
+          appendLine('✓ 已锁定本窗口主目标锚点：'+val,'is-ok','ok');
+          renderModal(modalSid);
+        }catch(err){
+          appendLine('锁定主目标失败：'+String(err?.message||err),'is-err','err');
+        }finally{
+          anchorSaveBtn.disabled=false;
+        }
+      });
+      anchorRow.append(anchorInput,anchorSaveBtn);
+      const graphMeta=node('p','','cockpit-advice-graph-meta');
+      const graphList=doc.createElement('ul');graphList.className='cockpit-advice-graph-list';
+      graphBox.append(graphSummary,anchorRow,graphMeta,graphList);
 
       const researchBox=doc.createElement('details');
       researchBox.className='cockpit-advice-card cockpit-advice-research';
@@ -641,7 +724,7 @@
       promptArea.rows=6;promptArea.placeholder='三智能体协作完成后将在此填入最优可执行指令…';
       promptBox.append(promptLbl,promptArea);
 
-      body.append(titleCard,grid,researchBox,promptBox);
+      body.append(titleCard,grid,graphBox,researchBox,promptBox);
 
       const foot=node('div',undefined,'cockpit-advice-foot');
       const copyBtn=button('复制指令',async()=>{
@@ -670,7 +753,8 @@
       });
 
       modal={backdrop,dialog,targetSub,provSelect,refreshBtn,closeBtn,statusBox,statusLog,
-        titleInput,applyTitleBtn,grid,kvGoal,kvProgress,kvDirection,kvNative,kvDiscussion,
+        titleInput,applyTitleBtn,grid,kvGoal,kvProgress,kvDirection,kvAlign,kvNative,kvDiscussion,
+        graphBox,graphSummary,anchorInput,anchorSaveBtn,graphMeta,graphList,
         researchBox,researchSummary,ideasList,papersList,promptArea,copyBtn,fillBtn,sendBtn};
       return modal;
     }
@@ -725,6 +809,10 @@
       m.kvProgress.p.textContent=raw.progress||'';m.kvProgress.box.hidden=!raw.progress;
       m.kvDirection.p.textContent=raw.direction||'';m.kvDirection.box.hidden=!raw.direction;
 
+      const alignText=raw.alignment_check||'';
+      m.kvAlign.p.textContent=alignText?(alignText+(raw.drift_risk?'（漂移风险：'+raw.drift_risk+'）':'')):'';
+      m.kvAlign.box.hidden=!alignText;
+
       const nativeSugs=Array.isArray(raw.native_agent_suggestions)?raw.native_agent_suggestions:[];
       const reviewText=raw.agent_suggestion_review||'';
       const nativeParts=[];
@@ -734,7 +822,27 @@
       m.kvNative.box.hidden=!nativeParts.length;
 
       m.kvDiscussion.p.textContent=raw.discussion||'';m.kvDiscussion.box.hidden=!raw.discussion;
-      m.grid.hidden=!(raw.goal||raw.progress||raw.direction||nativeParts.length||raw.discussion);
+      m.grid.hidden=!(raw.goal||raw.progress||raw.direction||alignText||nativeParts.length||raw.discussion);
+
+      const rg=raw.reasoning_graph&&typeof raw.reasoning_graph==='object'?raw.reasoning_graph:null;
+      const rsiMeta=raw.rsi_meta&&typeof raw.rsi_meta==='object'?raw.rsi_meta:null;
+      m.graphList.replaceChildren();
+      if(rg&&(rg.north_star||(rg.nodes_count||0)>0)){
+        m.anchorInput.value=rg.north_star||'';
+        const lockLabel=rg.north_star_locked?'🔒 已锁定主目标':'未锁定';
+        const rsiDesc=`图谱 v${Number(rg.version||0)} · 节点 ${Number(rg.nodes_count||0)} · RSI 经验 ${Number(rsiMeta?.lessons_count??rg.lessons?.length??0)} 条 · 策略 v${Number(rsiMeta?.playbook_version||0)}`;
+        m.graphSummary.textContent=`逻辑推理路径思维图（${lockLabel} · ${rsiDesc}）`;
+        m.graphMeta.textContent=`任务类型：${rg.task_type||'general'}${rsiMeta?.research_skipped?' · 已智能跳过无关论文检索':''}`;
+        const pushRow=(text,cls)=>{const li=node('li',text,cls);m.graphList.append(li);};
+        for(const c of (rg.conclusions||[]))pushRow('✓ 已验证结论：'+c,'is-ok');
+        for(const b of (rg.active_blockers||[]))pushRow('▶ 当前卡点：'+b,'is-blk');
+        for(const r of (rg.rejected_paths||[]))pushRow('✗ 已否决路径（防重复）：'+r,'is-rej');
+        for(const k of (rg.constraints||[]))pushRow('! 硬约束：'+k,'');
+        for(const l of (rg.lessons||[]))pushRow('★ RSI 经验：'+l,'is-rsi');
+        m.graphBox.hidden=false;
+      }else{
+        m.graphBox.hidden=true;
+      }
 
       const ideas=Array.isArray(raw.ideas)?raw.ideas:[];
       const papers=Array.isArray(raw.papers)?raw.papers:[];

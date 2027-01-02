@@ -238,3 +238,30 @@ def test_realtime_catalog_title_sync_renames_feishu_chat(tmp_path: Path):
     ]
     assert store.get_by_chat('oc_1')['window_title'] == '新项目A'
     assert store.get_by_chat('oc_2')['window_title'] == '新项目B'
+
+
+def test_feishu_card_renders_reasoning_graph_and_rsi_meta():
+    card = fg.build_advice_card({
+        'room': '61914c',
+        'window_id': 'w1',
+        'window_title': '测试窗口',
+        'suggested_title': '优化测试',
+        'goal': '推进测试',
+        'alignment_check': '严格对齐主目标',
+        'reasoning_graph': {
+            'north_star': '完成端到端闭环测试',
+            'north_star_locked': True,
+            'version': 2,
+            'conclusions': ['接口连通已验证'],
+            'rejected_paths': ['轮询方案已弃用'],
+            'active_blockers': ['补充边界压测'],
+        },
+        'rsi_meta': {'lessons_count': 2, 'playbook_version': 1},
+        'next_prompt': '请执行压测验证。',
+    })
+    md_text = card['elements'][0]['content']
+    assert '主目标锚点' in md_text and '完成端到端闭环测试' in md_text
+    assert '防漂移校验' in md_text
+    assert '逻辑推理路径思维图' in md_text and '轮询方案已弃用' in md_text
+    assert 'RSI 经验 2 条' in md_text
+

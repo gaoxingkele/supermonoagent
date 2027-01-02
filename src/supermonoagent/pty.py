@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import codecs
 import os
+from pathlib import Path
 import shlex
 import shutil
 import subprocess
@@ -292,6 +293,22 @@ def shell_command(shell: str) -> list[str]:
         exe = shutil.which(key)
         if not exe:
             raise FileNotFoundError(key)
+        return [exe]
+    if key in {"kimi", "kimi-code"}:
+        exe = shutil.which("kimi")
+        if not exe:
+            home = Path.home()
+            for candidate in (
+                home / ".kimi-code" / "bin" / "kimi.exe",
+                home / ".kimi" / "bin" / "kimi.exe",
+                home / ".kimi-code" / "bin" / "kimi",
+                home / ".kimi" / "bin" / "kimi",
+            ):
+                if candidate.is_file():
+                    exe = str(candidate)
+                    break
+        if not exe:
+            raise FileNotFoundError("kimi")
         return [exe]
     return _command_line(name)
 

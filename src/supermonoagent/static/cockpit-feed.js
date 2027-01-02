@@ -25,7 +25,7 @@
     timeout:'检查超时',timed_out:'检查超时',unavailable:'记录源不可用'};
   const recordingStates={unbound:'尚未绑定记录',bound:'已核实绑定',managed:'已核实托管',
     unverified:'记录待核实',unavailable:'记录不可用',capture_gap:'记录有缺口'};
-  const providerNames={codex_cli:'Codex CLI',agy_cli:'Antigravity',deepseek_api:'DeepSeek',kimi_api:'Kimi',doubao_api:'豆包',glm_api:'智谱 GLM',
+  const providerNames={codex_cli:'Codex CLI',agy_cli:'Antigravity',deepseek_api:'DeepSeek',kimi_api:'Kimi',kimi_coding_api:'Kimi 编程模型',doubao_api:'豆包',glm_api:'智谱 GLM',
     qwen_api:'千问 Qwen',minimax_api:'MiniMax',gemini_api:'Gemini'};
   const messageLimit=512;
   const pendingQuestionKey='sma.workspace.cockpit.pending-question';
