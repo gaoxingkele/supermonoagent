@@ -552,16 +552,67 @@ class RelayTerminalDispatcher:
         self.relay_ws_url = relay_ws_url.strip()
         self.relay_token = relay_token.strip()
 
-    async def _send_command(self, room: str, window_id: str, session_id: str, *, text: str | None = None, rename_to: str | None = None) -> tuple[bool, str]:
-        if not self.relay_ws_url or not self.relay_token:
-            return False, '中继连接凭据未配置'
+    async def _list_online_rooms(self) -> list[dict]:
+        import websockets
+        try:
+            async with websockets.connect(self.relay_ws_url, open_timeout=6) as ws:
+                await ws.send(json.dumps({'op': 'watch', 'rooms': [], 'tokens': [self.relay_token]}))
+                raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                data = json.loads(raw)
+                return [h for h in (data.get('hosts') or []) if h.get('online') and h.get('code')]
+        except Exception:
+            return []
+
+    async def _find_window_room(self, window_id: str, session_id: str, skip_room: str = '') -> str | None:
+        hosts = await self._list_online_rooms()
+        import websockets
+
+        async def _probe(code: str) -> str | None:
+            if code == skip_room:
+                return None
+            try:
+                async with websockets.connect(self.relay_ws_url, max_size=None, open_timeout=5) as ws:
+                    await ws.send(json.dumps({'op': 'phone', 'code': code, 'token': self.relay_token, 'reliable': True}))
+                    ready = await asyncio.wait_for(ws.recv(), timeout=5)
+                    if isinstance(ready, str) and 'error' in ready and 'ready' not in ready:
+                        return None
+                    await ws.send(pack_json(OP_HELLO, {'token': self.relay_token, 'multiplex': True, 'reliable': True}))
+                    for _ in range(10):
+                        raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                        if isinstance(raw, str):
+                            continue
+                        op, payload = unpack(raw)
+                        if op in (OP_HELLO_OK, OP_SESSIONS):
+                            catalog = unpack_json(payload)
+                            for win in catalog.get('windows') or []:
+                                wid = str(win.get('id') or '')
+                                slist = win.get('sessions') or []
+                                if wid == window_id and slist:
+                                    return code
+                                for s in slist:
+                                    if str(s.get('id') or '') in (session_id, window_id):
+                                        return code
+                            if op == OP_HELLO_OK or catalog.get('windows'):
+                                return None
+            except Exception:
+                return None
+            return None
+
+        results = await asyncio.gather(*(_probe(str(h['code'])) for h in hosts), return_exceptions=True)
+        for r in results:
+            if isinstance(r, str) and r:
+                return r
+        return None
+
+    async def _send_to_room(self, room: str, window_id: str, session_id: str, *, text: str | None = None, rename_to: str | None = None) -> tuple[bool, str, bool]:
+        """Returns (ok, message, window_not_found)."""
         import websockets
 
         async with websockets.connect(self.relay_ws_url, max_size=None, open_timeout=8) as ws:
             await ws.send(json.dumps({'op': 'phone', 'code': room, 'token': self.relay_token, 'reliable': True}))
             ready = await asyncio.wait_for(ws.recv(), timeout=8)
             if isinstance(ready, str) and 'error' in ready and 'ready' not in ready:
-                return False, f'中继拒绝连接：{ready[:120]}'
+                return False, f'中继拒绝连接：{ready[:120]}', True
             await ws.send(pack_json(OP_HELLO, {'token': self.relay_token, 'multiplex': True, 'reliable': True}))
             resolved_sid = ''
             resolved_wid = ''
@@ -614,29 +665,45 @@ class RelayTerminalDispatcher:
 
             if rename_to is not None:
                 if not resolved_wid:
-                    return False, f'房间 {room} 中未找到窗口 {window_id}'
+                    return False, f'房间 {room} 中未找到窗口 {window_id}', True
                 await ws.send(pack_json(OP_GROUP, {'action': 'title', 'window': resolved_wid, 'title': rename_to[:40]}))
                 await _barrier('rename')
-                return True, f'已改名为：{rename_to[:40]}'
+                return True, f'已改名为：{rename_to[:40]}', False
 
             if text is not None:
                 if not resolved_sid:
-                    return False, f'房间 {room} 中未找到活动窗口会话（window={window_id}）'
+                    return False, f'房间 {room} 中未找到活动窗口会话（window={window_id}）', True
                 # Daemon hub.write_session() requires this viewer to be subscribed to resolved_sid!
                 await ws.send(pack_json(OP_SUBSCRIBE, {'sessions': [resolved_sid], 'replay': False}))
                 await _barrier('sub')
-                # Normalize multiline text cleanly so TUI/ConPTY doesn't drop Enter inside a burst write.
                 clean_text = ' '.join(ln.strip() for ln in text.replace('\r\n', '\n').replace('\r', '\n').splitlines() if ln.strip())
                 if not clean_text:
-                    return False, '指令内容为空'
+                    return False, '指令内容为空', False
                 sid_prefix = resolved_sid.encode('utf-8') + b'\0'
                 await ws.send(pack(OP_INPUT_SESSION, sid_prefix + clean_text.encode('utf-8')))
                 await _barrier('text')
                 await asyncio.sleep(0.45)
                 await ws.send(pack(OP_INPUT_SESSION, sid_prefix + b'\r'))
                 await _barrier('enter')
-                return True, '已发送到终端窗口并回车执行'
-        return False, '未执行操作'
+                return True, f'已发送到 [{room}] 终端窗口并回车执行', False
+        return False, '未执行操作', False
+
+    async def _send_command(self, room: str, window_id: str, session_id: str, *, text: str | None = None, rename_to: str | None = None) -> tuple[bool, str]:
+        if not self.relay_ws_url or not self.relay_token:
+            return False, '中继连接凭据未配置'
+        try:
+            ok, msg, not_found = await self._send_to_room(room, window_id, session_id, text=text, rename_to=rename_to)
+        except Exception as exc:
+            ok, msg, not_found = False, str(exc), True
+        if ok or not not_found:
+            return ok, msg
+        # Self-heal: if room code was stale or borrowed from another host (e.g. local window
+        # submitted under a remote room code), locate the real host owning window_id/session_id.
+        alt_room = await self._find_window_room(window_id, session_id, skip_room=room)
+        if not alt_room:
+            return False, msg
+        ok2, msg2, _ = await self._send_to_room(alt_room, window_id, session_id, text=text, rename_to=rename_to)
+        return ok2, msg2
 
     def send_input(self, room: str, window_id: str, session_id: str, text: str) -> tuple[bool, str]:
         return asyncio.run(self._send_command(room, window_id, session_id, text=text))

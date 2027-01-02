@@ -130,6 +130,9 @@
     const baseOrigin=/^https?:\/\//i.test(String(root.location?.origin||''))?root.location.origin:'https://127.0.0.1';
     if(ws?.connections){
       const preferredHost=ws.connections.get?.(item?.hostId);
+      if(!room&&preferredHost){
+        room=String(preferredHost.config?.code||preferredHost.identity?.room||preferredHost.daemonInfo?.relays?.[0]?.code||preferredHost.identity?.machine||'').trim();
+      }
       const ordered=preferredHost?[preferredHost,...ws.connections.values()]:[...ws.connections.values()];
       for(const host of ordered){
         if(!host?.config?.relay||!host?.config?.token)continue;
@@ -138,7 +141,7 @@
           if(!['localhost','127.0.0.1','[::1]','::1'].includes(u.hostname)){
             relayOrigin=(u.protocol==='ws:'?'http:':'https:')+'//'+u.host;
             token=host.config.token;
-            if(!room)room=String(host.config.code||host.identity?.room||'').trim();
+            if(!room&&host===preferredHost)room=String(host.config.code||host.identity?.room||'').trim();
             break;
           }
         }catch{}
