@@ -19,6 +19,7 @@
 <dialog id="debug-dialog" aria-labelledby="debug-heading">
 <div class="dialog-heading"><div><h2 id="debug-heading">中继终端总览</h2><p class="hint">按电脑与窗口顺序固定排列；左右滑动翻页，点击方块打开终端</p></div><button id="debug-close" aria-label="关闭调试总览">关闭</button></div>
 <div class="debug-toolbar"><label for="debug-density">排列 <select id="debug-density"><option value="9">九宫格</option><option value="16">十六宫格</option><option value="25" selected>二十五宫格</option></select></label><span id="debug-count" class="hint" role="status"></span></div>
+<div id="debug-agent-tabs" class="debug-agent-tabs" role="tablist" aria-label="按终端智能体分类"></div>
 <div id="debug-board"><div id="debug-grid" data-density="25" aria-label="中继终端方块列表"></div><p id="debug-empty" class="empty-state" hidden>暂无中继终端，请检查连接或返回连接设置测试。</p></div>
 <div class="debug-pagination"><button id="debug-prev" aria-label="上一页终端">上一页</button><span id="debug-page" class="hint"></span><button id="debug-next" aria-label="下一页终端">下一页</button></div>
 </dialog>

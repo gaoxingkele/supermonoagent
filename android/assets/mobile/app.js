@@ -233,7 +233,7 @@
   const writeStamps=new WeakMap();
   const screenHistories=new Map();
   let historyRenderer=null,historyFrameID=null;
-  let debugPage=0,debugCapacity=25,debugSignature='',debugFrame=null,debugTimer=null;
+  let debugPage=0,debugCapacity=25,debugAgentFilter='all',debugTabsSignature='',debugSignature='',debugFrame=null,debugTimer=null;
   const debugMonitors=new Map(),debugCards=new Map();
   const debugActivity=new Map(),debugFirstSeen=new Map(),debugActivityMonitors=new Map();
   let debugOrder=[],debugOrderAt=0,debugInteractionUntil=0,debugPointer=null,debugSuppressClickUntil=0,debugPages=1,debugNextOrder=0;
@@ -1486,13 +1486,57 @@
     if(paused||!$('debug-dialog').open||debugFrame!==null)return;
     debugFrame=requestAnimationFrame(()=>{debugFrame=null;renderDebugGrid();});
   }
+  const DEBUG_AGENT_PRIORITY=['Codex','Claude Code','Gemini','Kimi','Grok','Antigravity','Cursor CLI','OpenCode','Copilot','Aider','pi.dev','其他'];
+  function debugEntryAgent(item){
+    return M.agentType(item.session,item.session.title||'');
+  }
+  function renderDebugAgentTabs(entries){
+    const bar=$('debug-agent-tabs');
+    if(!bar)return;
+    const counts=new Map();
+    for(const item of entries){
+      const ag=debugEntryAgent(item);
+      counts.set(ag,(counts.get(ag)||0)+1);
+    }
+    const coreAlways=['Codex','Claude Code','Gemini','Kimi'];
+    const labels=[];
+    for(const name of DEBUG_AGENT_PRIORITY){
+      if(coreAlways.includes(name)||(counts.get(name)||0)>0)labels.push(name);
+    }
+    for(const name of counts.keys())if(!labels.includes(name))labels.push(name);
+    if(debugAgentFilter!=='all'&&!labels.includes(debugAgentFilter))debugAgentFilter='all';
+    const tabs=[{id:'all',label:'全部',count:entries.length},...labels.map(name=>({id:name,label:name,count:counts.get(name)||0}))];
+    const sig=JSON.stringify([debugAgentFilter,tabs]);
+    if(sig===debugTabsSignature)return;
+    debugTabsSignature=sig;
+    bar.replaceChildren();
+    for(const t of tabs){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='debug-agent-tab';
+      btn.dataset.agent=t.id;
+      btn.setAttribute('role','tab');
+      btn.setAttribute('aria-selected',String(debugAgentFilter===t.id));
+      btn.textContent=t.label+' ('+t.count+')';
+      btn.onclick=()=>{
+        if(debugAgentFilter===t.id)return;
+        debugAgentFilter=t.id;
+        debugPage=0;
+        scheduleDebugGrid();
+      };
+      bar.append(btn);
+    }
+  }
   function renderDebugGrid(){
     if(paused||!$('debug-dialog').open)return;
-    const entries=debugEntries(),byKey=new Map(entries.map(item=>[item.key,item]));syncDebugActivityMonitors(entries);
+    const allEntries=debugEntries();
+    renderDebugAgentTabs(allEntries);
+    const entries=debugAgentFilter==='all'?allEntries:allEntries.filter(item=>debugEntryAgent(item)===debugAgentFilter);
+    const byKey=new Map(entries.map(item=>[item.key,item]));syncDebugActivityMonitors(allEntries);
     // Keep stable host -> window order; never jump/re-sort tiles on live output.
     debugOrder=entries.map(item=>item.key);
     const page=M.debugGridPage(debugOrder.map(key=>byKey.get(key)).filter(Boolean),debugPage,debugCapacity);debugPage=page.page;debugPages=page.pages;
-    const signature=JSON.stringify([debugPage,debugCapacity,page.items.map(item=>[item.key,item.host.host.id])]);
+    const signature=JSON.stringify([debugAgentFilter,debugPage,debugCapacity,page.items.map(item=>[item.key,item.host.host.id])]);
     if(signature!==debugSignature){
       if(debugPointer)return;
       debugSignature=signature;const keys=new Set(page.items.map(item=>item.key));
@@ -1502,17 +1546,18 @@
       for(const [id,items] of groups)if(!debugMonitors.has(id))startDebugMonitor(items[0].host,items);
     }
     $('debug-grid').style.setProperty('--debug-columns',String(Math.sqrt(debugCapacity)));$('debug-grid').dataset.density=String(debugCapacity);
-    $('debug-count').textContent='共 '+page.total+' 个终端';$('debug-page').textContent=(page.page+1)+' / '+page.pages;
+    $('debug-count').textContent=debugAgentFilter==='all'?('共 '+page.total+' 个终端'):(debugAgentFilter+' · '+page.total+' / '+allEntries.length);$('debug-page').textContent=(page.page+1)+' / '+page.pages;
     $('debug-prev').disabled=page.page===0;$('debug-next').disabled=page.page===page.pages-1;
+    $('debug-empty').textContent=debugAgentFilter==='all'?'暂无中继终端，请检查连接或返回连接设置测试。':'当前暂无「'+debugAgentFilter+'」类型的终端窗口。';
     $('debug-empty').hidden=page.total>0;$('debug-grid').hidden=!page.total;
     for(const item of page.items){
       const card=debugCards.get(item.key),monitor=debugMonitors.get(item.host.host.id),sid=item.session.id;
       if(!card)continue;card.item=item;
       const state=monitor?.failed?'disconnected':!monitor?.ready?'connecting':item.active?'refreshing':'waiting';
       const label={refreshing:'正在刷新',waiting:item.observed?'暂无新输出':'等待观测',disconnected:'已断开',connecting:'连接中'}[state];
-      const name=item.session.title||'未命名窗口',host=item.host.machine||item.host.host.name;
-      card.name.textContent=name;card.name.title=name;card.host.textContent=host+' · '+M.agentType(item.session);card.host.title=card.host.textContent;
-      card.tile.dataset.state=state;card.status.textContent=label;card.tile.setAttribute('aria-current',String(item.host===selected()&&sid===active));
+      const name=item.session.title||'未命名窗口',host=item.host.machine||item.host.host.name,ag=debugEntryAgent(item);
+      card.name.textContent=name;card.name.title=name;card.host.textContent=host+' · '+ag;card.host.title=card.host.textContent;
+      card.tile.dataset.state=state;card.tile.dataset.agent=ag;card.status.textContent=label;card.tile.setAttribute('aria-current',String(item.host===selected()&&sid===active));
       const prompt=monitor?.prompts.get(sid)||(state==='disconnected'?'连接断开，提示暂不可用':monitor?.prompts.has(sid)?'暂无提示文本':'正在读取终端提示…');
       if(card.text.textContent!==prompt){card.text.textContent=prompt;card.repeat.textContent=prompt;card.marquee.title=prompt;}
       card.marquee.classList.toggle('is-scrolling',card.text.getBoundingClientRect().width-(parseFloat(getComputedStyle(card.text).paddingRight)||0)>card.marquee.clientWidth+1);
@@ -1528,7 +1573,7 @@
     if(paused||!$('debug-dialog').open)return;
     clearInterval(debugTimer);debugTimer=setInterval(scheduleDebugGrid,400);scheduleDebugGrid();
   }
-  $('debug').onclick=()=>{debugPage=0;debugOrder=[];debugOrderAt=0;$('debug-dialog').showModal();resumeDebugGrid();};
+  $('debug').onclick=()=>{debugPage=0;debugOrder=[];debugOrderAt=0;debugTabsSignature='';$('debug-dialog').showModal();resumeDebugGrid();};
   $('debug-close').onclick=()=>$('debug-dialog').close();$('debug-dialog').addEventListener('close',pauseDebugGrid);
   $('debug-density').onchange=()=>{debugCapacity=['9','16','25'].includes($('debug-density').value)?Number($('debug-density').value):25;debugPage=0;scheduleDebugGrid();};
   $('debug-prev').onclick=()=>{debugPage--;scheduleDebugGrid();};$('debug-next').onclick=()=>{debugPage++;scheduleDebugGrid();};

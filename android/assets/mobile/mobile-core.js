@@ -42,7 +42,7 @@
     const values=[session.agent,session.learnedAgent,session.command,session.argv,session.title,windowTitle,session.shell];
     for(const value of values){
       const text=Array.isArray(value)?value.join(' '):String(value||'');
-      for(const [pattern,label] of [[/\bcodex\b/i,'Codex'],[/\bclaude(?:[ _-]code)?\b/i,'Claude Code'],[/\bgrok\b/i,'Grok'],[/\bkimi\b/i,'Kimi'],[/\bpi[._ -]dev\b/i,'pi.dev'],[/\bcursor[-_ ]cli\b/i,'Cursor CLI'],[/\bgemini\b/i,'Gemini'],[/\bopen[ -]?code\b/i,'OpenCode'],[/\bcopilot\b/i,'Copilot'],[/\baider\b/i,'Aider']])if(pattern.test(text))return label;
+      for(const [pattern,label] of [[/\bcodex\b/i,'Codex'],[/\bclaude(?:[ _-]code)?\b/i,'Claude Code'],[/\bgemini\b/i,'Gemini'],[/\bkimi(?:[ _-]code)?\b/i,'Kimi'],[/\bgrok\b/i,'Grok'],[/\b(?:antigravity|agy)\b/i,'Antigravity'],[/\bpi[._ -]dev\b/i,'pi.dev'],[/\bcursor[-_ ]cli\b/i,'Cursor CLI'],[/\bopen[ -]?code\b/i,'OpenCode'],[/\bcopilot\b/i,'Copilot'],[/\baider\b/i,'Aider']])if(pattern.test(text))return label;
     }
     return '其他';
   }

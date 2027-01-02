@@ -237,6 +237,16 @@ dialog input,dialog select{min-width:0;max-width:100%}
 .advice-charter-actions{display:flex;gap:6px;justify-content:flex-end;margin-top:6px}
 .advice-charter-actions button{min-height:32px;padding:3px 10px;border:1px solid #3e755c;border-radius:6px;background:#1d3b2e;color:#d8f5e5;font-size:12px;font-weight:600}
 .advice-charter-actions button.is-primary{background:#9be7b9;color:#0e2418;border-color:#7cd9a2}
+.debug-agent-tabs{flex:none;display:flex;align-items:center;gap:6px;overflow-x:auto;padding:2px 0 6px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.debug-agent-tabs::-webkit-scrollbar{display:none}
+.debug-agent-tab{flex:none;min-height:28px;padding:3px 10px;border-radius:14px;border:1px solid #354760;background:#192230;color:#b8c8df;font-size:11.5px;font-weight:600;white-space:nowrap}
+.debug-agent-tab[aria-selected=true]{background:#29466e;border-color:#68a3f5;color:#eef5ff}
+.debug-tile[data-agent="Codex"]{border-top:2px solid #56d364}
+.debug-tile[data-agent="Claude Code"]{border-top:2px solid #f0a868}
+.debug-tile[data-agent="Gemini"]{border-top:2px solid #6cb6ff}
+.debug-tile[data-agent="Kimi"]{border-top:2px solid #c084fc}
+.debug-tile[data-agent="Grok"]{border-top:2px solid #f472b6}
+.debug-tile[data-agent="Antigravity"]{border-top:2px solid #38bdf8}
 #advice-graph-list li.is-ok{color:#a8ecc2}
 #advice-graph-list li.is-rej{color:#fca5a5}
 #advice-graph-list li.is-blk{color:#fcd34d}
