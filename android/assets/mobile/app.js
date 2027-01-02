@@ -233,7 +233,7 @@
   const writeStamps=new WeakMap();
   const screenHistories=new Map();
   let historyRenderer=null,historyFrameID=null;
-  let debugPage=0,debugCapacity=16,debugSignature='',debugFrame=null,debugTimer=null;
+  let debugPage=0,debugCapacity=25,debugSignature='',debugFrame=null,debugTimer=null;
   const debugMonitors=new Map(),debugCards=new Map();
   const debugActivity=new Map(),debugFirstSeen=new Map(),debugActivityMonitors=new Map();
   let debugOrder=[],debugOrderAt=0,debugInteractionUntil=0,debugPointer=null,debugSuppressClickUntil=0,debugPages=1,debugNextOrder=0;
@@ -1488,9 +1488,9 @@
   }
   function renderDebugGrid(){
     if(paused||!$('debug-dialog').open)return;
-    const entries=debugEntries(),byKey=new Map(entries.map(item=>[item.key,item])),now=performance.now();syncDebugActivityMonitors(entries);
-    if(!debugPointer&&now>=debugInteractionUntil&&(now-debugOrderAt>=1000||!debugOrder.length)){debugOrder=M.debugSortEntries(entries).map(item=>item.key);debugOrderAt=now;}
-    else{debugOrder=debugOrder.filter(key=>byKey.has(key));for(const item of entries)if(!debugOrder.includes(item.key))debugOrder.push(item.key);}
+    const entries=debugEntries(),byKey=new Map(entries.map(item=>[item.key,item]));syncDebugActivityMonitors(entries);
+    // Keep stable host -> window order; never jump/re-sort tiles on live output.
+    debugOrder=entries.map(item=>item.key);
     const page=M.debugGridPage(debugOrder.map(key=>byKey.get(key)).filter(Boolean),debugPage,debugCapacity);debugPage=page.page;debugPages=page.pages;
     const signature=JSON.stringify([debugPage,debugCapacity,page.items.map(item=>[item.key,item.host.host.id])]);
     if(signature!==debugSignature){
@@ -1530,7 +1530,7 @@
   }
   $('debug').onclick=()=>{debugPage=0;debugOrder=[];debugOrderAt=0;$('debug-dialog').showModal();resumeDebugGrid();};
   $('debug-close').onclick=()=>$('debug-dialog').close();$('debug-dialog').addEventListener('close',pauseDebugGrid);
-  $('debug-density').onchange=()=>{debugCapacity=['9','16','25'].includes($('debug-density').value)?Number($('debug-density').value):16;debugPage=0;scheduleDebugGrid();};
+  $('debug-density').onchange=()=>{debugCapacity=['9','16','25'].includes($('debug-density').value)?Number($('debug-density').value):25;debugPage=0;scheduleDebugGrid();};
   $('debug-prev').onclick=()=>{debugPage--;scheduleDebugGrid();};$('debug-next').onclick=()=>{debugPage++;scheduleDebugGrid();};
   $('debug-board').addEventListener('pointerdown',event=>{if(event.isPrimary===false)return;debugPointer={id:event.pointerId,x:event.clientX,y:event.clientY,dragged:false};debugInteractionUntil=Infinity;});
   $('debug-board').addEventListener('pointermove',event=>{if(!debugPointer||event.pointerId!==debugPointer.id)return;const dx=event.clientX-debugPointer.x,dy=event.clientY-debugPointer.y;if(Math.hypot(dx,dy)>10)debugPointer.dragged=true;if(Math.abs(dx)>12&&Math.abs(dx)>Math.abs(dy)*1.3){event.preventDefault();$('debug-board').setPointerCapture?.(event.pointerId);}});
