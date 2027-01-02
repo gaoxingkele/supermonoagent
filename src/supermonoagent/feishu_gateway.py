@@ -255,6 +255,14 @@ class FeishuGatewayStore:
             ).fetchone()
         return dict(row) if row else None
 
+    def list_by_window_id(self, window_id: str) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                'SELECT * FROM window_chats WHERE window_id=?',
+                (window_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def upsert_mapping(
         self,
         *,
@@ -739,6 +747,7 @@ class FeishuGateway:
         self._seen_events: dict[str, float] = {}
         self.ws_connected = False
         self.last_error = ''
+        self.watched_rooms: set[str] = set()
 
     def _persist_owner_open_id(self, open_id: str) -> None:
         if not self.env_file or not open_id:
@@ -987,6 +996,101 @@ class FeishuGateway:
             except Exception:
                 pass
 
+    def sync_catalog_titles(self, room: str, windows: list[dict]) -> int:
+        """Immediately rename mapped Feishu chats when a desktop/mobile window is renamed."""
+        if not self.configured or not windows:
+            return 0
+        renamed = 0
+        for win in windows:
+            wid = str(win.get('id') or '').strip()
+            new_title = str(win.get('title') or '').strip()
+            if not wid or not new_title:
+                continue
+            win_sids = {str(s.get('id') or '').strip() for s in (win.get('sessions') or []) if s.get('id')}
+            for mapping in self.store.list_by_window_id(wid):
+                mapped_room = str(mapping.get('room') or '')
+                mapped_sid = str(mapping.get('session_id') or '')
+                # Match exact room, or match via unique session_id when chat was created under a borrowed room
+                if mapped_room != room and not (mapped_sid and mapped_sid in win_sids):
+                    continue
+                old_title = str(mapping.get('window_title') or '').strip()
+                if new_title == old_title:
+                    continue
+                chat_id = str(mapping.get('chat_id') or '').strip()
+                if not chat_id:
+                    continue
+                desired_name = format_chat_name(mapped_room or room, new_title, wid)
+                try:
+                    self.feishu.rename_chat(chat_id, desired_name)
+                    self.store.upsert_mapping(
+                        room=mapped_room,
+                        window_id=wid,
+                        chat_id=chat_id,
+                        window_title=new_title,
+                        chat_name=desired_name,
+                    )
+                    renamed += 1
+                except Exception:
+                    pass
+        return renamed
+
+    async def _watch_room_titles(self, code: str) -> None:
+        """Hold a zero-subscription OP_HELLO connection to receive instant OP_SESSIONS renames."""
+        if not self.dispatcher:
+            return
+        import websockets
+
+        backoff = 2.0
+        while True:
+            try:
+                async with websockets.connect(self.dispatcher.relay_ws_url, max_size=None, open_timeout=8) as ws:
+                    await ws.send(json.dumps({'op': 'phone', 'code': code, 'token': self.dispatcher.relay_token, 'reliable': True}))
+                    ready = await asyncio.wait_for(ws.recv(), timeout=8)
+                    if isinstance(ready, str) and 'error' in ready and 'ready' not in ready:
+                        await asyncio.sleep(30)
+                        return
+                    await ws.send(pack_json(OP_HELLO, {'token': self.dispatcher.relay_token, 'multiplex': True, 'reliable': True}))
+                    self.watched_rooms.add(code)
+                    backoff = 2.0
+                    async for raw in ws:
+                        if isinstance(raw, str):
+                            continue
+                        op, payload = unpack(raw)
+                        if op in (OP_HELLO_OK, OP_SESSIONS):
+                            catalog = unpack_json(payload)
+                            windows = catalog.get('windows') or []
+                            if windows:
+                                await asyncio.to_thread(self.sync_catalog_titles, code, windows)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(min(30.0, backoff))
+                backoff = min(30.0, backoff * 1.8)
+            finally:
+                self.watched_rooms.discard(code)
+
+    async def run_title_sync_loop(self) -> None:
+        """Discover all online rooms under RELAY_TOKEN and keep instant title watchers running."""
+        tasks: dict[str, asyncio.Task] = {}
+        try:
+            while True:
+                if self.configured and self.dispatcher:
+                    hosts = await self.dispatcher._list_online_rooms()
+                    online_codes = {str(h['code']) for h in hosts if h.get('code')}
+                    for code in list(tasks):
+                        if code not in online_codes or tasks[code].done():
+                            t = tasks.pop(code)
+                            if not t.done():
+                                t.cancel()
+                    for code in online_codes:
+                        if code not in tasks:
+                            tasks[code] = asyncio.create_task(self._watch_room_titles(code))
+                await asyncio.sleep(20)
+        finally:
+            for t in tasks.values():
+                t.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+
     async def run_ws_loop(self) -> None:
         """Maintain persistent Feishu WebSocket Long Connection (auto-reconnect)."""
         import websockets
@@ -1080,6 +1184,7 @@ def make_gateway_handler(gateway: FeishuGateway, internal_secret: str = ''):
                     'owner_bound': bool(gateway.owner_open_id),
                     'ws_connected': gateway.ws_connected,
                     'mapped_windows': gateway.store.count_mappings(),
+                    'title_sync_rooms': sorted(gateway.watched_rooms),
                     'last_error': gateway.last_error,
                 })
                 return
@@ -1164,8 +1269,14 @@ def main(argv: list[str] | None = None) -> None:
     server.daemon_threads = True
     http_thread = threading.Thread(target=server.serve_forever, name='feishu-http', daemon=True)
     http_thread.start()
+    async def _run_all() -> None:
+        await asyncio.gather(
+            gateway.run_ws_loop(),
+            gateway.run_title_sync_loop(),
+        )
+
     try:
-        asyncio.run(gateway.run_ws_loop())
+        asyncio.run(_run_all())
     except KeyboardInterrupt:
         pass
     finally:

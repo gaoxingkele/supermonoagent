@@ -209,3 +209,32 @@ def test_internal_http_server_health_and_push(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_realtime_catalog_title_sync_renames_feishu_chat(tmp_path: Path):
+    store = fg.FeishuGatewayStore(tmp_path / 'sync.sqlite3')
+    api = _FakeFeishuApi()
+    gw = fg.FeishuGateway(store, api, owner_open_id='ou_owner')
+    # Map one exact room window and one window previously stored under a borrowed room code
+    store.upsert_mapping(room='61914c', window_id='w1', chat_id='oc_1', session_id='s1', window_title='旧名称1', chat_name='[61914c] 旧名称1')
+    store.upsert_mapping(room='804e8e', window_id='w2', chat_id='oc_2', session_id='s2', window_title='旧名称2', chat_name='[804e8e] 旧名称2')
+
+    # Unchanged titles -> 0 renames
+    assert gw.sync_catalog_titles('61914c', [
+        {'id': 'w1', 'title': '旧名称1', 'sessions': [{'id': 's1'}]},
+        {'id': 'w2', 'title': '旧名称2', 'sessions': [{'id': 's2'}]},
+    ]) == 0
+    assert api.renamed == []
+
+    # Renamed on desktop -> both Feishu chats renamed immediately
+    count = gw.sync_catalog_titles('61914c', [
+        {'id': 'w1', 'title': '新项目A', 'sessions': [{'id': 's1'}]},
+        {'id': 'w2', 'title': '新项目B', 'sessions': [{'id': 's2'}]},
+    ])
+    assert count == 2
+    assert api.renamed == [
+        ('oc_1', '[61914c] 新项目A'),
+        ('oc_2', '[804e8e] 新项目B'),
+    ]
+    assert store.get_by_chat('oc_1')['window_title'] == '新项目A'
+    assert store.get_by_chat('oc_2')['window_title'] == '新项目B'
