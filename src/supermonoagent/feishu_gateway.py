@@ -474,8 +474,11 @@ def build_advice_card(record: dict) -> dict:
     model = str(record.get('model') or '')
 
     md_parts: list[str] = []
+    charter = str(rgraph.get('charter') or '').strip()
     north_star = str(rgraph.get('north_star') or '').strip()
-    if north_star:
+    if charter:
+        md_parts.append(f'**📌 核心目标与验收标准（最高优先级）**：\n{charter[:480]}')
+    elif north_star:
         lock_icon = '🔒 ' if rgraph.get('north_star_locked') else ''
         ver = f" (图谱 v{rgraph['version']})" if rgraph.get('version') else ''
         md_parts.append(f'**主目标锚点{ver}**：{lock_icon}{north_star}')

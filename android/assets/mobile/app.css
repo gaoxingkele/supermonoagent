@@ -228,6 +228,15 @@ dialog input,dialog select{min-width:0;max-width:100%}
 .mobile-auto-advice-bar button.is-primary{background:#d8eadf;color:#11261a;border-color:#b5d6c1;font-weight:600}
 .mobile-auto-advice-bar button.is-close{min-width:24px;padding:0 5px;border-color:transparent;background:transparent;color:#94a7c2}
 .advice-graph summary{cursor:pointer;font-size:12px;font-weight:600;color:#9be7b9}
+.advice-charter{border-color:#4e7d63;background:#15251f}
+.advice-charter-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
+.advice-charter-head label{font-size:12px;font-weight:700;color:#b7f4cf;margin:0}
+.advice-charter-badge{font-size:11px;padding:1px 7px;border-radius:10px;background:#203f32;color:#9be7b9;border:1px solid #356951;white-space:nowrap}
+.advice-charter-badge[data-set=false]{background:#222c3c;color:#9eb0c9;border-color:#35465e}
+#advice-charter-input{width:100%;box-sizing:border-box;min-height:76px;padding:6px 8px;border:1px solid #3b6351;border-radius:6px;background:#0e1619;color:#eef8f2;font:12.5px/1.45 inherit;resize:vertical}
+.advice-charter-actions{display:flex;gap:6px;justify-content:flex-end;margin-top:6px}
+.advice-charter-actions button{min-height:32px;padding:3px 10px;border:1px solid #3e755c;border-radius:6px;background:#1d3b2e;color:#d8f5e5;font-size:12px;font-weight:600}
+.advice-charter-actions button.is-primary{background:#9be7b9;color:#0e2418;border-color:#7cd9a2}
 #advice-graph-list li.is-ok{color:#a8ecc2}
 #advice-graph-list li.is-rej{color:#fca5a5}
 #advice-graph-list li.is-blk{color:#fcd34d}

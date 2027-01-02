@@ -623,4 +623,76 @@ def test_grounded_rsi_feedback_critic_playbook_evolution_and_rollback(tmp_path: 
     assert rolled is not None and rolled['version'] == 1
 
 
+def test_highest_priority_charter_overrides_pivot_invalidates_cache_and_injects_top(tmp_path: Path):
+    store = svc.AdviceStore(tmp_path / 'charter.sqlite3')
+    providers, order = svc.build_providers({'KIMI_CODING_API_KEY': 'sk-kimi-charter'})
+    seen_prompts: list[tuple[str, str]] = []
+
+    def fake_json_invoker(spec, *, system_prompt, user_content, schema_name, json_schema, max_tokens, timeout):
+        seen_prompts.append((schema_name, user_content))
+        if schema_name == 'dialogue_analyst_output':
+            return {
+                'candidate_title': '企图偏离的新主题',
+                'goal': '完全转向重写另一个无关模块',
+                'progress': '完成初步分析',
+                'gaps': ['尚未验证 P95 < 80ms'],
+                'constraints': [],
+                'task_type': 'debugging',
+                'needs_research': False,
+                'research_focus': '',
+                'user_explicit_pivot': True,  # Even explicit pivot MUST NOT overwrite manual charter!
+                'graph_delta': {'add_nodes': [], 'update_nodes': [], 'add_edges': []},
+            }
+        if schema_name == 'discussion_moderator_output':
+            return {
+                'suggested_title': '登录延迟优化达标',
+                'goal': '将登录接口 P95 延迟压到 80ms 以下',
+                'progress': '已加索引',
+                'direction': '围绕验收标准补 200 并发压测',
+                'alignment_check': '严格遵守最高优先级核心目标与验收标准',
+                'drift_risk': 'low',
+                'agent_suggestion_review': '当前窗口原智能体未给出显式后续建议',
+                'ideas': [],
+                'papers': [],
+                'discussion': '按用户最高优先级验收标准执行压测验证。',
+                'next_prompt': '请运行 200 并发登录压测，确认 P95 < 80ms 且错误率为 0。',
+            }
+        raise AssertionError(schema_name)
+
+    coord = svc.AdviceCoordinator(store, providers, order, json_invoker=fake_json_invoker)
+    charter_v1 = '核心目标：将登录接口 P95 延迟压到 80ms 以下\n验收标准：\n1. 200 并发压测 P95 < 80ms\n2. 零 5xx 报错'
+    upd = coord.update_anchor({'room': 'r-ch', 'window_id': 'w-ch', 'charter': charter_v1, 'locked': True})
+    assert upd['ok'] is True
+    assert upd['graph']['charter'] == charter_v1
+    assert upd['graph']['north_star'] == '将登录接口 P95 延迟压到 80ms 以下'
+    assert upd['graph']['north_star_locked'] is True
+
+    # GET /latest returns graph+charter even before advice exists
+    latest0 = coord.get_latest('r-ch', 'w-ch')
+    assert latest0['graph']['charter'] == charter_v1
+
+    res1 = coord.suggest({
+        'room': 'r-ch',
+        'window_id': 'w-ch',
+        'turns': [{'role': 'user', 'content': '继续排查'}],
+    })
+    assert res1['cached'] is False
+    # Charter must appear at the very top of both Analyst and Moderator prompts!
+    for sname, content in seen_prompts:
+        assert '【最高优先级设定 · 窗口核心目标与验收标准' in content, sname
+        assert '200 并发压测 P95 < 80ms' in content, sname
+    # Manual charter must prevent Agent 1 pivot from overwriting north_star!
+    assert res1['reasoning_graph']['charter'] == charter_v1
+    assert res1['reasoning_graph']['north_star'] == '将登录接口 P95 延迟压到 80ms 以下'
+
+    # Editing charter automatically invalidates cached advice (even without force=True!)
+    charter_v2 = '核心目标：将登录接口 P95 延迟压到 50ms 以下\n验收标准：\n1. 500 并发压测 P95 < 50ms'
+    coord.update_anchor({'room': 'r-ch', 'window_id': 'w-ch', 'charter': charter_v2, 'locked': True})
+    res2 = coord.suggest({'room': 'r-ch', 'window_id': 'w-ch'})
+    assert res2['cached'] is False
+    assert res2['reasoning_graph']['charter'] == charter_v2
+    assert '500 并发压测 P95 < 50ms' in seen_prompts[-1][1]
+
+
+
 

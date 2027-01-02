@@ -265,3 +265,17 @@ def test_feishu_card_renders_reasoning_graph_and_rsi_meta():
     assert '逻辑推理路径思维图' in md_text and '轮询方案已弃用' in md_text
     assert 'RSI 经验 2 条' in md_text
 
+    card2 = fg.build_advice_card({
+        'room': '61914c',
+        'window_id': 'w2',
+        'window_title': '最高优先级测试',
+        'reasoning_graph': {
+            'charter': '核心目标：零回归上线\n验收标准：1. 压测通过',
+            'north_star': '零回归上线',
+            'north_star_locked': True,
+        },
+        'next_prompt': '执行压测。',
+    })
+    assert '核心目标与验收标准（最高优先级）' in card2['elements'][0]['content']
+    assert '验收标准：1. 压测通过' in card2['elements'][0]['content']
+

@@ -2883,15 +2883,17 @@
     }
     $('advice-summary-box').hidden=!(data.goal||data.progress||data.direction||data.alignment_check||data.discussion);
     const graphBox=$('advice-graph-box'),graphList=$('advice-graph-list');
+    const targetKey=target?adviceWindowKey(target.c,target.s):'';
+    const rg=(data.reasoning_graph&&typeof data.reasoning_graph==='object'?data.reasoning_graph:null)||(targetKey?mobileGraphCache.get(targetKey):null);
+    if(rg&&targetKey)mobileGraphCache.set(targetKey,rg);
+    renderMobileCharter(targetKey,false);
     if(graphBox&&graphList){
-      const rg=data.reasoning_graph&&typeof data.reasoning_graph==='object'?data.reasoning_graph:null;
       const rsiMeta=data.rsi_meta&&typeof data.rsi_meta==='object'?data.rsi_meta:null;
       graphList.replaceChildren();
       if(rg&&(rg.north_star||(rg.nodes_count||0)>0)){
-        if($('advice-anchor-input'))$('advice-anchor-input').value=rg.north_star||'';
-        const lockTxt=rg.north_star_locked?'🔒已锁定':'未锁定';
+        const lockTxt=rg.charter?'🔒最高优先级':(rg.north_star_locked?'🔒已锁定':'未锁定');
         if($('advice-graph-summary'))$('advice-graph-summary').textContent='推理思维图（'+lockTxt+' · v'+Number(rg.version||0)+' · RSI经验 '+Number(rsiMeta?.lessons_count??rg.lessons?.length??0)+'）';
-        if($('advice-graph-meta'))$('advice-graph-meta').textContent='任务：'+(rg.task_type||'general')+' · 策略 v'+Number(rsiMeta?.playbook_version||0)+(rsiMeta?.research_skipped?' · 已跳过无关检索':'');
+        if($('advice-graph-meta'))$('advice-graph-meta').textContent='主目标：'+(rg.north_star||'未设定')+' · 任务：'+(rg.task_type||'general')+' · 策略 v'+Number(rsiMeta?.playbook_version||0)+(rsiMeta?.research_skipped?' · 已跳过无关检索':'');
         const addItem=(txt,cls)=>{const li=document.createElement('li');if(cls)li.className=cls;li.textContent=txt;graphList.append(li);};
         for(const c of (rg.conclusions||[]))addItem('✓ '+c,'is-ok');
         for(const b of (rg.active_blockers||[]))addItem('▶ '+b,'is-blk');
@@ -2940,10 +2942,24 @@
     }
     $('advice-prompt').value=data.next_prompt||'';
   }
+  const mobileGraphCache=new Map();
   const mobileAdviceDismissed=new Map();
   const mobileAdviceIdleTimers=new Map();
   const mobileAdvicePollTimers=new Map();
   const mobileAdvicePending=new Set();
+
+  function renderMobileCharter(key,forceValue=false){
+    const input=$('advice-charter-input'),badge=$('advice-charter-badge');
+    if(!input||!badge)return;
+    const rg=key?(mobileGraphCache.get(key)||adviceCache.get(key)?.reasoning_graph||null):null;
+    const charter=String(rg?.charter||'').trim();
+    const has=Boolean(charter);
+    badge.textContent=has?'🔒 已锁定':'未设定';
+    badge.dataset.set=has?'true':'false';
+    if(forceValue||document.activeElement!==input){
+      input.value=charter;
+    }
+  }
 
   function renderMobileAutoAdviceBar(){
     const bar=$('mobile-auto-advice-bar');
@@ -2983,8 +2999,15 @@
       const data=await resp.json().catch(()=>({}));
       const pending=Boolean(data?.pending);
       if(pending)mobileAdvicePending.add(key);else mobileAdvicePending.delete(key);
+      if(data?.graph&&typeof data.graph==='object'){
+        mobileGraphCache.set(key,data.graph);
+        if($('advice-dialog')?.open&&adviceModalTarget?.c===c&&adviceModalTarget?.s?.id===s.id){
+          renderMobileCharter(key,false);
+        }
+      }
       if(data?.advice?.next_prompt){
         adviceCache.set(key,data.advice);
+        if(data.advice.reasoning_graph)mobileGraphCache.set(key,data.advice.reasoning_graph);
         renderMobileAutoAdviceBar();
         if($('advice-dialog')?.open&&adviceModalTarget?.c===c&&adviceModalTarget?.s?.id===s.id){
           renderAdviceModal(data.advice,false,'');
@@ -3081,6 +3104,7 @@
     if(!dlg)return;
     let cached=!force?getCachedAdvice(c,s):null;
     if(!dlg.open)dlg.showModal();
+    renderMobileCharter(adviceWindowKey(c,s),true);
     if(cached&&cached.next_prompt){
       renderAdviceModal(cached,false,'');
       return;
@@ -3180,38 +3204,46 @@
     try{localStorage.setItem(ADVICE_PROVIDER_KEY,$('advice-provider').value);}catch{}
     if(adviceModalTarget)void openAdviceDialog(adviceModalTarget.c,adviceModalTarget.s,{force:true});
   };
-  if($('advice-refresh'))$('advice-refresh').onclick=()=>{
+    if($('advice-refresh'))$('advice-refresh').onclick=()=>{
     if(adviceModalTarget){
       const {c,s}=adviceModalTarget;
       if(adviceCache.get(adviceWindowKey(c,s))?.next_prompt)reportMobileAdviceFeedback(c,s,'regenerated');
       void openAdviceDialog(c,s,{force:true});
     }
   };
-  if($('advice-save-anchor'))$('advice-save-anchor').onclick=async()=>{
+  async function saveMobileCharter(andRegenerate){
     const target=adviceModalTarget;if(!target)return;
-    const val=($('advice-anchor-input')?.value||'').trim();
-    if(!val){appendAdviceStatusLine('主目标锚点不能为空。','is-err','err');return;}
+    const val=($('advice-charter-input')?.value||'').trim();
     const {c,s}=target;
     const base=adviceApiBase(c),token=hostTokens.get(c.host.id),room=c.host.code||'';
-    if(!base||!token||!room){appendAdviceStatusLine('未检测到中继凭据，无法锁定主目标。','is-err','err');return;}
-    $('advice-save-anchor').disabled=true;
+    if(!base||!token||!room){appendAdviceStatusLine('未检测到中继凭据，无法保存核心目标与验收标准。','is-err','err');return;}
+    if($('advice-save-charter'))$('advice-save-charter').disabled=true;
+    if($('advice-save-charter-regen'))$('advice-save-charter-regen').disabled=true;
     try{
       const resp=await fetch(base+'/api/v1/anchor',{
         method:'POST',
         headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json'},
-        body:JSON.stringify({room,window_id:s.window||s.id,north_star:val,locked:true}),
+        body:JSON.stringify({room,window_id:s.window||s.id,charter:val,locked:true}),
       });
       const data=await resp.json().catch(()=>({}));
       if(!resp.ok||!data?.ok)throw Error(data?.error||('HTTP '+resp.status));
       const key=adviceWindowKey(c,s),cached=adviceCache.get(key);
-      if(cached&&data.graph){cached.reasoning_graph=data.graph;renderAdviceModal(cached,false,'');}
-      appendAdviceStatusLine('✓ 已锁定本窗口主目标锚点：'+val,'is-ok','ok');
+      if(data.graph){
+        mobileGraphCache.set(key,data.graph);
+        if(cached)cached.reasoning_graph=data.graph;
+      }
+      renderMobileCharter(key,true);
+      appendAdviceStatusLine(val?'✓ 已保存并锁定【核心目标与验收标准】为最高优先级。':'✓ 已清空手动目标设定，恢复自动归纳。','is-ok','ok');
+      if(andRegenerate)void openAdviceDialog(c,s,{force:true});
     }catch(err){
-      appendAdviceStatusLine('锁定主目标失败：'+(err?.message||err),'is-err','err');
+      appendAdviceStatusLine('保存失败：'+(err?.message||err),'is-err','err');
     }finally{
-      $('advice-save-anchor').disabled=false;
+      if($('advice-save-charter'))$('advice-save-charter').disabled=false;
+      if($('advice-save-charter-regen'))$('advice-save-charter-regen').disabled=false;
     }
-  };
+  }
+  if($('advice-save-charter'))$('advice-save-charter').onclick=()=>void saveMobileCharter(false);
+  if($('advice-save-charter-regen'))$('advice-save-charter-regen').onclick=()=>void saveMobileCharter(true);
   if($('advice-apply-title'))$('advice-apply-title').onclick=()=>{
     const target=adviceModalTarget;if(!target)return;
     const newTitle=$('advice-suggested-title').value.trim();

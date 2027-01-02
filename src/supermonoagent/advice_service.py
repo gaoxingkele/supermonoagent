@@ -45,6 +45,7 @@ MAX_MAX_TURNS = 20
 MAX_TURN_CHARS = 3000
 MAX_LAST_OUTPUT_CHARS = 4000
 MAX_TITLE_CHARS = 40
+MAX_CHARTER_CHARS = 1800
 DEFAULT_TIMEOUT_SECONDS = 45.0
 ARXIV_TIMEOUT_SECONDS = 5.5
 DEFAULT_PROVIDER_ORDER = ('kimi', 'deepseek', 'qwen', 'gpt', 'glm')
@@ -776,8 +777,41 @@ def normalize_task_type(raw: str | None) -> str:
     return val if val in VALID_TASK_TYPES else 'general'
 
 
+def clean_charter(value: str | None) -> str:
+    return strip_reasoning_text(value, max_chars=MAX_CHARTER_CHARS)
+
+
+def derive_north_star_from_charter(charter: str) -> str:
+    clean = clean_charter(charter)
+    if not clean:
+        return ''
+    for line in clean.splitlines():
+        s = re.sub(r'^(?:[-*•▸▪]|\d+[.)、])\s*', '', line.strip())
+        s = re.sub(r'^(?:核心目标|主目标|目标)\s*[:：]\s*', '', s)
+        if s and not re.match(r'^(?:验收标准|验收条件|标准)\s*[:：]?$', s):
+            return s[:220]
+    return clean.splitlines()[0][:220]
+
+
+def format_highest_priority_charter(charter: str | None) -> str:
+    clean = clean_charter(charter)
+    if not clean:
+        return ''
+    return (
+        '==================================================\n'
+        '【最高优先级设定 · 窗口核心目标与验收标准（用户手动指定，绝对不可违背或漂移）】\n'
+        f'{clean}\n'
+        '==================================================\n'
+        '强制执行准则（优先级高于一切历史推测、原智能体建议、论文 Idea 与通用策略）：\n'
+        '1. 严禁修改、稀释或偏离上述【核心目标】；所有分析与下一步指令必须直接服务该核心目标。\n'
+        '2. 必须逐项对照上述【验收标准】判断当前缺口；只要仍有未达标的验收项，next_prompt 必须给出可直接推进达标的具体步骤。\n'
+        '3. 任何与上述核心目标和验收标准无关的发散重构或新需求一律驳回。'
+    )
+
+
 def empty_reasoning_graph() -> dict:
     return {
+        'charter': '',
         'north_star': '',
         'north_star_locked': False,
         'task_type': 'general',
@@ -859,9 +893,11 @@ def merge_graph_delta(
     now = utc_now_iso()
     base = empty_reasoning_graph()
     if isinstance(existing_graph, dict):
+        saved_charter = clean_charter(existing_graph.get('charter'))
         base.update({
-            'north_star': strip_code_and_reasoning_text(existing_graph.get('north_star'), max_chars=240),
-            'north_star_locked': bool(existing_graph.get('north_star_locked')),
+            'charter': saved_charter,
+            'north_star': strip_code_and_reasoning_text(existing_graph.get('north_star'), max_chars=240) or derive_north_star_from_charter(saved_charter),
+            'north_star_locked': bool(existing_graph.get('north_star_locked')) or bool(saved_charter),
             'task_type': normalize_task_type(existing_graph.get('task_type')),
             'version': int(existing_graph.get('version') or 0),
             'nodes': [dict(n) for n in (existing_graph.get('nodes') or []) if isinstance(n, dict) and n.get('id') and n.get('label')],
@@ -929,9 +965,9 @@ def merge_graph_delta(
         by_key[nkey] = node
         return node
 
-    # 1. North Star Anchor Lock & Pivot Gate
+    # 1. North Star Anchor Lock & Pivot Gate (manual charter has absolute highest priority)
     cand_goal = strip_code_and_reasoning_text(analyst.get('goal'), max_chars=240)
-    explicit_pivot = bool(analyst.get('user_explicit_pivot')) and has_user_turn
+    explicit_pivot = bool(analyst.get('user_explicit_pivot')) and has_user_turn and not bool(base['charter'])
     active_ns = next((n for n in nodes if n.get('type') == 'north_star' and n.get('status') == 'active'), None)
 
     if not base['north_star'] and cand_goal:
@@ -1032,9 +1068,11 @@ def compact_graph_for_client(graph: dict | None) -> dict:
     g = graph if isinstance(graph, dict) else empty_reasoning_graph()
     nodes = [n for n in (g.get('nodes') or []) if isinstance(n, dict)]
     edges = [e for e in (g.get('edges') or []) if isinstance(e, dict)]
+    charter = clean_charter(g.get('charter'))
     return {
-        'north_star': g.get('north_star') or '',
-        'north_star_locked': bool(g.get('north_star_locked')),
+        'charter': charter,
+        'north_star': g.get('north_star') or derive_north_star_from_charter(charter),
+        'north_star_locked': bool(g.get('north_star_locked')) or bool(charter),
         'task_type': normalize_task_type(g.get('task_type')),
         'version': int(g.get('version') or 0),
         'conclusions': [n['label'] for n in nodes if n.get('type') == 'conclusion' and n.get('status') in ('verified', 'active')][-5:],
@@ -1056,6 +1094,8 @@ def compact_graph_for_client(graph: dict | None) -> dict:
 def format_graph_for_prompt(graph: dict | None, playbook_rules: list[str] | None = None) -> str:
     cg = compact_graph_for_client(graph)
     lines: list[str] = []
+    if cg.get('charter'):
+        lines.append(format_highest_priority_charter(cg['charter']))
     if cg['north_star']:
         lock_tag = '【已锁定，严禁偏离或擅自改写】' if cg['north_star_locked'] else '【未锁定】'
         lines.append(f"主目标锚点（NORTH_STAR）{lock_tag}：{cg['north_star']}")
@@ -1464,6 +1504,7 @@ class AdviceStore:
                 CREATE TABLE IF NOT EXISTS window_reasoning_graph (
                     room TEXT NOT NULL,
                     window_id TEXT NOT NULL,
+                    charter TEXT NOT NULL DEFAULT '',
                     north_star TEXT NOT NULL DEFAULT '',
                     north_star_locked INTEGER NOT NULL DEFAULT 0,
                     task_type TEXT NOT NULL DEFAULT 'general',
@@ -1511,6 +1552,9 @@ class AdviceStore:
                     ON advice_playbooks(task_type, version);
                 '''
             )
+            cols = {row[1] for row in conn.execute('PRAGMA table_info(window_reasoning_graph)').fetchall()}
+            if 'charter' not in cols:
+                conn.execute("ALTER TABLE window_reasoning_graph ADD COLUMN charter TEXT NOT NULL DEFAULT ''")
 
     def ingest_turns(
         self,
@@ -1642,7 +1686,7 @@ class AdviceStore:
     def get_reasoning_graph(self, room: str, window_id: str) -> dict:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                'SELECT north_star, north_star_locked, task_type, version, graph_json, lessons_json, updated_at '
+                'SELECT charter, north_star, north_star_locked, task_type, version, graph_json, lessons_json, updated_at '
                 'FROM window_reasoning_graph WHERE room=? AND window_id=?',
                 (room, window_id),
             ).fetchone()
@@ -1656,9 +1700,11 @@ class AdviceStore:
             lessons = json.loads(row['lessons_json'] or '[]')
         except ValueError:
             lessons = []
+        charter = clean_charter(row['charter'] or '')
         return {
-            'north_star': row['north_star'] or '',
-            'north_star_locked': bool(row['north_star_locked']),
+            'charter': charter,
+            'north_star': row['north_star'] or derive_north_star_from_charter(charter),
+            'north_star_locked': bool(row['north_star_locked']) or bool(charter),
             'task_type': normalize_task_type(row['task_type']),
             'version': int(row['version'] or 0),
             'nodes': body.get('nodes') if isinstance(body, dict) and isinstance(body.get('nodes'), list) else [],
@@ -1669,8 +1715,9 @@ class AdviceStore:
 
     def save_reasoning_graph(self, room: str, window_id: str, graph: dict) -> dict:
         now = graph.get('updated_at') or utc_now_iso()
-        north_star = strip_code_and_reasoning_text(graph.get('north_star'), max_chars=240)
-        locked = 1 if graph.get('north_star_locked') else 0
+        charter = clean_charter(graph.get('charter'))
+        north_star = strip_code_and_reasoning_text(graph.get('north_star'), max_chars=240) or derive_north_star_from_charter(charter)
+        locked = 1 if (graph.get('north_star_locked') or charter) else 0
         task_type = normalize_task_type(graph.get('task_type'))
         version = int(graph.get('version') or 1)
         nodes = graph.get('nodes') if isinstance(graph.get('nodes'), list) else []
@@ -1685,16 +1732,17 @@ class AdviceStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 'INSERT INTO window_reasoning_graph '
-                '(room, window_id, north_star, north_star_locked, task_type, version, graph_json, lessons_json, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                '(room, window_id, charter, north_star, north_star_locked, task_type, version, graph_json, lessons_json, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
                 'ON CONFLICT(room, window_id) DO UPDATE SET '
-                'north_star=excluded.north_star, north_star_locked=excluded.north_star_locked, '
+                'charter=excluded.charter, north_star=excluded.north_star, north_star_locked=excluded.north_star_locked, '
                 'task_type=excluded.task_type, version=excluded.version, '
                 'graph_json=excluded.graph_json, lessons_json=excluded.lessons_json, '
                 'updated_at=excluded.updated_at',
-                (room, window_id, north_star, locked, task_type, version, graph_json, lessons_json, now),
+                (room, window_id, charter, north_star, locked, task_type, version, graph_json, lessons_json, now),
             )
         return {
+            'charter': charter,
             'north_star': north_star,
             'north_star_locked': bool(locked),
             'task_type': task_type,
@@ -1709,13 +1757,18 @@ class AdviceStore:
         self,
         room: str,
         window_id: str,
-        north_star: str,
+        north_star: str = '',
         *,
+        charter: str | None = None,
         locked: bool = True,
     ) -> dict:
-        clean = strip_code_and_reasoning_text(north_star, max_chars=240)
         g = self.get_reasoning_graph(room, window_id)
         now = utc_now_iso()
+        if charter is not None:
+            g['charter'] = clean_charter(charter)
+        clean = strip_code_and_reasoning_text(north_star, max_chars=240)
+        if not clean and g.get('charter'):
+            clean = derive_north_star_from_charter(g['charter'])
         if clean:
             old = g.get('north_star') or ''
             g['north_star'] = clean
@@ -1724,7 +1777,7 @@ class AdviceStore:
             old_ns = next((n for n in nodes if n.get('type') == 'north_star' and n.get('status') == 'active'), None)
             if old_ns and _norm_node_key(old_ns.get('label', '')) != _norm_node_key(clean):
                 old_ns['status'] = 'resolved'
-                old_ns['evidence'] = '用户手动更新主目标锚点'
+                old_ns['evidence'] = '用户手动更新核心目标与验收标准'
                 old_ns['updated_at'] = now
                 new_id = _make_node_id('north_star', clean, {n['id'] for n in nodes})
                 nodes.append({
@@ -1732,7 +1785,7 @@ class AdviceStore:
                     'type': 'north_star',
                     'label': clean,
                     'status': 'active',
-                    'evidence': '用户手动锁定主目标锚点',
+                    'evidence': '用户手动设定最高优先级目标与验收标准',
                     'updated_at': now,
                 })
                 edges.append({'from': old_ns['id'], 'to': new_id, 'relation': 'pivoted_to'})
@@ -1742,7 +1795,7 @@ class AdviceStore:
                     'type': 'north_star',
                     'label': clean,
                     'status': 'active',
-                    'evidence': '用户手动设定主目标锚点',
+                    'evidence': '用户手动设定最高优先级目标与验收标准',
                     'updated_at': now,
                 })
             if old and _norm_node_key(old) != _norm_node_key(clean):
@@ -1750,7 +1803,9 @@ class AdviceStore:
             elif not g.get('version'):
                 g['version'] = 1
             g['nodes'], g['edges'] = _prune_graph_nodes(nodes, edges)
-        g['north_star_locked'] = bool(locked)
+        elif charter is not None:
+            g['version'] = int(g.get('version') or 0) + 1
+        g['north_star_locked'] = bool(locked) or bool(g.get('charter'))
         g['updated_at'] = now
         return self.save_reasoning_graph(room, window_id, g)
 
@@ -2084,6 +2139,7 @@ class AdviceCoordinator:
             'window_id': window_id,
             'pending': self.is_pending(room, window_id),
             'advice': advice,
+            'graph': compact_graph_for_client(self.store.get_reasoning_graph(room, window_id)),
         }
 
     def list_providers(self) -> list[dict]:
@@ -2148,18 +2204,21 @@ class AdviceCoordinator:
             raise ValueError('Invalid or missing room')
         if not window_id or not _SAFE_ID_RE.fullmatch(window_id):
             raise ValueError('Invalid or missing window_id')
+        has_charter = 'charter' in payload
+        charter = clean_charter(payload.get('charter')) if has_charter else None
         north_star = strip_code_and_reasoning_text(payload.get('north_star') or payload.get('goal') or '', max_chars=240)
         locked = True if 'locked' not in payload else bool(payload.get('locked'))
-        saved = self.store.set_north_star_anchor(room, window_id, north_star, locked=locked)
-        if north_star:
+        saved = self.store.set_north_star_anchor(room, window_id, north_star, charter=charter, locked=locked)
+        recorded_text = charter or north_star
+        if recorded_text:
             try:
                 self.store.record_feedback(
                     room=room,
                     window_id=window_id,
                     action='anchor_updated',
                     task_type=saved.get('task_type') or 'general',
-                    final_prompt=north_star,
-                    outcome_note='用户手动锁定/校准主目标锚点',
+                    final_prompt=recorded_text,
+                    outcome_note='用户手动设定最高优先级核心目标与验收标准',
                 )
             except Exception:
                 pass
@@ -2188,8 +2247,10 @@ class AdviceCoordinator:
         # 1. Window-level RSI Critic (learn immediately from edits / overrides / rejections)
         if action in ('edited_send', 'ignored_override', 'regenerated') and (suggested_prompt or final_prompt):
             graph = self.store.get_reasoning_graph(room, window_id)
+            charter_head = (format_highest_priority_charter(graph.get('charter')) + '\n\n') if graph.get('charter') else ''
             critic_input = (
-                f"窗口主目标：{graph.get('north_star') or '未设定'}\n"
+                charter_head
+                + f"窗口主目标：{graph.get('north_star') or '未设定'}\n"
                 f"用户反馈动作：{action}\n"
                 f"原建议指令：\n{suggested_prompt or '（空）'}\n\n"
                 f"用户实际编辑/发送指令：\n{final_prompt or '（用户触发重新生成）'}\n"
@@ -2625,11 +2686,14 @@ class AdviceCoordinator:
         effective_output = last_output or meta.get('last_output') or ''
         turns = self.store.recent_turns(room, window_id, limit=max_turns)
         native_suggestions = extract_native_agent_suggestions(turns, effective_output)
+        existing_graph = self.store.get_reasoning_graph(room, window_id)
+        charter_text = existing_graph.get('charter') or ''
 
         fp_payload = json.dumps(
             {
                 'mode': mode,
                 'provider': requested_provider,
+                'charter': charter_text,
                 'turns': [(t['role'], t['content']) for t in turns],
                 'last_output': effective_output,
                 'native_suggestions': native_suggestions,
@@ -2658,6 +2722,8 @@ class AdviceCoordinator:
             last_output=effective_output,
             native_agent_suggestions=native_suggestions,
         )
+        if charter_text:
+            dialogue_context = format_highest_priority_charter(charter_text) + '\n\n' + dialogue_context
 
         # Support legacy single-invoker injection for tests or fast mode
         if self._legacy_invoker is not None:
@@ -2781,10 +2847,12 @@ class AdviceCoordinator:
             return 200, {'ok': True, 'status': 'skipped_empty', 'room': room, 'window_id': window_id}
 
         native_suggestions = extract_native_agent_suggestions(turns, effective_output)
+        existing_graph = self.store.get_reasoning_graph(room, window_id)
         fp_payload = json.dumps(
             {
                 'mode': mode,
                 'provider': requested_provider,
+                'charter': existing_graph.get('charter') or '',
                 'turns': [(t['role'], t['content']) for t in turns],
                 'last_output': effective_output,
                 'native_suggestions': native_suggestions,
